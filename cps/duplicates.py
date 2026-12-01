@@ -1708,6 +1708,11 @@ def auto_resolve_duplicates(strategy='newest', dry_run=False, user_id=None, trig
                     continue
                 book_to_keep = book_to_keep_ref
 
+                # Preserve sharing across every strategy: when two users own copies of
+                # the same book, the kept copy inherits all owners of the deleted ones,
+                # so nobody loses access (they become co-owners of the survivor).
+                _inherit_owners(book_to_keep, books_to_delete)
+
                 deleted_ids = []
                 backup_dir = f"/config/processed_books/duplicate_resolutions/{datetime.now().strftime('%Y%m%d_%H%M%S')}_group_{group['group_hash'][:8]}"
                 os.makedirs(backup_dir, exist_ok=True)
@@ -1845,6 +1850,23 @@ def auto_resolve_duplicates(strategy='newest', dry_run=False, user_id=None, trig
                 calibre_db.session.close()
         except Exception:
             pass
+
+
+def _inherit_owners(book_to_keep, books_to_delete):
+    """Give book_to_keep the union of its own and every deleted book's #owner ids."""
+    try:
+        from . import owner_library
+        col = owner_library.get_owner_column()
+        if col is None:
+            return
+        inherited = []
+        for book in books_to_delete:
+            inherited.extend(owner_library.get_book_owner_ids(book, col))
+        if inherited:
+            owner_library.add_book_owners(book_to_keep, inherited, col, commit=True)
+    except Exception as e:
+        log.error("[cwa-duplicates] Could not carry owners over to kept book %s: %s",
+                  getattr(book_to_keep, 'id', '?'), e)
 
 
 def merge_duplicate_group(book_to_keep, books_to_merge):

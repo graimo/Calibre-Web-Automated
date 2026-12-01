@@ -1918,7 +1918,9 @@ def _repair_epub_container_if_needed(book_id, original_path):
 @viewer_required
 def serve_book(book_id, book_format, anyname):
     book_format = book_format.split(".")[0]
-    book = calibre_db.get_book(book_id)
+    book = calibre_db.get_book_for_current_user(book_id)
+    if not book:
+        abort(404)
     data = calibre_db.get_book_format(book_id, book_format.upper())
     if not data:
         return "File not in Database"
@@ -1986,6 +1988,9 @@ def download_link(book_id, book_format, anyname):
 @login_required_if_no_ano
 @download_required
 def send_to_ereader(book_id, book_format, convert):
+    if not calibre_db.get_book_for_current_user(book_id):
+        response = [{'type': "danger", 'message': _("Oops! Selected book is unavailable. File does not exist or is not accessible")}]
+        return Response(json.dumps(response), mimetype='application/json')
     if not config.get_mail_server_configured():
         response = [{'type': "danger", 'message': _("Please configure the SMTP mail settings first...")}]
         return Response(json.dumps(response), mimetype='application/json')
@@ -2024,6 +2029,9 @@ def send_to_ereader(book_id, book_format, convert):
 @login_required_if_no_ano
 @download_required
 def send_to_selected_ereaders(book_id):
+    if not calibre_db.get_book_for_current_user(book_id):
+        response = [{'type': "danger", 'message': _("Oops! Selected book is unavailable. File does not exist or is not accessible")}]
+        return Response(json.dumps(response), mimetype='application/json')
     if not config.get_mail_server_configured():
         response = [{'type': "danger", 'message': _("Please configure the SMTP mail settings first...")}]
         return Response(json.dumps(response), mimetype='application/json')

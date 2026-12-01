@@ -179,8 +179,8 @@ def upload():
             flash(_("Missing or invalid book id for format upload"), category="error")
             return Response(json.dumps({"location": url_for("web.index")}), mimetype='application/json')
 
-        # Validate that the book exists before creating manifest
-        book = calibre_db.get_book(book_id)
+        # Validate that the book exists (and is accessible to this user) before creating manifest
+        book = calibre_db.get_book_for_current_user(book_id)
         if not book:
             flash(_("Cannot upload format: Book no longer exists in library"), category="error")
             return Response(json.dumps({"location": url_for("web.index")}), mimetype='application/json')
@@ -257,6 +257,10 @@ def convert_bookformat(book_id):
         flash(_("Source or destination format for conversion missing"), category="error")
         return redirect(url_for('edit-book.show_edit_book', book_id=book_id))
 
+    if not calibre_db.get_book_for_current_user(book_id):
+        flash(_("Oops! Selected book is unavailable. File does not exist or is not accessible"), category="error")
+        return redirect(url_for("web.index"))
+
     log.info('converting: book id: %s from: %s to: %s', book_id, book_format_from, book_format_to)
     rtn = helper.convert_book_format(book_id, config.get_book_path(), book_format_from.upper(),
                                      book_format_to.upper(), current_user.name)
@@ -305,7 +309,7 @@ def edit_selected_books():
                 "value": None,
                 "checkA": checkA,
             }
-            book = calibre_db.get_book(book_id)
+            book = calibre_db.get_book_for_current_user(book_id)
             if not book:
                 continue
 
@@ -523,7 +527,9 @@ def _ensure_ingest_dir_writable(ingest_dir=None, allow_create=False, check_write
 @login_required_if_no_ano
 @edit_required
 def edit_book_param(param, vals):
-    book = calibre_db.get_book(vals['pk'])
+    book = calibre_db.get_book_for_current_user(vals['pk'])
+    if not book:
+        abort(404)
     sort_param = ""
     ret = ""
     metadata_changed = False
@@ -714,12 +720,17 @@ def get_sorted_entry(field, bookid):
 def simulate_merge_list_book():
     vals = request.get_json().get('Merge_books')
     if vals:
-        to_book = calibre_db.get_book(vals[0]).title
+        to_book_obj = calibre_db.get_book_for_current_user(vals[0])
+        if not to_book_obj:
+            return ""
+        to_book = to_book_obj.title
         vals.pop(0)
         if to_book:
             from_book = []
             for book_id in vals:
-                from_book.append(calibre_db.get_book(book_id).title)
+                from_book_obj = calibre_db.get_book_for_current_user(book_id)
+                if from_book_obj:
+                    from_book.append(from_book_obj.title)
             return json.dumps({'to': to_book, 'from': from_book})
     return ""
 
@@ -732,7 +743,9 @@ def display_selected_books():
     books = []
     if vals:
         for book_id in vals:
-            books.append(calibre_db.get_book(book_id).title)
+            book = calibre_db.get_book_for_current_user(book_id)
+            if book:
+                books.append(book.title)
         return json.dumps({'books': books})
     return ""
 
@@ -793,7 +806,7 @@ def merge_list_book():
     to_file = list()
     if vals:
         # load all formats from target book
-        to_book = calibre_db.get_book(vals[0])
+        to_book = calibre_db.get_book_for_current_user(vals[0])
         vals.pop(0)
         if to_book:
             for file in to_book.data:
@@ -802,8 +815,11 @@ def merge_list_book():
                                                 chars=96) + ' - ' + helper.get_valid_filename(to_book.authors[0].name,
                                                                                               chars=96)
             for book_id in vals:
-                from_book = calibre_db.get_book(book_id)
+                from_book = calibre_db.get_book_for_current_user(book_id)
                 if from_book:
+                    # Preserve sharing: the merged book inherits every owner of the
+                    # merged-away book, so nobody loses access to the content.
+                    _merge_book_owners(to_book, from_book)
                     for element in from_book.data:
                         if element.format not in to_file:
                             # create new data entry with: book_id, book_format, uncompressed_size, name
@@ -819,11 +835,28 @@ def merge_list_book():
                                                         element.uncompressed_size,
                                                         to_name))
                             to_file.append(element.format)
-                    delete_book_from_table(from_book.id, "", True)
+                    # Owners were transferred above, so remove the source book fully
+                    # (not the owner-aware "relinquish" path, which would leave it behind).
+                    delete_book_from_table(from_book.id, "", True, owner_aware=False)
             calibre_db.session.commit()
             _queue_duplicate_scan_after_change([to_book.id] + vals)
             return json.dumps({'success': True})
     return ""
+
+
+def _merge_book_owners(to_book, from_book):
+    """Add every #owner of from_book to to_book (no-op if the column is missing)."""
+    try:
+        from . import owner_library
+        col = owner_library.get_owner_column()
+        if col is None:
+            return
+        owners = owner_library.get_book_owner_ids(from_book, col)
+        if owners:
+            owner_library.add_book_owners(to_book, owners, col, commit=False)
+    except Exception as e:
+        log.error("Could not merge owners from book %s into %s: %s",
+                  getattr(from_book, 'id', '?'), getattr(to_book, 'id', '?'), e)
 
 
 def _queue_duplicate_scan_after_change(book_ids=None):
@@ -852,7 +885,9 @@ def table_xchange_author_title():
     if vals:
         for val in vals:
             modify_date = False
-            book = calibre_db.get_book(val)
+            book = calibre_db.get_book_for_current_user(val)
+            if not book:
+                continue
             authors = book.title
             book.authors = calibre_db.order_authors([book])
             author_names = []
@@ -1415,17 +1450,19 @@ def render_delete_book_result(book_format, json_response, warning, book_id, loca
             return redirect(get_redirect_location(location, "web.index"))
 
 
-def delete_book_from_table(book_id, book_format, json_response, location=""):
+def delete_book_from_table(book_id, book_format, json_response, location="", owner_aware=True):
     warning = {}
     if current_user.role_delete_books():
-        book = calibre_db.get_book(book_id)
+        # Only books the user can see may be deleted (a co-owner sees shared books).
+        book = calibre_db.get_book_for_current_user(book_id)
         if book:
             # Approach B: owner-aware delete. When per-user ownership isolation is
             # engaged and this is a full delete, a non-admin who is one of several
             # owners only relinquishes their own ownership — the physical book
             # survives for the remaining owners. Their per-user state for the book is
             # cleaned up. Sole owners (and admins) fall through to a real delete.
-            if not book_format:
+            # owner_aware=False is used by merge, which has already moved the owners.
+            if not book_format and owner_aware:
                 try:
                     from . import owner_library
                     if owner_library.is_isolation_active(config) and not current_user.role_admin():

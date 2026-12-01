@@ -2203,7 +2203,7 @@ def run_epub_fixer_for_book():
 
     try:
         calibre_db.ensure_session()
-        book = calibre_db.get_book(book_id)
+        book = calibre_db.get_book_for_current_user(book_id)
         if not book:
             return jsonify({"success": False, "error": _("Book not found.")}), 404
 

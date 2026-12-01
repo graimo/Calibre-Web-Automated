@@ -15,7 +15,10 @@ import time
 from http.cookies import SimpleCookie
 
 try:
-    from curl_cffi import requests as creq  # type: ignore
+    # curl_cffi >= 0.10 exposes the requests-like API (Session, get, ...) at top level.
+    import curl_cffi as creq  # type: ignore
+    if not hasattr(creq, "Session"):
+        from curl_cffi import requests as creq  # type: ignore  # older layout
 except ImportError:
     import requests as creq  # Fallback to regular requests if curl-cffi not available
     
@@ -108,10 +111,11 @@ class Kobo(Metadata):
         """Get or create a session with proper configuration."""
         if self.session is None:
             try:
-                # Try curl-cffi with impersonation first
-                self.session = creq.Session(impersonate="chrome120")
-            except (TypeError, AttributeError):
-                # Fallback to regular requests session
+                # Try curl-cffi with impersonation first ("chrome" = newest supported
+                # Chrome profile, so it doesn't break when old targets are dropped)
+                self.session = creq.Session(impersonate="chrome")
+            except Exception:
+                # Fallback to a plain session (plain requests, or an unknown target)
                 self.session = creq.Session()
             self.session.headers.update(self.headers)
         return self.session

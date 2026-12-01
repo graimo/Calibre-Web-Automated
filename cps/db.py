@@ -877,6 +877,24 @@ class CalibreDB:
                 .filter(self.common_filters(allow_show_archived))
                 .first())
 
+    def get_book_for_current_user(self, book_id, allow_show_archived=True):
+        """Look up a book by id only if the current user may access it.
+
+        Applies the same visibility rules as the book lists (common_filters: owner
+        isolation incl. books shared with the user, tag/language restrictions), so an
+        id typed into a URL cannot reach a book the user cannot see. Admins fall back
+        to an unfiltered lookup (same policy as get_download_link), so they can always
+        manage any book. Returns None when the book is missing or not accessible.
+        """
+        book = self.get_filtered_book(book_id, allow_show_archived=allow_show_archived)
+        if book is None:
+            try:
+                if current_user.role_admin():
+                    book = self.get_book(book_id)
+            except Exception:
+                book = None
+        return book
+
     def get_book_read_archived(self, book_id, read_column, allow_show_archived=False):
         self.ensure_session()
         if not read_column:

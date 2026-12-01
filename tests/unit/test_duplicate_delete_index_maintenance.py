@@ -162,7 +162,11 @@ def _load_editbooks_module(delete_key_calls):
     calls = []
     calibre_db = _install_stub(
         "cps.calibre_db",
-        {"get_book": lambda book_id: SimpleNamespace(id=book_id), "session": _Session(calls)},
+        {
+            "get_book": lambda book_id: SimpleNamespace(id=book_id),
+            "get_book_for_current_user": lambda book_id, **kwargs: SimpleNamespace(id=book_id),
+            "session": _Session(calls),
+        },
     )
     data_cls = SimpleNamespace(book=_Field(), format=_Field())
     db = _install_stub("cps.db", {"Data": data_cls})

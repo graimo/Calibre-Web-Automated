@@ -913,7 +913,9 @@ def create_kobo_tag(shelf):
         "Type": "UserTag"
     }
     for book_shelf in shelf.books:
-        book = calibre_db.get_book(book_shelf.book_id)
+        # Only expose books the user can still access (e.g. drops a book whose
+        # sharing was revoked) in the Kobo collection.
+        book = calibre_db.get_book_for_current_user(book_shelf.book_id)
         if not book:
             log.info("Book (id: %s) in BookShelf (id: %s) not found in book database",  book_shelf.book_id, shelf.id)
             continue
