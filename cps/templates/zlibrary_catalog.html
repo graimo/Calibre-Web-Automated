@@ -1,36 +1,87 @@
 {% extends "layout.html" %}
+{% block header %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/zlibrary.css') }}">
+{% endblock %}
 {% block body %}
-<h1>{{ _('Search Z-Library') }}</h1>
-<form method="get" action="{{ url_for('zlibrary_catalog.browse') }}" class="form-inline" role="search">
-  <label for="zlibrary-search" class="sr-only">{{ _('Title or author') }}</label>
-  <input id="zlibrary-search" type="search" class="form-control" name="q" value="{{ query }}"
-         placeholder="{{ _('Title or author') }}" maxlength="200" required>
-  <button type="submit" class="btn btn-primary">{{ _('Search') }}</button>
-</form>
-{% if failure %}
-  <p class="alert alert-warning" role="status">{{ failure }}</p>
-{% elif results %}
-  <hr>
-  {% for book in results.books %}
-    <article class="panel panel-default">
-      <div class="panel-heading">
-        <h2 class="panel-title">{{ book.title }}</h2>
-        <small>{{ [book.author, book.language, book.year, book.format, book.size]|select|join(' · ') }}</small>
-      </div>
-      {% if book.description %}<div class="panel-body">{{ book.description }}</div>{% endif %}
-    </article>
-  {% else %}
-    <p>{{ _('No EPUBs found.') }}</p>
-  {% endfor %}
-  {% if current_page > 1 or results.more %}
-    <nav aria-label="{{ _('Pages') }}">
-      {% if current_page > 1 %}
-        <a class="btn btn-default" href="{{ url_for('zlibrary_catalog.browse', q=query, page=current_page - 1) }}">{{ _('Previous') }}</a>
-      {% endif %}
-      {% if results.more %}
-        <a class="btn btn-default" href="{{ url_for('zlibrary_catalog.browse', q=query, page=current_page + 1) }}">{{ _('Next') }}</a>
-      {% endif %}
-    </nav>
+<section class="zlc" aria-labelledby="zlc-heading">
+  <header class="zlc-header">
+    <h1 id="zlc-heading">{{ _('Search Z-Library') }}</h1>
+    <form method="get" action="{{ url_for('zlibrary_catalog.browse') }}" class="zlc-search" role="search">
+      <label for="zlibrary-search" class="sr-only">{{ _('Title or author') }}</label>
+      <input id="zlibrary-search" type="search" class="form-control" name="q" value="{{ query }}"
+             placeholder="{{ _('Title or author') }}" maxlength="200" required>
+      <button type="submit" class="btn btn-primary">{{ _('Search') }}</button>
+    </form>
+  </header>
+
+  {% if failure %}
+    <p class="zlc-state" role="alert">{{ failure }}</p>
+  {% elif results %}
+    {% if results.books %}
+      <ol class="zlc-results" aria-label="{{ _('Search results') }}">
+        {% for book in results.books %}
+          <li class="zlc-book">
+            <div class="zlc-cover" aria-hidden="true">
+              <span class="glyphicon glyphicon-book"></span>
+              {% if book.cover %}
+                <img src="{{ book.cover }}" alt="" loading="{{ 'eager' if loop.index <= 2 else 'lazy' }}"
+                     decoding="async" referrerpolicy="no-referrer" width="112" height="168">
+              {% endif %}
+            </div>
+            <article class="zlc-book-body" aria-labelledby="zlc-title-{{ loop.index }}">
+              <h2 id="zlc-title-{{ loop.index }}" dir="auto">{{ book.title }}</h2>
+              {% if book.author %}<p class="zlc-author" dir="auto">{{ book.author }}</p>{% endif %}
+              <ul class="zlc-facts" aria-label="{{ _('Book details') }}">
+                {% if book.language %}<li>{{ book.language }}</li>{% endif %}
+                {% if book.year %}<li>{{ book.year }}</li>{% endif %}
+                {% if book.pages %}<li>{{ ngettext('%(num)d page', '%(num)d pages', book.pages) }}</li>{% endif %}
+                <li>{{ book.format }}</li>
+                {% if book.size %}<li>{{ book.size }}</li>{% endif %}
+              </ul>
+              {% if book.series or book.publisher or book.isbn %}
+                <dl class="zlc-edition">
+                  {% for label, value in [(_('Series'), book.series), (_('Publisher'), book.publisher), ('ISBN', book.isbn)] if value %}
+                    <div><dt>{{ label }}</dt><dd dir="auto">{{ value }}</dd></div>
+                  {% endfor %}
+                </dl>
+              {% endif %}
+              {% if book.description %}
+                {% set paragraphs = book.description.split('\n\n') %}
+                {% if paragraphs|length > 1 or book.description|length > 260 %}
+                  <details class="zlc-synopsis">
+                    <summary>
+                      <span class="zlc-teaser" dir="auto" aria-hidden="true">{{ paragraphs[0]|truncate(260, false, '…', 0) }}</span>
+                      <span class="zlc-synopsis-toggle">
+                        <span class="zlc-when-closed">{{ _('Read synopsis') }}</span>
+                        <span class="zlc-when-open">{{ _('Hide synopsis') }}</span>
+                      </span>
+                    </summary>
+                    <div class="zlc-prose">
+                      {% for paragraph in paragraphs %}<p dir="auto">{{ paragraph }}</p>{% endfor %}
+                    </div>
+                  </details>
+                {% else %}
+                  <div class="zlc-prose"><p dir="auto">{{ book.description }}</p></div>
+                {% endif %}
+              {% endif %}
+            </article>
+          </li>
+        {% endfor %}
+      </ol>
+    {% else %}
+      <p class="zlc-state" role="status">{{ _('No EPUBs found.') }}</p>
+    {% endif %}
+    {% if current_page > 1 or results.more %}
+      <nav class="zlc-pagination" aria-label="{{ _('Pages') }}">
+        {% if current_page > 1 %}
+          <a class="btn btn-default" rel="prev" href="{{ url_for('zlibrary_catalog.browse', q=query, page=current_page - 1) }}">{{ _('Previous') }}</a>
+        {% endif %}
+        <span aria-current="page">{{ _('Page %(number)d', number=current_page) }}</span>
+        {% if results.more %}
+          <a class="btn btn-default" rel="next" href="{{ url_for('zlibrary_catalog.browse', q=query, page=current_page + 1) }}">{{ _('Next') }}</a>
+        {% endif %}
+      </nav>
+    {% endif %}
   {% endif %}
-{% endif %}
+</section>
 {% endblock %}

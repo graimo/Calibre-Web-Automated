@@ -1,0 +1,233 @@
+.zlc {
+    --zlc-ink: #223038;
+    --zlc-muted: #4f6168;
+    --zlc-link: #226c60;
+    --zlc-line: #ced8d8;
+    --zlc-paper: #fff;
+    --zlc-cover: #dce7e4;
+    max-width: 68rem;
+    margin-inline: auto;
+    padding: clamp(2rem, 4vw, 4.5rem) 0;
+    color: var(--zlc-ink);
+}
+
+body.blur .zlc {
+    --zlc-ink: #faf4ea;
+    --zlc-muted: #ddd1bf;
+    --zlc-link: #ffd798;
+    --zlc-line: #847a6c;
+    --zlc-paper: #302c28;
+    --zlc-cover: #4e463a;
+}
+
+.zlc-header {
+    padding-bottom: 2.4rem;
+    border-bottom: 1px solid var(--zlc-line);
+}
+
+.zlc .zlc-header h1 {
+    margin: 0 0 1.8rem;
+    color: var(--zlc-ink);
+    font-size: clamp(2.6rem, 4vw, 3.8rem);
+    font-weight: 700;
+    line-height: 1.15;
+    letter-spacing: -.026em;
+    overflow-wrap: anywhere;
+}
+
+.zlc-search {
+    display: flex;
+    gap: .8rem;
+    max-width: 48rem;
+}
+
+.zlc .zlc-search input {
+    flex: 1;
+    min-width: 0;
+    min-height: 4.4rem;
+    background: var(--zlc-paper);
+    border-color: var(--zlc-line);
+    color: var(--zlc-ink);
+    font-size: 1.6rem;
+}
+
+.zlc .zlc-search input::placeholder {
+    color: var(--zlc-muted);
+    opacity: 1;
+}
+
+.zlc-results {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.zlc-book {
+    display: grid;
+    grid-template-columns: clamp(6.4rem, 12vw, 11.2rem) minmax(0, 1fr);
+    gap: clamp(1.2rem, 3vw, 2.8rem);
+    align-items: start;
+    padding: 2.6rem 0;
+    border-bottom: 1px solid var(--zlc-line);
+}
+
+.zlc-cover {
+    position: relative;
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+    aspect-ratio: 2 / 3;
+    border-radius: .3rem;
+    background: var(--zlc-cover);
+    color: var(--zlc-muted);
+    box-shadow: 0 .25rem .7rem rgba(19, 31, 35, .16);
+    font-size: 2.2rem;
+}
+
+.zlc-cover img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    color: transparent;
+    font-size: 0;
+}
+
+.zlc-book-body {
+    overflow-wrap: anywhere;
+}
+
+.zlc .zlc-book-body h2 {
+    margin: 0 0 .4rem;
+    color: var(--zlc-ink);
+    font-size: clamp(1.9rem, 3vw, 2.5rem);
+    font-weight: 700;
+    line-height: 1.22;
+    letter-spacing: -.016em;
+}
+
+.zlc-author {
+    margin: 0 0 .9rem;
+    font-size: 1.6rem;
+    line-height: 1.45;
+}
+
+.zlc-facts,
+.zlc-edition {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .3rem 1.4rem;
+    margin: 0;
+    padding: 0;
+    color: var(--zlc-muted);
+    font-size: 1.35rem;
+    line-height: 1.5;
+}
+
+.zlc-facts {
+    list-style: none;
+    font-variant-numeric: tabular-nums;
+}
+
+.zlc-edition {
+    margin-top: .5rem;
+}
+
+.zlc-edition dt,
+.zlc-edition dd {
+    display: inline;
+}
+
+.zlc-edition dt {
+    margin-inline-end: .4em;
+}
+
+.zlc-synopsis,
+.zlc-book-body > .zlc-prose {
+    margin-top: 1.2rem;
+}
+
+.zlc-prose,
+.zlc-teaser {
+    max-width: 68ch;
+    color: var(--zlc-ink);
+    font-size: 1.55rem;
+    line-height: 1.64;
+}
+
+.zlc-prose p {
+    margin: 0 0 .95em;
+}
+
+.zlc-prose p:last-child {
+    margin-bottom: 0;
+}
+
+.zlc-synopsis summary {
+    width: fit-content;
+    max-width: 100%;
+    list-style: none;
+    cursor: pointer;
+}
+
+.zlc-synopsis summary::-webkit-details-marker {
+    display: none;
+}
+
+.zlc-teaser {
+    display: block;
+}
+
+.zlc-synopsis-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: .7rem;
+    min-height: 4.4rem;
+    color: var(--zlc-link);
+    font-weight: 700;
+    text-decoration: underline;
+    text-underline-offset: .2em;
+}
+
+.zlc-synopsis-toggle::after {
+    width: .6rem;
+    height: .6rem;
+    border: solid currentColor;
+    border-width: 0 1px 1px 0;
+    content: "";
+    transform: rotate(45deg);
+}
+
+.zlc-synopsis[open] .zlc-synopsis-toggle::after {
+    transform: rotate(225deg);
+}
+
+.zlc-when-open,
+.zlc-synopsis[open] .zlc-when-closed,
+.zlc-synopsis[open] .zlc-teaser {
+    display: none;
+}
+
+.zlc-synopsis[open] .zlc-when-open {
+    display: inline;
+}
+
+.zlc-state {
+    padding-block: 2.4rem;
+    font-size: 1.6rem;
+}
+
+.zlc-pagination {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .8rem 1.4rem;
+    padding-top: 2rem;
+}
+
+@media (max-width: 767px) {
+    body.blur .zlc {
+        padding-inline: 1.6rem;
+    }
+}

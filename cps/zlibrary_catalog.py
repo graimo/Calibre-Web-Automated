@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from bs4 import BeautifulSoup
 from cryptography.fernet import InvalidToken
 import requests
-from flask import Blueprint, abort, has_app_context, make_response, redirect, request, url_for
+from flask import Blueprint, abort, g, has_app_context, make_response, redirect, request, url_for
 from flask_babel import gettext as _
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
@@ -27,6 +27,8 @@ MAX_PAGE = 1000
 MAX_RESPONSE = 2 * 1024 * 1024
 CONNECTION_ID = 1
 SESSION_VALUE = re.compile(r"[A-Za-z0-9._%=+/-]{1,512}\Z")
+COVER_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}\Z")
+COVER_PATH = re.compile(r"/[a-zA-Z0-9/%_.-]+\.(?:jpe?g|png|webp|avif)\Z", re.IGNORECASE)
 catalog_web = Blueprint("zlibrary_catalog", __name__)
 
 
@@ -214,33 +216,71 @@ def settings():
 
 
 def _plain(value, limit):
-    if value is None or not isinstance(value, (str, int)):
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
         return ""
     return str(value).strip()[:limit]
 
 
-def _safe_entry(row):
+def _cover_url(value):
+    if not isinstance(value, str) or len(value) > 2048:
+        return None
+    value = value.strip()
+    if value.startswith("//"):
+        value = "https:" + value
+    try:
+        cover = urlsplit(value)
+    except ValueError:
+        return None
+    host = cover.netloc.lower()
+    if (cover.scheme != "https" or not COVER_HOST.fullmatch(host) or host.endswith((".localhost", ".local"))
+            or not COVER_PATH.fullmatch(cover.path) or "//" in cover.path
+            or any(segment in (".", "..") for segment in cover.path.lower().replace("%2e", ".").split("/"))
+            or cover.path.lower().endswith("/cover-not-exists.png")):
+        return None
+    return f"https://{host}{cover.path}"
+
+
+def _synopsis(value):
+    source = _plain(value, 12000)
+    description = BeautifulSoup(source, "html.parser")
+    for node in description(["script", "style", "iframe", "template"]):
+        if node.parent is not None:
+            node.decompose()
+    for node in description(["p", "div", "br", "li", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6"]):
+        node.insert_before("\n")
+        node.insert_after("\n")
+    lines = (" ".join(line.split()) for line in description.get_text().splitlines())
+    return "\n\n".join(line for line in lines if line)[:8000].rstrip()
+
+
+def _safe_entry(row, include_covers):
     if not isinstance(row, dict) or _plain(row.get("extension"), 12).lower() != "epub":
         return None
     title = _plain(row.get("title"), 512)
     if not title:
         return None
-    description = BeautifulSoup(_plain(row.get("description"), 12000), "html.parser")
-    for node in description(["script", "style"]):
-        node.decompose()
-    return {
+    pages = _plain(row.get("pages"), 8)
+    identifier = _plain(row.get("isbn") or row.get("identifier"), 48)
+    isbn = re.sub(r"[\s-]", "", identifier)
+    entry = {
         "title": title,
         "author": _plain(row.get("author"), 512),
         "language": _plain(row.get("language"), 48),
         "publisher": _plain(row.get("publisher"), 180),
+        "series": _plain(row.get("series"), 180),
+        "pages": int(pages) if re.fullmatch(r"[1-9][0-9]{0,6}", pages) else None,
+        "isbn": identifier if re.fullmatch(r"[0-9]{13}|[0-9]{9}[0-9Xx]", isbn) else "",
         "year": _plain(row.get("year"), 12),
         "format": "EPUB",
         "size": _plain(row.get("filesizeString") or row.get("filesize"), 32),
-        "description": description.get_text(" ", strip=True)[:8000],
+        "description": _synopsis(row.get("description")),
     }
+    if include_covers:
+        entry["cover"] = _cover_url(row.get("cover"))
+    return entry
 
 
-def search(query, page=1):
+def search(query, page=1, *, include_covers=False):
     query = query.strip()
     if not 1 <= len(query) <= 200 or not 1 <= page <= MAX_PAGE:
         raise CatalogError("invalid_query", 400)
@@ -254,7 +294,7 @@ def search(query, page=1):
         books = [books]
     if not isinstance(books, list):
         raise CatalogError("provider_unavailable", 502)
-    entries = [item for row in books[:PAGE_SIZE] if (item := _safe_entry(row))]
+    entries = [item for row in books[:PAGE_SIZE] if (item := _safe_entry(row, include_covers))]
     pagination = document.get("pagination")
     try:
         total = int(pagination["total_items"])
@@ -272,7 +312,10 @@ def browse():
     results, failure = None, None
     if query:
         try:
-            results = search(query, page)
+            results = search(query, page, include_covers=True)
+            g.zlibrary_cover_origins = sorted({
+                f"https://{urlsplit(book['cover']).netloc}" for book in results["books"] if book.get("cover")
+            })
         except CatalogError as error:
             messages = {
                 "not_configured": _("Z-Library is not configured on this CWA server."),

@@ -37,7 +37,8 @@ def app_data(tmp_path, monkeypatch):
         DictLoader({"layout.html": "{% block body %}{% endblock %}{% block js %}{% endblock %}"}),
         FileSystemLoader(Path(reading_notebook.__file__).parent / "templates"),
     ])
-    app.jinja_env.globals["_"] = lambda value: value
+    app.jinja_env.globals["_"] = lambda value, **variables: value % variables if variables else value
+    app.jinja_env.globals["ngettext"] = lambda one, many, num: (one if num == 1 else many) % {"num": num}
 
     manager = LoginManager()
     manager.init_app(app)
@@ -147,11 +148,18 @@ def test_web_search_export_and_favorite_use_the_current_owner(app_data):
 
 def test_catalog_routes_require_sign_in_and_use_the_same_search(app_data, monkeypatch):
     client, _ = app_data
+    web = import_module("cps.web")
+    monkeypatch.setattr(web, "config", SimpleNamespace(config_trustedhosts="", config_use_google_drive=False))
+    client.application.after_request(web.add_security_headers)
     seen = []
 
-    def search(query, page):
-        seen.append((query, page))
-        return {"version": 1, "books": [{"title": "Found & read", "author": "Ada"}], "more": True}
+    def search(query, page, *, include_covers=False):
+        seen.append((query, page, include_covers))
+        book = {"title": "Found & read", "author": "Ada", "pages": 1, "format": "EPUB",
+                "description": "First paragraph.\n\nSecond paragraph with <unsafe> markup."}
+        if include_covers:
+            book["cover"] = "https://covers.example.test/one.jpg"
+        return {"version": 1, "books": [book], "more": True}
 
     monkeypatch.setattr(zlibrary_catalog, "search", search)
     assert client.get("/kosync/catalog/zlibrary?q=read").status_code == 401
@@ -159,11 +167,17 @@ def test_catalog_routes_require_sign_in_and_use_the_same_search(app_data, monkey
     device_response = client.get("/kosync/catalog/zlibrary?q=read&page=2", headers=device(1))
     assert device_response.status_code == 200
     assert device_response.json["books"][0]["title"] == "Found & read"
+    assert "cover" not in device_response.json["books"][0]
     web_response = client.get("/zlibrary?q=read&page=2", headers={"X-Test-User": "1"})
     assert web_response.status_code == 200
     assert "Found &amp; read" in web_response.get_data(as_text=True)
+    assert b"https://covers.example.test/one.jpg" in web_response.data
+    assert b"1 page" in web_response.data and b"Read synopsis" in web_response.data
+    assert b"<p dir=\"auto\">Second paragraph with &lt;unsafe&gt; markup.</p>" in web_response.data
     assert web_response.headers["Cache-Control"] == "private, no-store"
-    assert seen == [("read", 2), ("read", 2)]
+    assert "img-src 'self' https://covers.example.test data:" in web_response.headers["Content-Security-Policy"]
+    assert "covers.example.test" not in device_response.headers["Content-Security-Policy"]
+    assert seen == [("read", 2, False), ("read", 2, True)]
 
 
 def test_zlibrary_settings_admin_csrf_and_encrypted_session(app_data, monkeypatch):

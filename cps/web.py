@@ -124,6 +124,9 @@ def add_security_headers(resp):
         csp += " images.gr-assets.com i.gr-assets.com s.gr-assets.com"
     if request.endpoint == "admin.hardcover_review_matches":
         csp += " https:"
+    if request.endpoint == "zlibrary_catalog.browse":
+        for origin in g.get("zlibrary_cover_origins", ()):
+            csp += " " + origin
     csp += " data:"
     if request.endpoint == "edit-book.show_edit_book" or config.config_use_google_drive:
         csp += " *"

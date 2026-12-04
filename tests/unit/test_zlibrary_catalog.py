@@ -55,7 +55,37 @@ def test_search_uses_configured_origin_and_only_returns_epub_metadata(provider, 
     assert result["books"] == [{
         "title": "Un título", "author": "Ada", "language": "Italian", "publisher": "", "year": "",
         "format": "EPUB", "size": "", "description": "Anteprima",
+        "series": "", "pages": None, "isbn": "",
     }]
+
+
+def test_cover_and_structured_synopsis_are_rendered_from_safe_fields(provider, monkeypatch):
+    def post(*args, **kwargs):
+        return RemoteResponse(200, {"books": [{
+            "title": "One", "extension": "epub", "pages": "320", "identifier": "978-0140328721",
+            "cover": "https://covers.example.test/collections/one.jpg?token=private#ignored",
+            "series": "First Series",
+            "description": "<p>One <i>complete</i> paragraph.</p><div>Two<br>Three</div><script>ignore</script>",
+        }]})
+
+    monkeypatch.setattr(zlibrary_catalog.requests, "post", post)
+    device_book = zlibrary_catalog.search("test")["books"][0]
+    assert "cover" not in device_book
+    book = zlibrary_catalog.search("test", include_covers=True)["books"][0]
+    assert book["cover"] == "https://covers.example.test/collections/one.jpg"
+    assert (book["series"], book["pages"], book["isbn"]) == ("First Series", 320, "978-0140328721")
+    assert book["description"] == "One complete paragraph.\n\nTwo\n\nThree"
+
+
+@pytest.mark.parametrize("url", [
+    "/img/cover-not-exists.png", "https://example.test/img/cover-not-exists.png",
+    "https://example.test/collections//a.jpg", "https://example.test;*/cover.jpg",
+    "https://user@example.test/cover.jpg", "https://127.0.0.1/cover.jpg",
+    "http://example.test/cover.jpg", "https://example.test/cover.svg",
+    "https://example.test/path/%2e%2e/cover.jpg",
+])
+def test_cover_path_rejects_placeholders_and_unsupported_sources(url):
+    assert zlibrary_catalog._cover_url(url) is None
 
 
 @pytest.mark.parametrize(("status", "expected"), [
