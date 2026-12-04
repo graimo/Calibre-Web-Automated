@@ -84,7 +84,7 @@ local function nativeRemote(row, collate, fm)
     local year, month, day, hour, min, sec = row.modified:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)")
     local modified = year and os.time{ year = year, month = month, day = day, hour = hour, min = min, sec = sec }
     row.attr = { mode = "file", size = row.size or 0, access = 0, modification = modified or 0 }
-    row.text = row.title .. "." .. row.suffix
+    row.text = row.title
     if collate.item_func then collate.item_func(row, fm) end
     return row
 end
@@ -99,18 +99,32 @@ function Views.install(plugin, callbacks, covers)
     local refs, chooser_refs = {}, {}
     local bridge = { fm = fm }
     local remote, local_books = {}, {}
-    local function kind(path)
-        if not callbacks.enabled() then return end
+    local function isHome(path, home)
+        return home and (path == home or path == (ffiutil.realpath(home) or home))
+    end
+    local function isCatalog(path)
+        if not callbacks.enabled() then return false end
         local home = scan.resolveHomeDir()
-        if home and (path == home or path == (ffiutil.realpath(home) or home)) then return "home" end
-        if home and browse.flatHomePath and path == browse.flatHomePath() then return "flat" end
+        return home and (isHome(path, home) or (browse.flatHomePath and path == browse.flatHomePath()))
+    end
+    local function flatHomeFor(path)
+        if callbacks.enabled() and browse.isEnabled and browse.isEnabled() and browse.flatHomePath
+                and isHome(path, scan.resolveHomeDir()) then return browse.flatHomePath() end
+    end
+    local function inSeries(fc)
+        return fc.item_table and fc.item_table._sg_is_series_view
+    end
+    local function updateScope(fc)
+        if not (fc and isCatalog(fc.path) and not inSeries(fc)) then return end
+        local patches = package.loaded["infra/sui_patches"]
+        if patches and patches.setFMPathBase then patches.setFMPathBase(callbacks.scope(), fm) end
     end
     function bridge:active()
         local fc = fm.file_chooser
-        return fc and kind(fc.path) and not fm.selected_files
+        return fc and isCatalog(fc.path) and not fm.selected_files
     end
     function bridge:goHome()
-        if not self:active() or (fm.file_chooser.item_table or {})._sg_is_series_view then
+        if not self:active() or inSeries(fm.file_chooser) then
             quick.execute("home", { fm = fm, plugin = fm._simpleui_plugin })
         end
     end
@@ -120,6 +134,11 @@ function Views.install(plugin, callbacks, covers)
             if first_page and fc.path_items then fc.path_items[fc.path] = 1 end
             fc:refreshPath()
         end
+    end
+    local function refreshLayout()
+        if not bridge:active() then return end
+        local fc = fm.file_chooser
+        if flatHomeFor(fc.path) then fc:changeToPath(fc.path) else bridge:refresh() end
     end
 
     local manager = package.loaded.bookinfomanager
@@ -155,58 +174,79 @@ function Views.install(plugin, callbacks, covers)
         chooser_refs = {}
         local fc = fm.file_chooser
         if not fc then return end
-        wrap(fc, "genItemTableFromPath", function(original, self, path)
-            local mode = kind(path)
-            if not mode or self.path ~= path or fm.selected_files then return original(self, path) end
-            local base, readable = original(self, path)
-            local rows, filtered = callbacks.rows(self)
-            local files, dirs, local_items = {}, {}, {}
-            for _, item in ipairs(base) do
-                if item.is_file then
-                    local_items[item.path] = item
-                elseif not item.is_go_up and not filtered then
-                    dirs[#dirs + 1] = item
-                end
+        wrap(fc, "changeToPath", function(original, self, path, focused)
+            -- SimpleUI keeps its native layout for the flat home, including its tabs and Back behavior.
+            path = flatHomeFor(path) or path
+            if isCatalog(path) and browse.flatHomePath and path == browse.flatHomePath() then
+                self._browse_by_meta_entry_path = path
             end
+            return original(self, path, focused)
+        end, chooser_refs)
+        wrap(fc, "onFolderUp", function(original, self, ...)
+            if isCatalog(self.path) and not inSeries(self) then return true end
+            return original(self, ...)
+        end, chooser_refs)
+        if fc.onBack then
+            wrap(fc, "onBack", function(original, self, ...)
+                if isCatalog(self.path) and not inSeries(self)
+                        and G_reader_settings:readSetting("back_in_filemanager") == "parent_folder" then return true end
+                return original(self, ...)
+            end, chooser_refs)
+        end
+        wrap(fc, "genItemTableFromPath", function(original, self, path)
+            if self.path ~= path or not isCatalog(path) then return original(self, path) end
+            local rows, waiting_for_index = callbacks.rows(self)
+            local files, used_paths, titles = {}, {}, {}
             local collate = self:getCollate()
             local finished = package.loaded["features/library/sui_finished_books"]
             remote, local_books = {}, {}
             for _, row in ipairs(rows) do
                 if row.remote then
-                    if not (row.finished and finished and finished.isHidden()) then
+                    if not fm.selected_files and not (row.finished and finished and finished.isHidden()) then
                         row.cwa_remote = true
                         remote[row.path] = row
                         files[#files + 1] = nativeRemote(row, collate, fm)
                     end
-                elseif local_items[row.path] then
-                    local item = local_items[row.path]
-                    if row.book then local_books[row.path] = row end
-                    files[#files + 1] = item
-                    local_items[row.path] = nil
-                elseif row.book or mode == "flat" or filtered then
+                else
                     local attrs = lfs.attributes(row.path)
                     local filename = row.path:match("[^/]+$")
                     if attrs and filename and self:show_file(filename, row.path) then
                         local item = self:getListItem(nil, filename, row.path, attrs, collate)
-                        if row.book then local_books[row.path] = row end
-                        if row.book and row.series ~= "" and not item.doc_props then
-                            item.doc_props = { series = row.series, series_index = row.book.series_index }
+                        if row.book then
+                            local_books[row.path] = row
+                            if row.series ~= "" and not item.doc_props then
+                                item.doc_props = { series = row.series, series_index = row.book.series_index }
+                            end
                         end
                         files[#files + 1] = item
+                        used_paths[row.path] = true
+                        if not self.display_mode_type then titles[row.path] = row.title end
                     end
                 end
             end
-            -- Immediately preserve the normal local listing while the catalog is loading.
-            if not filtered then
-                for _, item in pairs(local_items) do
-                    if not callbacks.knownLocal(item.path) then files[#files + 1] = item end
+            -- Show books already visible at the library root while the background index is built.
+            if waiting_for_index then
+                local home = scan.resolveHomeDir()
+                if home then
+                    local _, local_items = self:getList(home, collate)
+                    for _, item in ipairs(local_items) do
+                        if not used_paths[item.path] then files[#files + 1] = item end
+                    end
                 end
             end
-            if #files == 0 and #dirs == 0 then
-                return { { text = callbacks.empty(), path = path, mandatory = "",
-                    is_go_up = true, cwa_empty = true } }, true
+            local items = self:genItemTable({}, files, path)
+            for i = #items, 1, -1 do
+                local item = items[i]
+                if item.is_go_up then
+                    table.remove(items, i)
+                elseif titles[item.path] and titles[item.path] ~= "" then
+                    item.text = titles[item.path]
+                end
             end
-            return self:genItemTable(dirs, files, path), readable or #rows > 0
+            if #items == 0 and not fm.selected_files then
+                items[1] = { text = callbacks.empty(), path = path, mandatory = "", cwa_empty = true }
+            end
+            return items, true
         end, chooser_refs)
         wrap(fc, "onMenuSelect", function(original, self, item, ...)
             if item.cwa_empty then return true end
@@ -225,6 +265,7 @@ function Views.install(plugin, callbacks, covers)
         end, chooser_refs)
         wrap(fc, "updateItems", function(original, self, ...)
             local result = original(self, ...)
+            updateScope(self)
             if bridge:active() then
                 if self.display_mode_type == "mosaic" then
                     for _, line in ipairs(self.layout or {}) do
@@ -239,24 +280,27 @@ function Views.install(plugin, callbacks, covers)
     wrap(fm, "setupLayout", function(original, self, ...)
         local result = original(self, ...)
         attach()
-        UIManager:nextTick(function() if not plugin.closed then bridge:refresh() end end)
+        UIManager:nextTick(refreshLayout)
         return result
     end, refs)
-    wrap(fm, "getPlusDialogButtons", function(original, self, ...)
-        local title, rows = original(self, ...)
-        if bridge:active() then
-            table.insert(rows, 1, {{ text = _("CWA filters"), callback = function()
-                UIManager:close(self.plus_dialog)
-                callbacks.filters()
-            end }})
-        end
-        return title, rows
-    end, refs)
+    if fm.updateTitleBarPath then
+        wrap(fm, "updateTitleBarPath", function(original, self, ...)
+            local result = original(self, ...)
+            updateScope(self.file_chooser)
+            return result
+        end, refs)
+    end
+    if fm.onShowPlusMenu then
+        wrap(fm, "onShowPlusMenu", function(original, self, ...)
+            if bridge:active() then callbacks.filters(); return true end
+            return original(self, ...)
+        end, refs)
+    end
     if fm.onToggleSelectMode then
         wrap(fm, "onToggleSelectMode", function(original, self, do_refresh, ...)
             local was_selected = self.selected_files
             local result = original(self, do_refresh, ...)
-            if kind(self.file_chooser.path) and (not was_selected or not do_refresh) then
+            if isCatalog(self.file_chooser.path) and (not was_selected or not do_refresh) then
                 self.file_chooser:refreshPath()
             end
             return result
@@ -279,7 +323,7 @@ function Views.install(plugin, callbacks, covers)
         restore(chooser_refs)
         restore(refs)
     end
-    UIManager:nextTick(function() if not plugin.closed then bridge:refresh() end end)
+    UIManager:nextTick(refreshLayout)
     return bridge
 end
 

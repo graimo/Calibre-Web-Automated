@@ -640,6 +640,21 @@ local AVAILABILITY = {
 }
 local list, loadLibrary
 
+local function availabilityLabel(state)
+    for _, filter in ipairs(AVAILABILITY) do
+        if filter[1] == state.availability then return filter[2] end
+    end
+end
+
+local function catalogScope(state)
+    if state.query ~= "" then return T(_("Search results for %1"), state.query) end
+    if state.section then return state.section.title end
+    if state.sharer then
+        return state.sharer == true and _("Shared with me") or T(_("Shared by %1"), state.sharer)
+    end
+    return availabilityLabel(state)
+end
+
 choose = function(title, choices)
     local sheet = package.loaded["engines/sui_action_sheet"]
     if sheet then
@@ -714,17 +729,9 @@ local function catalogActions(plugin, state, view)
     local function refresh()
         list(plugin, state, view)
     end
-    local current_availability = _("All books")
-    for _, filter in ipairs(AVAILABILITY) do
-        if filter[1] == state.availability then current_availability = filter[2] end
-    end
     local actions = {
-        { _("Search this library"), function()
-            searchPrompt(_("Search my library"), state.query, function(value)
-                state.query = value
-                refresh()
-            end)
-        end, state.query ~= "" and state.query or nil },
+        { _("My shelves"), function() pickShelf(plugin, state, view) end,
+            state.section and state.section.title or _("All books") },
         { _("Availability"), function()
             local modes = {}
             for _, filter in ipairs(AVAILABILITY) do
@@ -734,21 +741,31 @@ local function catalogActions(plugin, state, view)
                 end }
             end
             choose(_("Availability"), modes)
-        end, current_availability },
+        end, availabilityLabel(state) },
         { _("Shared by"), function() pickSharer(plugin, state, view) end,
             state.sharer == true and _("Shared with me") or state.sharer },
-        { _("My shelves"), function() pickShelf(plugin, state, view) end,
-            state.section and state.section.title },
-        { _("Refresh library"), function() loadLibrary(plugin, state, view, true) end },
-        { _("Search Z-Library"), function() Catalog.searchZLibrary(plugin) end },
+        { _("Search this library"), function()
+            searchPrompt(_("Search my library"), state.query, function(value)
+                state.query = value
+                refresh()
+            end)
+        end, state.query ~= "" and state.query or nil },
     }
+    if state.native then
+        actions[#actions + 1] = { _("View and sort"), function()
+            require("features/library/sui_sort_sheet").show(state.native.fm, "normal")
+        end }
+    else
+        actions[#actions + 1] = { _("Search Z-Library"), function() Catalog.searchZLibrary(plugin) end }
+    end
+    actions[#actions + 1] = { _("Refresh library"), function() loadLibrary(plugin, state, view, true) end }
     if state.section or state.sharer or state.availability ~= "all" or state.query ~= "" then
         actions[#actions + 1] = { _("Clear filters"), function()
             state.section, state.sharer, state.availability, state.query = nil, nil, "all", ""
             list(plugin, state, view)
         end }
     end
-    choose(_("CWA filters"), actions)
+    choose(_("Library"), actions)
 end
 
 local function matches(state, entry, title, author, series)
@@ -838,13 +855,13 @@ local function catalogRows(plugin, state, getView)
             local suffix = edition and "epub" or (book and book.formats and book.formats[1]
                 and text(book.formats[1].format):lower())
             suffix = type(suffix) == "string" and suffix:match("^%w+$") or "epub"
+            local display_filename = remote and title:gsub("[/\\%c]", " ")
             local row = {
                 title = title, author = author, series = series, book = book, remote = remote, is_file = true,
-                suffix = suffix,
                 size = edition and edition.size or nil,
                 modified = modified,
                 finished = book and book.read_status == "finished",
-                path = path or ("/__cwa_catalog/" .. book.id .. "." .. suffix),
+                path = path or ("/__cwa_catalog/" .. book.id .. "/" .. display_filename .. "." .. suffix),
                 cover_key = remote and (state.key .. ":" .. book.uuid .. ":" .. text(book.last_modified)) or nil,
                 text_bgcolor = remote and REMOTE_INK_BACKGROUND or nil,
             }
@@ -1161,13 +1178,13 @@ function Catalog.installLibraryTab(plugin)
                 end)
             end
             local filtered = state.section or state.sharer or state.availability ~= "all" or state.query ~= ""
-            return catalogRows(plugin, state, function() return view end), filtered
+            return catalogRows(plugin, state, function() return view end), not local_files and not filtered
         end,
         covers = function(view)
             if view.cwa_cover_finished ~= view.page then loadCovers(plugin, view, state) end
             view.cwa_cover_finished = nil
         end,
-        knownLocal = function(path) return local_files and local_files[ffiutil.realpath(path) or path] end,
+        scope = function() return catalogScope(state) end,
         empty = function() return emptyLibrary(state) end,
         filters = function() catalogActions(plugin, state, state.native.fm.file_chooser) end,
     }, remote_covers)

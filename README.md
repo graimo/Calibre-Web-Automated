@@ -517,7 +517,7 @@ The search menu also includes **Search Z-Library**, **CWA collections**, and **S
 
 In Z-Library search results, choose **Download into CWA** in the browser or **Download** on the Kindle. Both import the EPUB into your CWA library. When initiated from KOReader, the Kindle also downloads it from CWA when ready. Your CWA account needs upload permission to import it and download permission to receive it on the Kindle.
 
-Open SimpleUI’s **Library** to browse Kindle and CWA books together. SimpleUI controls the view, sorting, number of items per page, covers, and title and navigation bars. Open **CWA filters** from the Library menu or search to combine **Availability**, **Shared by**, and **My shelves**, including **To Be Read** and **Shared with me**. Remote-only books show **Download** when an EPUB is available.
+SimpleUI’s **Library** opens a catalog of Kindle and CWA books. The Library menu opens **My shelves**, including **To Be Read** and **Shared with me**, and lets you combine **Availability** and **Shared by** filters. **View and sort** opens SimpleUI’s controls for mosaics, lists, covers, sorting and items per page. Remote-only books show **Download** when an EPUB is available. The search button offers searches of your library and Z-Library.
 
 Local books added by hand to **To Be Read** also appear in that view. In SimpleUI, use **Settings → Home Screen → Edit Home Screen Layout** to add **To Be Read** and **Collections** to Home. You can also add **Open CWA collections** as a **Custom Quick Action → Dispatcher Action**.
 
