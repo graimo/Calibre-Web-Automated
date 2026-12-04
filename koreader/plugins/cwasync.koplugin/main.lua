@@ -1,4 +1,5 @@
 local ConfirmBox = require("ui/widget/confirmbox")
+local CWALibrary = require("CWALibrary")
 local Device = require("device")
 local Dispatcher = require("dispatcher")
 local Event = require("ui/event")
@@ -25,7 +26,7 @@ end
 local CWASync = WidgetContainer:extend{
     name = "cwasync",
     title = _("Login to CWA Server"),
-    version = "1.0.2",  -- Plugin version
+    version = "1.1.0",  -- Plugin version
 
     push_timestamp = nil,
     pull_timestamp = nil,
@@ -77,7 +78,11 @@ function CWASync:init()
         self:updateProgress(false, false)
     end
 
-    self.settings = G_reader_settings:readSetting("cwasync", self.default_settings)
+    self.settings = G_reader_settings:readSetting("cwasync")
+    if not self.settings then
+        self.settings = util.tableDeepCopy(self.default_settings)
+        G_reader_settings:saveSetting("cwasync", self.settings)
+    end
     self.device_id = G_reader_settings:readSetting("device_id")
 
     -- Disable auto-sync if beforeWifiAction was reset to "prompt" behind our back...
@@ -86,6 +91,12 @@ function CWASync:init()
         logger.warn("CWASync: Automatic sync has been disabled because wifi_enable_action is *not* turn_on")
     end
 
+    Dispatcher:registerAction("cwasync_sync_library", {
+        category = "none",
+        event = "CWASyncLibrary",
+        title = _("Sync CWA library"),
+        general = true,
+    })
     self.ui.menu:registerToMainMenu(self)
 end
 
@@ -187,6 +198,7 @@ function CWASync:onDispatcherRegisterActions()
 end
 
 function CWASync:onReaderReady()
+    self.reader_ready = true
     if self.settings.auto_sync then
         UIManager:nextTick(function()
             self:getProgress(true, false)
@@ -390,12 +402,13 @@ If set to 0, updating progress based on page turns will be disabled.]]),
                 end,
                 separator = true,
             },
+            CWALibrary.menu(self),
             {
                 text = T(_("Plugin version: %1"), self.version),
                 keep_menu_open = true,
                 callback = function()
                     UIManager:show(InfoMessage:new{
-                        text = T(_("CWA Progress Sync Plugin\nVersion: %1\n\nThis plugin syncs your reading progress to Calibre-Web Automated."), self.version),
+                        text = T(_("CWA Sync Plugin\nVersion: %1\n\nSyncs your reading progress and downloads your Calibre-Web Automated library."), self.version),
                     })
                 end,
             },
@@ -898,7 +911,7 @@ function CWASync:_onCloseDocument()
     logger.dbg("CWASync: onCloseDocument")
     -- NOTE: Because everything is terrible, on Android, opening the system settings to enable WiFi means we lose focus,
     --       and we handle those system focus events via... Suspend & Resume events, so we need to neuter those handlers early.
-    self.onResume = nil
+    self.closing_document = true
     self.onSuspend = nil
     -- NOTE: Because we'll lose the document instance on return, we need to *block* until the connection is actually up here,
     --       we cannot rely on willRerunWhenOnline, because if we're not currently online,
@@ -976,25 +989,40 @@ function CWASync:onCWASyncPullProgress()
     self:getProgress(true, true)
 end
 
+function CWASync:onCWASyncLibrary()
+    CWALibrary.sync(self, true)
+end
+
+function CWASync:onResume()
+    if self.reader_ready and self.settings.auto_sync and self:hasActiveDocument() and not self.closing_document then
+        self:_onResume()
+    end
+    UIManager:nextTick(function() CWALibrary.sync(self, false) end)
+end
+
+function CWASync:onNetworkConnected()
+    if self.reader_ready and self.settings.auto_sync and self:hasActiveDocument() then
+        self:_onNetworkConnected()
+    end
+    UIManager:nextTick(function() CWALibrary.sync(self, false) end)
+end
+
 function CWASync:registerEvents()
-    if self.settings.auto_sync then
+    if self.settings.auto_sync and self:hasActiveDocument() then
         self.onCloseDocument = self._onCloseDocument
         self.onPageUpdate = self._onPageUpdate
-        self.onResume = self._onResume
         self.onSuspend = self._onSuspend
-        self.onNetworkConnected = self._onNetworkConnected
         self.onNetworkDisconnecting = self._onNetworkDisconnecting
     else
         self.onCloseDocument = nil
         self.onPageUpdate = nil
-        self.onResume = nil
         self.onSuspend = nil
-        self.onNetworkConnected = nil
         self.onNetworkDisconnecting = nil
     end
 end
 
 function CWASync:onCloseWidget()
+    self.closed = true
     UIManager:unschedule(self.periodic_push_task)
     self.periodic_push_task = nil
 end
