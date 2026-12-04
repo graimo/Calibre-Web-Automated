@@ -517,7 +517,9 @@ The search menu also includes **Search Z-Library**, **CWA collections**, and **S
 
 In Z-Library search results, choose **Download into CWA** in the browser or **Download** on the Kindle to import an EPUB edition. Results in other formats are available for preview. When initiated from KOReader, the Kindle also downloads the EPUB from CWA when ready. Your CWA account needs upload permission to import it and download permission to receive it on the Kindle.
 
-SimpleUI’s **Library** shows your CWA catalog. It opens the Kindle copy when an EPUB matches a catalog title and shows **Download** for downloadable titles held only in CWA. The Library menu opens **My shelves**, including **To Be Read** and **Shared with me**, and lets you combine **Availability** and **Shared by** filters. **View and sort** opens SimpleUI’s controls for mosaics, lists, covers, sorting and items per page. The search button offers searches of your library and Z-Library.
+SimpleUI’s **Library** shows your CWA catalog. It opens the Kindle copy when an EPUB matches a catalog title and shows **Download** for downloadable titles held only in CWA. Tap the filter icon to combine **My shelves**, **Availability**, **Shared by**, and a text search. The sheet shows how many books match before you tap **Apply filters**. **View and sort** opens SimpleUI’s controls for mosaics, lists, covers, sorting and items per page. The search button offers searches of your library and Z-Library.
+
+When you return to the Library while connected, it refreshes a catalog that is at least five minutes old. It also checks on wake and reconnection while the Library is open. When CWA confirms a Z-Library import started on the Kindle, CWASync fetches the updated catalog right away. You can also tap **Refresh library** in the filter sheet.
 
 CWA titles added by hand to **To Be Read** on the Kindle also appear in that view. In SimpleUI, use **Settings → Home Screen → Edit Home Screen Layout** to add **To Be Read** and **Collections** to Home. You can also add **Open CWA collections** as a **Custom Quick Action → Dispatcher Action**.
 

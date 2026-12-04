@@ -32,6 +32,7 @@ local _ = require("gettext")
 local Catalog = {}
 local storage = LuaSettings:open(DataStorage:getSettingsDir() .. "/cwa-catalog.lua")
 local Z_RESULTS = "cwasync_zlibrary_results"
+local CATALOG_REFRESH_INTERVAL = 5 * 60
 local REMOTE_INK_BACKGROUND = Blitbuffer.Color8(0xEE)
 local fetching, local_files
 local remote_covers, cover_order = {}, {}
@@ -365,6 +366,7 @@ local function importExternalBook(plugin, book, changed)
                 book.can_download = result.can_download == true
                 notify(T(_("%1 was added to CWA."), book.title))
                 if changed then changed() end
+                Catalog.refresh(plugin, nil, book.cwa_book.uuid)
                 if book.can_download and not Library.localPath(plugin, book.cwa_book) then
                     Library.sync(plugin, true, book.cwa_book, changed)
                 end
@@ -802,97 +804,52 @@ choose = function(title, choices)
     UIManager:show(dialog)
 end
 
-local function pickShelf(plugin, state, view)
-    local choices, seen = {}, {}
+local function shelfOptions(plugin, catalog)
+    local seen = {}
     local function add(shelf)
         if text(shelf) ~= "" then seen[shelf] = true end
     end
-    for _, shelf in ipairs(state.catalog.shelves or {}) do add(shelf) end
-    for _, book in ipairs(state.catalog.books or {}) do
+    for _, shelf in ipairs(catalog.shelves or {}) do add(shelf) end
+    for _, book in ipairs(catalog.books or {}) do
         for _, shelf in ipairs(type(book.shelves) == "table" and book.shelves or {}) do add(shelf) end
     end
-    local tbr = toBeRead(plugin)
     seen[Library.tbrShelf(plugin.settings)] = nil
     local names = {}
     for name in pairs(seen) do names[#names + 1] = name end
     table.sort(names, function(a, b) return fold(a) < fold(b) end)
-    local function set(section)
-        state.section = section
-        list(plugin, state, view)
-    end
-    choices[1] = { _("All books"), function() set(nil) end }
-    choices[2] = { tbr.title, function() set(tbr) end }
-    choices[3] = { _("Shared with me"), function() set(sharedWithMe()) end }
+    local tbr, shared = toBeRead(plugin), sharedWithMe()
+    local options = { { _("All books") }, { tbr.title, tbr }, { shared.title, shared } }
     for _, name in ipairs(names) do
-        choices[#choices + 1] = { name, function() set(shelfSection(name, Collections.shelfName(name), name)) end }
+        options[#options + 1] = { name, shelfSection(name, Collections.shelfName(name), name) }
+    end
+    return options
+end
+
+local function pickShelf(plugin, state, view)
+    local choices = {}
+    for _, option in ipairs(shelfOptions(plugin, state.catalog)) do
+        choices[#choices + 1] = { option[1], function()
+            state.section = option[2]
+            list(plugin, state, view)
+        end }
     end
     choose(_("My shelves"), choices)
 end
 
-local function pickSharer(plugin, state, view)
+local function sharerOptions(catalog)
     local names, seen = {}, {}
-    for _, book in ipairs(state.catalog.books or {}) do
+    for _, book in ipairs(catalog.books or {}) do
         local person = text(book.shared_by)
         if person ~= "" and not seen[person] then
             seen[person] = true
             names[#names + 1] = person
         end
     end
-    if #names == 0 then return notify(_("No books have been shared with you.")) end
     table.sort(names, function(a, b) return fold(a) < fold(b) end)
-    local function set(value)
-        state.sharer = value
-        list(plugin, state, view)
-    end
-    local choices = {
-        { _("Everyone"), function() set(nil) end },
-        { _("Anyone who shared a book"), function() set(true) end },
-    }
-    for _, name in ipairs(names) do choices[#choices + 1] = { name, function() set(name) end } end
-    choose(_("Shared by"), choices)
-end
-
-local function catalogActions(plugin, state, view)
-    local function refresh()
-        list(plugin, state, view)
-    end
-    local actions = {
-        { _("My shelves"), function() pickShelf(plugin, state, view) end,
-            state.section and state.section.title or _("All books") },
-        { _("Availability"), function()
-            local modes = {}
-            for _, filter in ipairs(AVAILABILITY) do
-                modes[#modes + 1] = { filter[2], function()
-                    state.availability = filter[1]
-                    refresh()
-                end }
-            end
-            choose(_("Availability"), modes)
-        end, availabilityLabel(state) },
-        { _("Shared by"), function() pickSharer(plugin, state, view) end,
-            state.sharer == true and _("Shared with me") or state.sharer },
-        { _("Search this library"), function()
-            searchPrompt(_("Search my library"), state.query, function(value)
-                state.query = value
-                refresh()
-            end)
-        end, state.query ~= "" and state.query or nil },
-    }
-    if state.native then
-        actions[#actions + 1] = { _("View and sort"), function()
-            require("features/library/sui_sort_sheet").show(state.native.fm, "normal")
-        end }
-    else
-        actions[#actions + 1] = { _("Search Z-Library"), function() Catalog.searchZLibrary(plugin) end }
-    end
-    actions[#actions + 1] = { _("Refresh library"), function() loadLibrary(plugin, state, view, true) end }
-    if state.section or state.sharer or state.availability ~= "all" or state.query ~= "" then
-        actions[#actions + 1] = { _("Clear filters"), function()
-            state.section, state.sharer, state.availability, state.query = nil, nil, "all", ""
-            list(plugin, state, view)
-        end }
-    end
-    choose(_("Library"), actions)
+    local options = { { _("Everyone") } }
+    if #names > 0 then options[2] = { _("Anyone who shared a book"), true } end
+    for _, name in ipairs(names) do options[#options + 1] = { name, name } end
+    return options
 end
 
 local function matches(state, entry, title, author, series)
@@ -910,6 +867,105 @@ local function matches(state, entry, title, author, series)
     local shelves = type(book.shelves) == "table" and table.concat(book.shelves, " ") or ""
     return state.query == "" or fold(table.concat({ title, author, series, shared_by, shelves, path or "" }, "\n"))
         :find(fold(state.query), 1, true) ~= nil
+end
+
+local function catalogActions(plugin, state, view)
+    local draft = { section = state.section, availability = state.availability, sharer = state.sharer, query = state.query }
+    local sheet = package.loaded["engines/sui_action_sheet"]
+    local window, render
+    local function preview()
+        if not state.catalog.books then
+            return state.loading and _("Loading your library…") or _("No saved CWA catalog.")
+        end
+        local count = 0
+        for _, entry in ipairs(Index.merge(plugin, state.catalog.books, local_files or {})) do
+            local book = entry.book
+            if matches(draft, entry, text(book.title), authors(book), text(book.series))
+                    and (not state.native or state.native:showsBook(entry.local_path, book.read_status == "finished")) then
+                count = count + 1
+            end
+        end
+        return count == 1 and _("1 matching book") or T(_("%1 matching books"), count)
+    end
+    local function pick(title, options, key)
+        local choices, items = {}, {}
+        for _, option in ipairs(options) do
+            local value = option[2]
+            local callback = function()
+                draft[key] = value
+                render()
+            end
+            choices[#choices + 1] = { option[1], callback }
+            local current = draft[key]
+            local selected = value == current or (key == "section" and value and current and value.name == current.name)
+            items[#items + 1] = { text = option[1], toggle = selected == true, callback = callback }
+        end
+        if window then sheet.pick{ parent = window, title = title, items = items }
+        else choose(title, choices) end
+    end
+    local function apply()
+        state.section, state.availability, state.sharer, state.query = draft.section, draft.availability,
+            draft.sharer, draft.query
+        list(plugin, state, view)
+    end
+    local function clear()
+        draft.section, draft.availability, draft.sharer, draft.query = nil, "all", nil, ""
+        render()
+    end
+    render = function()
+        local shelves, availability, shared = _("My shelves"), _("Availability"), _("Shared by")
+        local actions = {
+            { shelves, function() pick(shelves, shelfOptions(plugin, state.catalog), "section") end,
+                draft.section and draft.section.title or _("All books") },
+            { availability, function()
+                local modes = {}
+                for _, filter in ipairs(AVAILABILITY) do modes[#modes + 1] = { filter[2], filter[1] } end
+                pick(availability, modes, "availability")
+            end, availabilityLabel(draft) },
+            { shared, function() pick(shared, sharerOptions(state.catalog), "sharer") end,
+                draft.sharer == true and _("Shared with me") or draft.sharer or _("Everyone") },
+            { _("Search this library"), function()
+                searchPrompt(_("Search my library"), draft.query, function(value)
+                    draft.query = value
+                    render()
+                end)
+            end, draft.query ~= "" and draft.query or nil },
+        }
+        local function close()
+            if window then window:close(); window = nil end
+        end
+        actions[#actions + 1] = state.native and { _("View and sort"), function()
+            close()
+            require("features/library/sui_sort_sheet").show(state.native.fm, "normal")
+        end } or { _("Search Z-Library"), function() close(); Catalog.searchZLibrary(plugin) end }
+        actions[#actions + 1] = { _("Refresh library"), function()
+            close()
+            loadLibrary(plugin, state, view, true)
+        end }
+        local message = preview()
+        if not (sheet and sheet.pick) then
+            actions[#actions + 1] = { _("Clear filters"), clear }
+            actions[#actions + 1] = { _("Apply filters"), apply }
+            actions[#actions + 1] = { _("Cancel"), function() end }
+            return choose(_("Library filters") .. "\n" .. message, actions)
+        end
+        local items = {}
+        for _, action in ipairs(actions) do
+            items[#items + 1] = { text = action[1], value = action[3], callback = action[2] }
+        end
+        local clear_enabled = draft.section ~= nil or draft.availability ~= "all" or draft.sharer ~= nil or draft.query ~= ""
+        local fields = { message = message, sections = { sheet.list(items) }, footer = {
+            { text = _("Clear filters"), enabled = clear_enabled, callback = clear },
+            { text = _("Apply filters"), primary = true, callback = function() close(); apply() end },
+        } }
+        if window then
+            window:update(fields)
+        else
+            fields.title, fields.flow = _("Library filters"), true
+            window = sheet.show(fields)
+        end
+    end
+    render()
 end
 
 local function shown(state, view)
@@ -1039,12 +1095,25 @@ local function emptyLibrary(state)
         or _("No books match this view.")
 end
 
+local function loadSavedCatalog(state)
+    local saved = state.key and storage:readSetting(state.key)
+    if saved and state.catalog ~= saved then
+        state.catalog = saved
+        state.cached = not NetworkMgr:isConnected()
+        if saved.updated_at then
+            state.loaded_at, state.loading = saved.updated_at, false
+        end
+        return true
+    end
+end
+
 list = function(plugin, state, previous, page)
     if plugin.closed then return end
     if state.native then
         state.native:refresh(not page)
         return state.native.fm.file_chooser
     end
+    loadSavedCatalog(state)
     local view
     local rows = catalogRows(plugin, state, function() return view end)
     table.sort(rows, function(a, b)
@@ -1080,7 +1149,7 @@ end
 
 local function saveCatalog(cache_key, books, shelves)
     local old = storage:readSetting(cache_key) or {}
-    local catalog = { books = books, shelves = shelves, details = {} }
+    local catalog = { books = books, shelves = shelves, details = {}, updated_at = os.time() }
     for _, book in ipairs(books) do
         local detail = old.details and old.details[book.uuid]
         if detail and detail.modified == text(book.last_modified) then catalog.details[book.uuid] = detail end
@@ -1181,7 +1250,8 @@ end
 
 function Catalog.connected(plugin)
     local state = plugin.cwa_library
-    if state and not state.fetching and state.native:active() and (state.cached or not state.catalog.books) then
+    if NetworkMgr:isConnected() and state and not state.fetching and state.native:active()
+            and (state.cached or not state.loaded_at or os.time() - state.loaded_at >= CATALOG_REFRESH_INTERVAL) then
         loadLibrary(plugin, state, state.native.fm.file_chooser)
     end
 end
@@ -1192,28 +1262,63 @@ function Catalog.searchLibrary(plugin, query, previous)
     end)
 end
 
-function Catalog.refresh(plugin, on_refreshed)
+function Catalog.refresh(plugin, on_refreshed, imported_uuid)
     if plugin.closed then return end
     local config, key = configuration(plugin)
     if not config then return notify(_("Log in to CWA to browse your library.")) end
     if not NetworkMgr:isConnected() then
+        if imported_uuid then
+            local state = plugin.cwa_library
+            if state and state.key == key then state.loaded_at = nil end
+            return
+        end
         NetworkMgr:runWhenOnline(function()
             if NetworkMgr:isConnected() then Catalog.refresh(plugin, on_refreshed) end
         end)
         return
     end
-    background(function() return Client.fetch(config, true) end, function(body, _error, status)
+    local attempts = 0
+    local function refresh()
         local _config, current_key = configuration(plugin)
-        if plugin.closed or current_key ~= key then return end
-        local books, _decode_error, shelves
-        if body then books, _decode_error, shelves = Client.decodeFeed(body) end
-        if not books then
-            notify(status == 401 and _("CWA rejected the login.") or _("Could not refresh the CWA catalog."))
+        if current_key ~= key or (plugin.closed and not imported_uuid) then return end
+        if imported_uuid and fetching then
+            UIManager:scheduleIn(1, refresh)
             return
         end
-        local catalog = saveCatalog(key, books, shelves)
-        if on_refreshed then on_refreshed(catalog) end
-    end)
+        attempts = attempts + 1
+        background(function() return Client.fetch(config, true) end, function(body, _error, status)
+            local _, active_key = configuration(plugin)
+            if active_key ~= key or (plugin.closed and not imported_uuid) then return end
+            local books, _decode_error, shelves
+            if body then books, _decode_error, shelves = Client.decodeFeed(body) end
+            local state = not plugin.closed and plugin.cwa_library
+            local ready = not imported_uuid
+            if imported_uuid and books then
+                for _, book in ipairs(books) do
+                    if book.uuid == imported_uuid then ready = true; break end
+                end
+            end
+            if not (books and ready) then
+                if imported_uuid then
+                    if attempts < 3 and status ~= 401 and NetworkMgr:isConnected() then
+                        UIManager:scheduleIn(2, refresh)
+                    elseif state and state.key == key then
+                        state.loaded_at = nil
+                    end
+                else
+                    notify(status == 401 and _("CWA rejected the login.") or _("Could not refresh the CWA catalog."))
+                end
+                return
+            end
+            local catalog = saveCatalog(key, books, shelves)
+            if state and state.key == key then
+                loadSavedCatalog(state)
+                state.native:refresh()
+            end
+            if on_refreshed then on_refreshed(catalog) end
+        end)
+    end
+    refresh()
 end
 
 function Catalog.show(plugin, section)
@@ -1286,23 +1391,35 @@ end
 function Catalog.installLibraryTab(plugin)
     if plugin.closed or plugin.ui.document or plugin.cwa_library then return end
     local state = newState(plugin)
+    local function readActiveCatalog()
+        local _, key = configuration(plugin)
+        if state.key ~= key then
+            local next_state = newState(plugin)
+            state.catalog, state.key, state.cached = next_state.catalog, next_state.key, next_state.cached
+            state.loaded_at, state.fetching, state.loading = nil, false, true
+            return true
+        end
+        return loadSavedCatalog(state)
+    end
+    local function scheduleLoad()
+        if state.fetching or (state.loaded_at and os.time() - state.loaded_at < CATALOG_REFRESH_INTERVAL) then return end
+        state.fetching = true
+        UIManager:nextTick(function()
+            state.fetching = false
+            loadLibrary(plugin, state, state.native.fm.file_chooser)
+        end)
+    end
     local bridge = Views.install(plugin, {
         enabled = function() return not plugin.closed and configuration(plugin) ~= nil end,
         rows = function(view)
-            local _, key = configuration(plugin)
-            if state.key ~= key then
-                local next_state = newState(plugin)
-                state.catalog, state.key, state.cached = next_state.catalog, next_state.key, next_state.cached
-                state.loaded_at, state.fetching, state.loading = nil, false, true
-            end
-            if not state.fetching and (not state.loaded_at or os.time() - state.loaded_at > 300) then
-                state.fetching = true
-                UIManager:nextTick(function()
-                    state.fetching = false
-                    loadLibrary(plugin, state, state.native.fm.file_chooser)
-                end)
-            end
+            readActiveCatalog()
+            scheduleLoad()
             return catalogRows(plugin, state, function() return view end)
+        end,
+        on_title_update = function()
+            -- SimpleUI can return to an already open Library without rebuilding its rows.
+            if readActiveCatalog() then UIManager:nextTick(function() state.native:refresh() end) end
+            scheduleLoad()
         end,
         covers = function(view)
             if view.cwa_cover_finished ~= view.page then loadCovers(plugin, view, state) end

@@ -10,6 +10,17 @@ local _ = require("gettext")
 
 local Views = {}
 
+local function visibleBook(fm, chooser, path, finished)
+    if not path then
+        local setting = package.loaded["features/library/sui_finished_books"]
+        return not fm.selected_files and not (finished and setting and setting.isHidden())
+    end
+    local attrs = lfs.attributes(path)
+    local filename = path:match("[^/]+$")
+    if attrs and filename and chooser:show_file(filename, path) then return true, attrs, filename end
+    return false
+end
+
 local function wrap(object, method, call, restorers)
     local own = rawget(object, method)
     local class = getmetatable(object)
@@ -99,6 +110,7 @@ function Views.install(plugin, callbacks, covers)
     local refs, chooser_refs = {}, {}
     local bridge = { fm = fm }
     local remote, local_books = {}, {}
+    local filter_icon
     local function isHome(path, home)
         return home and (path == home or path == (ffiutil.realpath(home) or home))
     end
@@ -114,14 +126,47 @@ function Views.install(plugin, callbacks, covers)
     local function inSeries(fc)
         return fc.item_table and fc.item_table._sg_is_series_view
     end
+    local function updateFilterIcon(active)
+        local button = fm.title_bar and fm.title_bar.right_button
+        local image = active and button and button.image
+        if filter_icon and (filter_icon.image ~= image or filter_icon.image.paintTo ~= filter_icon.paint) then
+            if filter_icon.image.paintTo == filter_icon.paint then filter_icon.image.paintTo = filter_icon.original end
+            filter_icon.glyph:free()
+            filter_icon = nil
+        end
+        if filter_icon or not image then return end
+        local style = package.loaded["features/sui_style"]
+        if not (style and style.icon and style.glyphFace and button.width and button.height) then return end
+        local symbol = style.icon("filter")
+        if symbol == "" then return end
+        local width, height = button.width, button.height
+        local glyph = TextWidget:new{
+            text = symbol, face = style.glyphFace(math.floor(math.min(width, height) * (button.sui_icon_scale or 1))),
+            fgcolor = button.icon_color or Blitbuffer.COLOR_BLACK, padding = 0,
+        }
+        local size = glyph:getSize()
+        local paint = function(self, bb, x, y)
+            if not self.hide then
+                glyph:paintTo(bb, x + math.floor((width - size.w) / 2), y + math.floor((height - size.h) / 2))
+            end
+        end
+        filter_icon = { image = image, original = image.paintTo, paint = paint, glyph = glyph }
+        image.paintTo = paint
+    end
     local function updateScope(fc)
-        if not (fc and isCatalog(fc.path) and not inSeries(fc)) then return end
+        local in_catalog = fc and isCatalog(fc.path) and not inSeries(fc)
+        updateFilterIcon(in_catalog and not fm.selected_files)
+        if not in_catalog then return end
+        if callbacks.on_title_update and not fm.selected_files then callbacks.on_title_update() end
         local patches = package.loaded["infra/sui_patches"]
         if patches and patches.setFMPathBase then patches.setFMPathBase(callbacks.scope(), fm) end
     end
     function bridge:active()
         local fc = fm.file_chooser
         return fc and isCatalog(fc.path) and not fm.selected_files
+    end
+    function bridge:showsBook(path, finished)
+        return visibleBook(fm, fm.file_chooser, path, finished)
     end
     function bridge:goHome()
         if not self:active() or inSeries(fm.file_chooser) then
@@ -198,19 +243,16 @@ function Views.install(plugin, callbacks, covers)
             local rows = callbacks.rows(self)
             local files, titles = {}, {}
             local collate = self:getCollate()
-            local finished = package.loaded["features/library/sui_finished_books"]
             remote, local_books = {}, {}
             for _, row in ipairs(rows) do
-                if row.remote then
-                    if not fm.selected_files and not (row.finished and finished and finished.isHidden()) then
+                local local_path = not row.remote and row.path or nil
+                local visible, attrs, filename = visibleBook(fm, self, local_path, row.finished)
+                if visible then
+                    if row.remote then
                         row.cwa_remote = true
                         remote[row.path] = row
                         files[#files + 1] = nativeRemote(row, collate, fm)
-                    end
-                else
-                    local attrs = lfs.attributes(row.path)
-                    local filename = row.path:match("[^/]+$")
-                    if attrs and filename and self:show_file(filename, row.path) then
+                    else
                         local item = self:getListItem(nil, filename, row.path, attrs, collate)
                         if row.book then
                             local_books[row.path] = row
@@ -281,7 +323,7 @@ function Views.install(plugin, callbacks, covers)
     end
     if fm.onShowPlusMenu then
         wrap(fm, "onShowPlusMenu", function(original, self, ...)
-            if bridge:active() then callbacks.filters(); return true end
+            if bridge:active() and not inSeries(self.file_chooser) then callbacks.filters(); return true end
             return original(self, ...)
         end, refs)
     end
@@ -309,6 +351,7 @@ function Views.install(plugin, callbacks, covers)
     end
     attach()
     function bridge:close()
+        updateFilterIcon(false)
         restore(chooser_refs)
         restore(refs)
     end
