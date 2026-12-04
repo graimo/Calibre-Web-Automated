@@ -141,6 +141,26 @@ function Client.catalogShelves(config, book_id, change)
         change and Json.encode(change))
 end
 
+function Client.libraryCover(config, book_id)
+    if type(book_id) ~= "number" or book_id < 1 or book_id % 1 ~= 0 then return end
+    local chunks, bytes = {}, 0
+    local function sink(chunk)
+        if chunk then
+            bytes = bytes + #chunk
+            if bytes > 256 * 1024 then return nil, "cover too large" end
+            chunks[#chunks + 1] = chunk
+        end
+        return 1
+    end
+    socketutil:set_timeout(2, 5)
+    local status, _, headers = request(config, config.server .. "/opds/thumb_240_240/" .. book_id,
+        sink, "image/jpeg,image/png,image/webp")
+    socketutil:reset_timeout()
+    if status == 200 and headers and (headers["content-type"] or ""):match("^image/") then
+        return table.concat(chunks)
+    end
+end
+
 function Client.searchZLibrary(config, query, page)
     local path = "/kosync/catalog/zlibrary?covers=1&q=" .. url.escape(query) .. "&page=" .. page
     return requestJson(config, path, 512 * 1024)

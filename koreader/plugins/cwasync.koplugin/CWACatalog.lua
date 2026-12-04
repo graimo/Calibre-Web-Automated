@@ -486,9 +486,9 @@ local function list(plugin, catalog, query, previous, section, search)
             end,
         },
         {
-            text = section and _("Downloaded collection") or _("CWA collections"),
+            text = section and section.name and _("Downloaded collection") or _("CWA collections"),
             callback = function()
-                if section then
+                if section and section.name then
                     local file_manager = require("apps/filemanager/filemanager").instance
                     if ReadCollection.coll[section.name] and next(ReadCollection.coll[section.name])
                             and file_manager and file_manager.collections then
@@ -640,10 +640,11 @@ function Catalog.searchLibrary(plugin, query, previous)
         if value == "" then return end
         local config, key = configuration(plugin)
         local online = config and NetworkMgr:isConnected()
-        local home = require("apps/filemanager/filemanagerutil").getHomeFolder():gsub("/+$", "")
+        local home = not plugin.settings.cwa_home_active
+            and require("apps/filemanager/filemanagerutil").getHomeFolder():gsub("/+$", "")
         if home == "" then home = "/" end
         background(function()
-            local files = searchFiles(plugin, home, value)
+            local files = home and searchFiles(plugin, home, value) or {}
             local body = online and Client.fetch(config)
             return { files = files, body = body }
         end, function(result)
@@ -754,6 +755,50 @@ function Catalog.showCollections(plugin, previous)
     view = menu(_("CWA collections"), rows)
 end
 
+function Catalog.cachedBooks(plugin)
+    local _, key = configuration(plugin)
+    local catalog = key and storage:readSetting(key)
+    return catalog and catalog.books or {}
+end
+
+function Catalog.homeSection(plugin, name)
+    local test
+    if name == "reading" then
+        test = { title = _("In progress"), includes = function(book) return book.read_status == "in_progress" end }
+    elseif name == "tbr" then
+        test = shelfSection(Library.tbrShelf(plugin.settings), Collections.to_be_read, _("To Be Read"))
+    elseif name == "shared" then
+        test = { title = _("Shared with me"), name = Collections.shared,
+            includes = function(book) return text(book.shared_by) ~= "" end }
+    end
+    if name == "shelves" then return Catalog.showCollections(plugin) end
+    Catalog.show(plugin, test)
+end
+
+function Catalog.openFromHome(plugin, book)
+    local path = Library.localPath(plugin, book)
+    if path then return openBook(plugin, path) end
+    local _, key = configuration(plugin)
+    local catalog = key and storage:readSetting(key)
+    if catalog then detailsFor(plugin, catalog, book) end
+end
+
+function Catalog.homeCovers(plugin, books, callback)
+    local config, key = configuration(plugin)
+    if not config or not NetworkMgr:isConnected() then return end
+    Trapper:wrap(function()
+        local ok, completed, covers = pcall(Trapper.dismissableRunInSubprocess, Trapper, function()
+            local images = {}
+            for _, book in ipairs(books) do images[tostring(book.id)] = Client.libraryCover(config, book.id) or false end
+            return images
+        end, {})
+        local _config, current_key = configuration(plugin)
+        if not plugin.closed and key == current_key then
+            callback(ok and completed and type(covers) == "table" and covers or {})
+        end
+    end)
+end
+
 function Catalog.installSearch(plugin)
     local searcher = plugin.ui.filesearcher
     if plugin.ui.document or not searcher or not searcher.onShowFileSearch then return end
@@ -771,22 +816,23 @@ function Catalog.installSearch(plugin)
             UIManager:close(dialog)
             action()
         end
+        local buttons = {
+            {{ text = _("Search my library"), callback = function()
+                choose(function() Catalog.searchLibrary(plugin) end)
+            end }},
+            {{ text = _("Search Z-Library"), callback = function()
+                choose(function() Catalog.searchZLibrary(plugin) end)
+            end }},
+        }
+        if not plugin.settings.cwa_home_active then
+            buttons[#buttons + 1] = {{ text = _("Search files"), callback = function() choose(searchFiles) end }}
+            buttons[#buttons + 1] = {{ text = _("CWA collections"), callback = function()
+                choose(function() Catalog.showCollections(plugin) end)
+            end }}
+        end
         dialog = ButtonDialog:new{
             title = _("Search"),
-            buttons = {
-                {{ text = _("Search my library"), callback = function()
-                    choose(function() Catalog.searchLibrary(plugin) end)
-                end }},
-                {{ text = _("Search files"), callback = function()
-                    choose(searchFiles)
-                end }},
-                {{ text = _("Search Z-Library"), callback = function()
-                    choose(function() Catalog.searchZLibrary(plugin) end)
-                end }},
-                {{ text = _("CWA collections"), callback = function()
-                    choose(function() Catalog.showCollections(plugin) end)
-                end }},
-            },
+            buttons = buttons,
         }
         UIManager:show(dialog)
         return true

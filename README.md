@@ -507,6 +507,10 @@ Tap the magnifying glass in the KOReader file browser or the SimpleUI library an
 
 For books downloaded by CWA Sync, the read tag is synchronized between CWA and KOReader, including SimpleUI, when the Kindle reconnects, starts KOReader, or syncs the library. Position and annotations have their own sync. Update both CWA and the KOReader plugin for read and shelf edits.
 
+In **CWA Progress Sync → CWA Library → Link existing EPUBs**, match EPUBs already stored on the Kindle to books in your CWA library. The plugin uses current and previous file checksums and keeps matched files in place with their existing KOReader settings. Linked files appear in the library and can sync their read tag. The library sync only replaces or removes files it downloaded itself.
+
+With SimpleUI 3.1.1, choose **CWA Progress Sync → Use CWA Home in SimpleUI**. This layout opens at startup and after reading. It shows recent additions from CWA, shortcuts to your shelves, searches and statistics, and rotating highlights from your books. Tap a highlight to open its passage. Use **Restore previous SimpleUI Home** to return to your original layout. The CWA Home searches only the CWA catalog, including the EPUBs you linked from the device.
+
 The search menu also includes **Search Z-Library**, **CWA collections**, and **Search files**. With an updated CWA server, Z-Library results show covers when available, alongside edition information. Use the results menu to switch to the compact list. Tap a book for its synopsis and edition details.
 
 **CWA collections** includes **To Be Read**, **Shared with me**, and the shelves found in your cached CWA catalog. Books that still need to be downloaded are dimmed. Open **Downloaded collection** to see the corresponding native KOReader collection, including books you added by hand. In SimpleUI, use **Settings → Home Screen → Edit Home Screen Layout** to add **To Be Read** and **Collections** directly to Home. You can also add **Open CWA collections** as a **Custom Quick Action → Dispatcher Action**.

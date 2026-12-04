@@ -1,5 +1,6 @@
 local ConfirmBox = require("ui/widget/confirmbox")
 local CWACatalog = require("CWACatalog")
+local CWAHome = require("CWAHome")
 local CWALibrary = require("CWALibrary")
 local CWANotebook = require("CWANotebook")
 local Device = require("device")
@@ -28,7 +29,7 @@ end
 local CWASync = WidgetContainer:extend{
     name = "cwasync",
     title = _("Login to CWA Server"),
-    version = "1.5.0",  -- Plugin version
+    version = "1.6.0",  -- Plugin version
 
     push_timestamp = nil,
     pull_timestamp = nil,
@@ -132,7 +133,9 @@ function CWASync:init()
     self.ui.menu:registerToMainMenu(self)
     CWACatalog.installSearch(self)
     CWALibrary.watchStatus(self)
+    UIManager:nextTick(function() CWAHome.register(self) end)
     UIManager:scheduleIn(3, function()
+        CWAHome.register(self)
         CWALibrary.syncStatus(self)
         CWANotebook.sync(self, false)
     end)
@@ -447,6 +450,18 @@ If set to 0, updating progress based on page turns will be disabled.]]),
             {
                 text = _("CWA collections"),
                 callback = function() CWACatalog.showCollections(self) end,
+            },
+            {
+                text_func = function()
+                    return self.settings.cwa_home_active and _("Restore previous SimpleUI Home") or _("Use CWA Home in SimpleUI")
+                end,
+                enabled_func = function() return not self.ui.document end,
+                callback = function() CWAHome.toggle(self) end,
+            },
+            {
+                text = _("File manager (advanced)"),
+                enabled_func = function() return self.settings.cwa_home_active and not self.ui.document end,
+                callback = CWAHome.openFiles,
             },
             CWALibrary.menu(self),
             CWANotebook.menu(self),
@@ -1062,6 +1077,10 @@ end
 
 function CWASync:onCWASyncReturnFromPassage()
     CWANotebook.returnToReading(self)
+end
+
+function CWASync:onCWAHomePassage(entry)
+    return CWANotebook.gotoHomePassage(self, entry)
 end
 
 function CWASync:onAnnotationsModified()

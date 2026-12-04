@@ -25,7 +25,7 @@ local UI_WORK_SLICE = time.ms(25)
 local STAGING_NAME = "/.cwasync-downloads"
 
 -- Keep the attempt interval across Reader and File Manager instance changes.
-local last_attempt, running, confirming, status_run, last_status_attempt
+local last_attempt, running, confirming, status_run, last_status_attempt, linking
 local hash_overrides = {}
 
 local function fileExists(path)
@@ -250,7 +250,7 @@ local function reconcileFinished(plugin, config, account, books, run)
 end
 
 function Library.syncStatus(plugin, force)
-    if plugin.closed or status_run or running or not NetworkMgr:isConnected() then return end
+    if plugin.closed or status_run or running or linking or not NetworkMgr:isConnected() then return end
     local account, _, config = accountFor(plugin.settings)
     if not account or not next(account.books) then return end
     local now = UIManager:getTime()
@@ -278,7 +278,7 @@ function Library.watchStatus(plugin)
     if status_task then return end
     status_task = function()
         if not status_plugin or not NetworkMgr:isConnected() then return end
-        if status_run or running then
+        if status_run or running or linking then
             UIManager:scheduleIn(2, status_task)
         else
             Library.syncStatus(status_plugin, true)
@@ -401,7 +401,7 @@ end
 local function removalCandidates(account, available)
     local candidates = {}
     for id, record in pairs(account.books) do
-        if not available[id] and not record.removed and fileExists(record.path) and record.checksum
+        if not available[id] and not record.linked and not record.removed and fileExists(record.path) and record.checksum
                 and not activeReader(record.path) and not Collections.hasManualEntry(record.path)
                 and lfs.attributes(record.path, "size") == record.size
                 and Client.checksum(record.path) == record.checksum then
@@ -472,6 +472,112 @@ function Library.refreshBookCollections(plugin, book)
     end)
 end
 
+local function findExisting(root, known, checksums)
+    local candidates, folders = {}, { root }
+    while #folders > 0 do
+        local dir = table.remove(folders)
+        local ok, entries, handle = pcall(lfs.dir, dir)
+        if ok then
+            for name in entries, handle do
+                if name:sub(1, 1) ~= "." and name ~= "koreader" and name ~= "system"
+                        and not name:lower():match("%.sdr$") then
+                    local path = dir .. "/" .. name
+                    local mode = lfs.symlinkattributes(path, "mode")
+                    if mode == "directory" then
+                        folders[#folders + 1] = path
+                    elseif mode == "file" and name:lower():match("%.epub$") and not known[path] then
+                        local checksum = Client.checksum(path)
+                        local id = checksum and checksums[checksum:lower()]
+                        if id then
+                            local old = candidates[id]
+                            local has_notes = DocSettings:hasSidecarFile(path)
+                            if not old or (has_notes and not old.has_notes)
+                                    or (has_notes == old.has_notes and path < old.path) then
+                                candidates[id] = { path = path, checksum = checksum, has_notes = has_notes }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return candidates
+end
+
+function Library.linkExisting(plugin)
+    if plugin.closed or linking or running or status_run then
+        notify(_("A CWA sync is already running."))
+        return
+    end
+    local _account, key, config = accountFor(plugin.settings)
+    if not config then return notify(_("Log in to CWA first.")) end
+    if not NetworkMgr:isConnected() then return notify(_("Connect to Wi-Fi to link books.")) end
+    local root = require("device").home_dir or "/mnt/us"
+    root = ffiutil.realpath(root) or root
+    if root == "/" or not root:match("^/") then return end
+    linking = true
+    notify(_("Looking for existing EPUBs in your CWA library…"))
+    Trapper:wrap(function()
+        local ok, err = xpcall(function()
+            local run = { last_yield = time.now(), status_revision = status_revision }
+            local completed, body = runTransfer(run, function() return Client.fetch(config) end)
+            local books = completed and body and Client.decodeFeed(body)
+            if not books then return notify(_("Could not load the CWA library.")) end
+            local account, current_key = accountFor(plugin.settings)
+            if plugin.closed or current_key ~= key then return end
+            account = account or { books = {} }
+            local checksums, known, available = {}, {}, {}
+            for _, record in pairs(account.books) do known[record.path] = true end
+            for _, book in ipairs(books) do
+                local id = tostring(book.id)
+                local format = epubFormat(book)
+                if format then
+                    available[id] = book
+                    local function index(checksum)
+                        if type(checksum) == "string" then
+                            checksum = checksum:lower()
+                            local previous = checksums[checksum]
+                            checksums[checksum] = (previous == nil or previous == id) and id or false
+                        end
+                    end
+                    index(format.checksum)
+                    for _, checksum in ipairs(type(format.previous_checksums) == "table" and format.previous_checksums or {}) do
+                        index(checksum)
+                    end
+                end
+            end
+            local finished, matches = runTransfer(run, function() return findExisting(root, known, checksums) end)
+            local _account, active_key = accountFor(plugin.settings)
+            if not finished or not matches or plugin.closed or active_key ~= key then return end
+            local changed = 0
+            for id, match in pairs(matches) do
+                local book = available[id]
+                if book and not linkedRecord(account, book) and fileExists(match.path) then
+                    account.books[id] = {
+                        path = match.path, uuid = book.uuid, checksum = match.checksum, linked = true,
+                    }
+                    changed = changed + 1
+                end
+            end
+            if changed > 0 then
+                local settings = plugin.settings
+                settings.library_accounts = settings.library_accounts or {}
+                settings.library_accounts[key] = account
+                save(settings)
+                reconcileFinished(plugin, config, account, books, run)
+                Collections.sync(key, desiredCollections(settings, books, account, run), function() yieldToInput(run) end)
+                refreshFileManager()
+            end
+            notify(T(_("%1 existing EPUBs linked to CWA."), changed))
+        end, debug.traceback)
+        linking = nil
+        if not ok then
+            logger.warn("CWASync: could not link EPUBs:", err)
+            notify(_("Could not link existing books."))
+        end
+    end)
+end
+
 local function runSync(plugin, config, run, summary, requested)
     local settings = plugin.settings
     local account_key = md5(config.server .. "\n" .. config.username)
@@ -530,13 +636,14 @@ local function runSync(plugin, config, run, summary, requested)
         run.book_index = index
         local format = epubFormat(book)
         local record = account.books[tostring(book.id)]
-        if record and (record.uuid ~= book.uuid or (record.removed and lfs.symlinkattributes(record.path, "mode"))) then
+        if record and (record.uuid ~= book.uuid or (record.linked and not fileExists(record.path))
+                or (record.removed and lfs.symlinkattributes(record.path, "mode"))) then
             record = nil
         end
         local path = record and record.path
         local mode = path and lfs.symlinkattributes(path, "mode")
         local prior_checksum
-        if format and mode == "file" and not activeReader(path) then
+        if format and mode == "file" and not record.linked and not activeReader(path) then
             prior_checksum = checksumToReplace(format, path)
         end
         if format and (mode == nil or prior_checksum) then
@@ -642,6 +749,10 @@ function Library.sync(plugin, interactive, requested, callback)
     local now = UIManager:getTime()
     if not interactive and (not settings.library_auto_sync or not NetworkMgr:isConnected()
             or (last_attempt and now - last_attempt < AUTO_INTERVAL)) then return end
+    if linking then
+        if interactive then notify(_("Existing books are being linked to CWA.")) end
+        return
+    end
     if running then
         if interactive then notify(progressText(running)) end
         return
@@ -752,6 +863,10 @@ function Library.menu(plugin)
                 text = _("Cancel library sync"),
                 enabled_func = function() return running and not running.cancelled and not running.finalizing end,
                 callback = cancelSync,
+            },
+            {
+                text = _("Link existing EPUBs"),
+                callback = function() Library.linkExisting(plugin) end,
             },
             {
                 text = _("Sync library automatically"),
