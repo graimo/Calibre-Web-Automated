@@ -501,6 +501,12 @@ And just like that, Calibre-Web Automated should be up and running! **HOWEVER** 
 
 CWA now includes built-in KOReader syncing functionality, allowing you to sync your reading progress across devices using KOReader. This feature provides a modern, secure alternative to traditional KOReader sync servers. Navigate to `http://your-cwa-instance:8083/kosync` in your browser where you'll find download links and installation instructions for the CWA KOReader plugin.
 
+In KOReader, choose **CWA Progress Sync → Browse CWA catalog** to view your library before downloading. Dimmed rows marked **Not downloaded** open a book preview. Choose **Download** to transfer just that EPUB. The previously fetched catalog and book previews are available offline. Refresh the catalog to pick up changes from CWA.
+
+In SimpleUI, create a **Custom Quick Action**, choose **Dispatcher Action**, and select **Open CWA catalog**. Place the action on your Home screen or another SimpleUI bar.
+
+To enable **Search Z-Library** from the catalog, set `CWA_ZLIBRARY_URL` to the HTTPS origin of your Z-Library service and set `CWA_ZLIBRARY_USER_ID` and `CWA_ZLIBRARY_USER_KEY` to the two values from your existing session (`remix_userid` and `remix_userkey`). Configure them privately in the CWA container environment. Signed-in CWA users share that Z-Library session for searches. Update the values if the session expires.
+
 ---
 
 ## Local Development Setup

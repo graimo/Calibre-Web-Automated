@@ -12,7 +12,7 @@ from jinja2 import ChoiceLoader, DictLoader, FileSystemLoader
 from sqlalchemy.orm import Session
 from werkzeug.security import generate_password_hash
 
-from cps import csrf, reading_notebook, ub
+from cps import csrf, reading_notebook, ub, zlibrary_catalog
 from cps.cw_login import LoginManager
 
 
@@ -30,6 +30,7 @@ def app_data(tmp_path, monkeypatch):
     csrf.init_app(app)
     app.register_blueprint(reading_notebook.notebook)
     app.register_blueprint(protocol.kosync)
+    app.register_blueprint(zlibrary_catalog.catalog_web)
     app.jinja_loader = ChoiceLoader([
         DictLoader({"layout.html": "{% block body %}{% endblock %}{% block js %}{% endblock %}"}),
         FileSystemLoader(Path(reading_notebook.__file__).parent / "templates"),
@@ -60,6 +61,8 @@ def app_data(tmp_path, monkeypatch):
         ))
         monkeypatch.setattr(reading_notebook, "render_title_template", lambda template, **data: render_template(template, **data))
         monkeypatch.setattr(reading_notebook, "_", lambda value: value)
+        monkeypatch.setattr(zlibrary_catalog, "render_title_template", lambda template, **data: render_template(template, **data))
+        monkeypatch.setattr(zlibrary_catalog, "_", lambda value: value)
         yield app.test_client(), db
     engine.dispose()
 
@@ -138,3 +141,24 @@ def test_web_search_export_and_favorite_use_the_current_owner(app_data):
     markdown = client.get("/reading-notebook/export.md?favorites=1", headers=mine)
     assert r"\<img src\=example\>" in markdown.get_data(as_text=True)
     assert client.get("/reading-notebook/export.md", headers=other).get_data(as_text=True) == "# Reading Notebook\n"
+
+
+def test_catalog_routes_require_sign_in_and_use_the_same_search(app_data, monkeypatch):
+    client, _ = app_data
+    seen = []
+
+    def search(query, page):
+        seen.append((query, page))
+        return {"version": 1, "books": [{"title": "Found & read", "author": "Ada"}], "more": True}
+
+    monkeypatch.setattr(zlibrary_catalog, "search", search)
+    assert client.get("/kosync/catalog/zlibrary?q=read").status_code == 401
+    assert not seen
+    device_response = client.get("/kosync/catalog/zlibrary?q=read&page=2", headers=device(1))
+    assert device_response.status_code == 200
+    assert device_response.json["books"][0]["title"] == "Found & read"
+    web_response = client.get("/zlibrary?q=read&page=2", headers={"X-Test-User": "1"})
+    assert web_response.status_code == 200
+    assert "Found &amp; read" in web_response.get_data(as_text=True)
+    assert web_response.headers["Cache-Control"] == "private, no-store"
+    assert seen == [("read", 2), ("read", 2)]

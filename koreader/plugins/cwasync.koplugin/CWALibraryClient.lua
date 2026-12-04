@@ -9,6 +9,11 @@ local util = require("util")
 
 local Client = {}
 
+local function decode(body)
+    local reader = Json.decode
+    return pcall(reader, body, type(reader) == "table" and reader.simple or nil)
+end
+
 local function secureSocket(request)
     local ffi = require("ffi")
     local https = require("ssl.https")
@@ -95,27 +100,41 @@ local function request(config, address, sink, accept, body)
     return status, nil, headers
 end
 
-function Client.notebook(config, query, body)
+local function requestJson(config, path, max_bytes, body)
     local chunks, bytes = {}, 0
     local function sink(chunk)
         if chunk then
             bytes = bytes + #chunk
-            if bytes > 12 * 1024 * 1024 then return nil, "notebook response too large" end
+            if bytes > max_bytes then return nil, "CWA response too large" end
             chunks[#chunks + 1] = chunk
         end
         return 1
     end
     socketutil:set_timeout(socketutil.LARGE_BLOCK_TIMEOUT, socketutil.LARGE_TOTAL_TIMEOUT)
-    local status, err = request(config, config.server .. "/kosync/notebook" .. (query or ""),
-        sink, "application/json", body)
+    local status, err = request(config, config.server .. path, sink, "application/json", body)
     socketutil:reset_timeout()
     if not status then return nil, err end
-    if status ~= 200 then return nil, "HTTP " .. status, status end
-    local ok, response = pcall(Json.decode, table.concat(chunks))
+    local ok, response = decode(table.concat(chunks))
+    if status ~= 200 then
+        return nil, "HTTP " .. status, status, ok and type(response) == "table" and response.error
+    end
     if not ok or type(response) ~= "table" or response.version ~= 1 then
-        return nil, "invalid notebook response"
+        return nil, "invalid CWA response"
     end
     return response
+end
+
+function Client.notebook(config, query, body)
+    return requestJson(config, "/kosync/notebook" .. (query or ""), 12 * 1024 * 1024, body)
+end
+
+function Client.catalogDetails(config, book_id)
+    return requestJson(config, "/kosync/library/" .. tostring(book_id), 128 * 1024)
+end
+
+function Client.searchZLibrary(config, query, page)
+    local path = "/kosync/catalog/zlibrary?q=" .. url.escape(query) .. "&page=" .. page
+    return requestJson(config, path, 512 * 1024)
 end
 
 function Client.fetch(config)
@@ -126,14 +145,14 @@ function Client.fetch(config)
     if not status then return nil, err end
     local body = table.concat(chunks)
     if status ~= 200 then
-        local ok, payload = pcall(Json.decode, body)
+        local ok, payload = decode(body)
         return nil, "HTTP " .. status, status, ok and type(payload) == "table" and payload.error
     end
     return body
 end
 
 function Client.decodeFeed(body)
-    local ok, payload = pcall(Json.decode, body)
+    local ok, payload = decode(body)
     if not ok or type(payload) ~= "table" or payload.version ~= 1 or type(payload.books) ~= "table"
             or type(payload.count) ~= "number" or #payload.books ~= payload.count then
         return nil, "invalid library feed"

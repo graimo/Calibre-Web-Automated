@@ -49,7 +49,7 @@ from werkzeug.security import check_password_hash
 from sqlalchemy import func, desc
 from sqlalchemy.exc import SQLAlchemyError
 
-from ... import logger, ub, csrf, config, constants, reading_notebook, services, usermanagement
+from ... import logger, ub, csrf, config, constants, reading_notebook, services, usermanagement, zlibrary_catalog
 from ...render_template import render_title_template
 from ..models import KOSyncProgress
 from ..settings import is_koreader_sync_enabled
@@ -875,6 +875,41 @@ def sync_reading_notebook():
         return create_sync_response({"error": ERROR_INTERNAL, "message": "Could not access notebook"}, 500)
 
     response = jsonify(result)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+@kosync.get("/kosync/library/<int:book_id>")
+def get_catalog_details(book_id):
+    from ...library_feed import catalog_details
+
+    blocked = _require_kosync_enabled()
+    if blocked:
+        return blocked
+    user = authenticate_user()
+    if not user or user.role_anonymous():
+        return create_sync_response({"error": ERROR_UNAUTHORIZED_USER, "message": "Unauthorized"}, 401)
+    g.flask_httpauth_user = user
+    details = catalog_details(book_id)
+    if details is None:
+        return create_sync_response({"error": ERROR_INVALID_FIELDS, "message": "Book not found"}, 404)
+    response = jsonify(details)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+@kosync.get("/kosync/catalog/zlibrary")
+def search_zlibrary():
+    blocked = _require_kosync_enabled()
+    if blocked:
+        return blocked
+    user = authenticate_user()
+    if not user or user.role_anonymous():
+        return create_sync_response({"error": ERROR_UNAUTHORIZED_USER, "message": "Unauthorized"}, 401)
+    try:
+        response = jsonify(zlibrary_catalog.search(request.args.get("q", ""), request.args.get("page", 1, type=int)))
+    except zlibrary_catalog.CatalogError as error:
+        return create_sync_response({"error": error.code}, error.status)
     response.headers["Cache-Control"] = "private, no-store"
     return response
 

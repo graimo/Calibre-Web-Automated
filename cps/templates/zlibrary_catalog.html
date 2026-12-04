@@ -1,0 +1,36 @@
+{% extends "layout.html" %}
+{% block body %}
+<h1>{{ _('Search Z-Library') }}</h1>
+<form method="get" action="{{ url_for('zlibrary_catalog.browse') }}" class="form-inline" role="search">
+  <label for="zlibrary-search" class="sr-only">{{ _('Title or author') }}</label>
+  <input id="zlibrary-search" type="search" class="form-control" name="q" value="{{ query }}"
+         placeholder="{{ _('Title or author') }}" maxlength="200" required>
+  <button type="submit" class="btn btn-primary">{{ _('Search') }}</button>
+</form>
+{% if failure %}
+  <p class="alert alert-warning" role="status">{{ failure }}</p>
+{% elif results %}
+  <hr>
+  {% for book in results.books %}
+    <article class="panel panel-default">
+      <div class="panel-heading">
+        <h2 class="panel-title">{{ book.title }}</h2>
+        <small>{{ [book.author, book.language, book.year, book.format, book.size]|select|join(' · ') }}</small>
+      </div>
+      {% if book.description %}<div class="panel-body">{{ book.description }}</div>{% endif %}
+    </article>
+  {% else %}
+    <p>{{ _('No EPUBs found.') }}</p>
+  {% endfor %}
+  {% if current_page > 1 or results.more %}
+    <nav aria-label="{{ _('Pages') }}">
+      {% if current_page > 1 %}
+        <a class="btn btn-default" href="{{ url_for('zlibrary_catalog.browse', q=query, page=current_page - 1) }}">{{ _('Previous') }}</a>
+      {% endif %}
+      {% if results.more %}
+        <a class="btn btn-default" href="{{ url_for('zlibrary_catalog.browse', q=query, page=current_page + 1) }}">{{ _('Next') }}</a>
+      {% endif %}
+    </nav>
+  {% endif %}
+{% endif %}
+{% endblock %}

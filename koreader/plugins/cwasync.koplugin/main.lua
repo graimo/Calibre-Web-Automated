@@ -1,4 +1,5 @@
 local ConfirmBox = require("ui/widget/confirmbox")
+local CWACatalog = require("CWACatalog")
 local CWALibrary = require("CWALibrary")
 local CWANotebook = require("CWANotebook")
 local Device = require("device")
@@ -27,7 +28,7 @@ end
 local CWASync = WidgetContainer:extend{
     name = "cwasync",
     title = _("Login to CWA Server"),
-    version = "1.2.0",  -- Plugin version
+    version = "1.3.0",  -- Plugin version
 
     push_timestamp = nil,
     pull_timestamp = nil,
@@ -96,6 +97,12 @@ function CWASync:init()
         category = "none",
         event = "CWASyncLibrary",
         title = _("Sync CWA library"),
+        general = true,
+    })
+    Dispatcher:registerAction("cwasync_open_catalog", {
+        category = "none",
+        event = "CWASyncOpenCatalog",
+        title = _("Open CWA catalog"),
         general = true,
     })
     Dispatcher:registerAction("cwasync_book_passages", {
@@ -415,6 +422,10 @@ If set to 0, updating progress based on page turns will be disabled.]]),
                     self:getProgress(true, true)
                 end,
                 separator = true,
+            },
+            {
+                text = _("Browse CWA catalog"),
+                callback = function() CWACatalog.show(self) end,
             },
             CWALibrary.menu(self),
             CWANotebook.menu(self),
@@ -1009,6 +1020,10 @@ end
 
 function CWASync:onCWASyncLibrary()
     CWALibrary.sync(self, true)
+end
+
+function CWASync:onCWASyncOpenCatalog()
+    CWACatalog.show(self)
 end
 
 function CWASync:onCWASyncBookPassages()

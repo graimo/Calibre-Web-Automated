@@ -34,6 +34,7 @@ def main():
     from .remotelogin import remotelogin
     from .progress_syncing.protocols.kosync import kosync
     from .reading_notebook import notebook
+    from .zlibrary_catalog import catalog_web, enabled as zlibrary_catalog_enabled
     from .duplicates import duplicates
     try:
         from .kobo import kobo, get_kobo_activated
@@ -84,6 +85,8 @@ def main():
     app.register_blueprint(editbook)
     app.register_blueprint(kosync)
     app.register_blueprint(notebook)
+    app.register_blueprint(catalog_web)
+    app.jinja_env.globals["zlibrary_catalog_enabled"] = zlibrary_catalog_enabled
     app.register_blueprint(duplicates)
     if kobo_available:
         app.register_blueprint(kobo)

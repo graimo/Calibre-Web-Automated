@@ -189,3 +189,26 @@ def build_library_payload(user, formats=("EPUB",), download_url=None):
         "count": len(entries),
         "books": entries,
     }
+
+
+def catalog_details(book_id):
+    """Return preview metadata from the same filtered library as the feed."""
+    from bs4 import BeautifulSoup
+    from . import calibre_db
+
+    book = calibre_db.get_filtered_book(book_id)
+    if book is None:
+        return None
+    description = ""
+    if book.comments and book.comments[0].text:
+        markup = BeautifulSoup(book.comments[0].text, "html.parser")
+        for node in markup(["script", "style"]):
+            node.decompose()
+        description = markup.get_text(" ", strip=True)[:16000]
+    return {
+        "version": 1,
+        "uuid": book.uuid,
+        "description": description,
+        "languages": [language.lang_code for language in book.languages],
+        "publisher": book.publishers[0].name if book.publishers else "",
+    }

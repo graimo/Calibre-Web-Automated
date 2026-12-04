@@ -277,7 +277,7 @@ local function desiredCollections(settings, books, account, run)
     return wanted
 end
 
-local function runSync(plugin, config, run, summary)
+local function runSync(plugin, config, run, summary, requested)
     local settings = plugin.settings
     local account_key = md5(config.server .. "\n" .. config.username)
     settings.library_accounts = settings.library_accounts or {}
@@ -309,6 +309,17 @@ local function runSync(plugin, config, run, summary)
         logger.warn("CWASync: library feed rejected:", feed_error)
         return _("The CWA server returned an invalid library list.")
     end
+    local queue = books
+    if requested then
+        queue = {}
+        for _, book in ipairs(books) do
+            if book.id == requested.id and book.uuid == requested.uuid and epubFormat(book) then
+                queue[1] = book
+                break
+            end
+        end
+        if #queue == 0 then return _("This EPUB is no longer available to download from CWA.") end
+    end
     if not util.makePath(config.directory) then
         return _("Could not create the CWA download folder.")
     end
@@ -317,8 +328,8 @@ local function runSync(plugin, config, run, summary)
     local available = {}
     for _, book in ipairs(books) do available[tostring(book.id)] = true end
 
-    run.book_count = #books
-    for index, book in ipairs(books) do
+    run.book_count = #queue
+    for index, book in ipairs(queue) do
         yieldToInput(run)
         if run.cancelled then break end
         run.book_index = index
@@ -372,7 +383,7 @@ local function runSync(plugin, config, run, summary)
     Collections.sync(account_key, desiredCollections(settings, books, account, run), function()
         yieldToInput(run)
     end)
-    if run.cancelled or account.pending or settings.library_removal == "never" then return end
+    if requested or run.cancelled or account.pending or settings.library_removal == "never" then return end
     local candidates = removalCandidates(account, available)
     if not next(candidates) then return end
     if settings.library_removal == "automatic" then
@@ -410,7 +421,19 @@ local function progressText(run)
     return _("Checking the CWA library…")
 end
 
-function Library.sync(plugin, interactive)
+function Library.localPath(plugin, book)
+    local settings = plugin.settings
+    local server = Client.serverAddress(settings.server)
+    if not server or not settings.username or not settings.password then return end
+    local account_key = md5(server .. "\n" .. settings.username)
+    local account = (settings.library_accounts or {})[account_key]
+    local record = account and account.books[tostring(book.id)]
+    if record and record.uuid == book.uuid and not record.removed and fileExists(record.path) then
+        return record.path
+    end
+end
+
+function Library.sync(plugin, interactive, requested, callback)
     if plugin.closed then return end
     local settings = plugin.settings
     local now = UIManager:getTime()
@@ -431,7 +454,7 @@ function Library.sync(plugin, interactive)
     end
     if interactive and not NetworkMgr:isConnected() then
         NetworkMgr:runWhenOnline(function()
-            if NetworkMgr:isConnected() then Library.sync(plugin, true) end
+            if NetworkMgr:isConnected() then Library.sync(plugin, true, requested, callback) end
         end)
         return
     end
@@ -441,14 +464,18 @@ function Library.sync(plugin, interactive)
         password = settings.password,
         directory = settings.library_directory or DEFAULT_DIRECTORY,
     }
-    last_attempt = now
+    if not requested then last_attempt = now end
     local run = { last_yield = time.now() }
     running = run
-    if interactive then notify(_("Syncing the CWA library in the background.")) end
+    if requested then
+        notify(T(_("Downloading %1 in the background."), requested.title))
+    elseif interactive then
+        notify(_("Syncing the CWA library in the background."))
+    end
     Trapper:wrap(function()
         local summary = { new = 0, updated = 0, removed = 0, errors = 0 }
         local ok, message, ask = xpcall(function()
-            return runSync(plugin, config, run, summary)
+            return runSync(plugin, config, run, summary, requested)
         end, debug.traceback)
         running = nil
         if not ok then
@@ -457,7 +484,16 @@ function Library.sync(plugin, interactive)
         end
         local function done()
             if summary.new + summary.updated + summary.removed > 0 then refreshFileManager() end
-            if interactive then
+            if requested then
+                if run.cancelled then
+                    notify(_("Download cancelled."))
+                elseif message or summary.errors > 0 or not Library.localPath(plugin, requested) then
+                    notify(message or _("Could not download this EPUB."))
+                else
+                    notify(T(_("%1 is ready to open."), requested.title))
+                    if callback then callback() end
+                end
+            elseif interactive then
                 local totals = T(_("CWA library: %1 new, %2 updated, %3 removed, %4 errors."),
                     summary.new, summary.updated, summary.removed, summary.errors + (message and 1 or 0))
                 if run.cancelled then totals = _("Library sync cancelled.") .. "\n\n" .. totals end
