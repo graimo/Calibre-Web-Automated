@@ -8,6 +8,7 @@ from zipfile import ZipFile
 
 from flask import Flask
 import pytest
+from werkzeug.datastructures import MultiDict
 
 from cps import library_control, library_feed, zlibrary_catalog
 
@@ -62,6 +63,61 @@ def test_search_uses_configured_origin_and_only_returns_epub_metadata(provider, 
         "format": "EPUB", "size": "", "description": "Anteprima",
         "series": "", "pages": None, "isbn": "",
     }]
+
+
+def test_search_passes_combined_filters_and_only_offers_epub_imports(provider, monkeypatch):
+    app = Flask(__name__)
+    app.secret_key = "filter-test"
+
+    def post(url, **kwargs):
+        assert kwargs["data"] == {"message": "Books", "page": 2, "limit": 20,
+                                 "languages[0]": "italian", "languages[1]": "french",
+                                 "extensions[0]": "pdf", "extensions[1]": "epub"}
+        return RemoteResponse(200, {"books": [
+            {"title": "PDF", "id": 1, "hash": "abc123", "extension": "PDF"},
+            {"title": "EPUB", "id": 2, "hash": "def456", "extension": "EPUB"},
+            {"title": "MOBI", "id": 3, "hash": "abc456", "extension": "MOBI"},
+        ], "pagination": {"total_items": 60}})
+
+    monkeypatch.setattr(zlibrary_catalog.requests, "post", post)
+    with app.app_context():
+        result = zlibrary_catalog.search("Books", 2, import_user=7, languages=("italian", "french"),
+                                         formats=("pdf", "epub"))
+    assert result["filters"] == {"languages": ("italian", "french"), "formats": ("pdf", "epub")}
+    assert result["more"]
+    assert [book["format"] for book in result["books"]] == ["PDF", "EPUB"]
+    assert "import_token" not in result["books"][0] and result["books"][1]["import_token"]
+
+
+def test_blank_format_searches_all_and_omitted_filter_keeps_epub_default(provider, monkeypatch):
+    assert zlibrary_catalog.requested_filters(MultiDict()) == ((), ("epub",))
+    filters = MultiDict([("format", ""), ("language", "Italian"), ("language", "italian"),
+                         ("language", "german&order=unsafe")])
+    languages, formats = zlibrary_catalog.requested_filters(filters)
+    assert (languages, formats) == (("italian",), ())
+
+    def post(url, **kwargs):
+        assert set(kwargs["data"]) == {"message", "page", "limit", "languages[0]"}
+        return RemoteResponse(200, {"books": [{"title": "PDF", "extension": "pdf"}]})
+
+    monkeypatch.setattr(zlibrary_catalog.requests, "post", post)
+    assert zlibrary_catalog.search("Books", languages=languages, formats=formats)["books"][0]["format"] == "PDF"
+
+
+def test_filter_options_include_provider_languages_and_fallback(provider, monkeypatch):
+    def get(url, **kwargs):
+        assert url.endswith("/eapi/info/languages")
+        return RemoteResponse(200, {"languages": {"kurdish": "Kurdî", "../invalid": "Hidden"}})
+
+    zlibrary_catalog._provider_languages.cache_clear()
+    monkeypatch.setattr(zlibrary_catalog.requests, "get", get)
+    try:
+        options = zlibrary_catalog.filter_options()
+        assert dict(options["languages"])["kurdish"] == "Kurdî"
+        assert "italian" in dict(options["languages"]) and "../invalid" not in dict(options["languages"])
+        assert "epub" in options["formats"] and "pdf" in options["formats"]
+    finally:
+        zlibrary_catalog._provider_languages.cache_clear()
 
 
 @pytest.mark.parametrize("book_hash", ["aB12c3", "Zr_8-X", "ABCD0123"])

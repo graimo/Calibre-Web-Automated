@@ -1,3 +1,27 @@
+document.querySelectorAll(".zlc-filter").forEach((filter) => {
+    const inputs = [...filter.querySelectorAll('input[type="checkbox"]')];
+    const value = filter.querySelector(".zlc-filter-value");
+    filter.addEventListener("change", () => {
+        value.textContent = inputs.filter((input) => input.checked)
+            .map((input) => input.closest("label").textContent.trim()).join(", ") || value.dataset.all;
+    });
+    const finder = filter.querySelector(".zlc-filter-find");
+    if (finder) {
+        const search = finder.querySelector("input");
+        finder.hidden = false;
+        search.addEventListener("input", () => {
+            const query = search.value.trim().toLocaleLowerCase();
+            inputs.forEach((input) => {
+                const label = input.closest("label");
+                label.hidden = !`${label.textContent} ${input.value}`.toLocaleLowerCase().includes(query);
+            });
+        });
+        search.addEventListener("keydown", (event) => {
+            if (event.key === "Enter") event.preventDefault();
+        });
+    }
+});
+
 document.querySelectorAll(".zlc-import").forEach((form) => {
     const button = form.querySelector("button");
     const status = form.querySelector("[role=status]");

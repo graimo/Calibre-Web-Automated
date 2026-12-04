@@ -201,8 +201,8 @@ def test_catalog_routes_require_sign_in_and_use_the_same_search(app_data, monkey
     client.application.after_request(web.add_security_headers)
     seen = []
 
-    def search(query, page, *, include_covers=False, import_user=None):
-        seen.append((query, page, include_covers, import_user))
+    def search(query, page, *, include_covers=False, import_user=None, languages=(), formats=()):
+        seen.append((query, page, include_covers, import_user, languages, formats))
         book = {"title": "Found & read", "author": "Ada", "pages": 1, "format": "EPUB",
                 "description": "First paragraph.\n\nSecond paragraph with <unsafe> markup."}
         if include_covers:
@@ -212,16 +212,25 @@ def test_catalog_routes_require_sign_in_and_use_the_same_search(app_data, monkey
         return {"version": 1, "books": [book], "more": True}
 
     monkeypatch.setattr(zlibrary_catalog, "search", search)
+    monkeypatch.setattr(zlibrary_catalog, "filter_options", lambda *_: {
+        "languages": [("italian", "Italian")], "formats": ["epub", "pdf"],
+    })
     assert client.get("/kosync/catalog/zlibrary?q=read").status_code == 401
+    assert client.get("/kosync/catalog/zlibrary/filters").status_code == 401
+    options = client.get("/kosync/catalog/zlibrary/filters", headers=device(1))
+    assert options.json == {"version": 1, "languages": [["italian", "Italian"]], "formats": ["epub", "pdf"]}
+    assert options.headers["Cache-Control"] == "private, no-store"
     assert not seen
     device_response = client.get("/kosync/catalog/zlibrary?q=read&page=2", headers=device(1))
     assert device_response.status_code == 200
     assert device_response.json["books"][0]["title"] == "Found & read"
     assert "cover" not in device_response.json["books"][0]
     assert device_response.json["import_enabled"] is True
-    illustrated = client.get("/kosync/catalog/zlibrary?q=read&page=2&covers=1", headers=device(1))
+    illustrated = client.get("/kosync/catalog/zlibrary?q=read&page=2&covers=1&language=italian&format=epub&format=pdf",
+                             headers=device(1))
     assert illustrated.json["books"][0]["cover"] == "https://covers.example.test/one.jpg"
-    web_response = client.get("/zlibrary?q=read&page=2", headers={"X-Test-User": "1"})
+    web_response = client.get("/zlibrary?q=read&page=2&language=italian&format=epub&format=pdf",
+                              headers={"X-Test-User": "1"})
     assert web_response.status_code == 200
     assert "Found &amp; read" in web_response.get_data(as_text=True)
     assert b"https://covers.example.test/one.jpg" in web_response.data
@@ -231,7 +240,9 @@ def test_catalog_routes_require_sign_in_and_use_the_same_search(app_data, monkey
     assert web_response.headers["Cache-Control"] == "private, no-store"
     assert "img-src 'self' https://covers.example.test data:" in web_response.headers["Content-Security-Policy"]
     assert "covers.example.test" not in device_response.headers["Content-Security-Policy"]
-    assert seen == [("read", 2, False, 1), ("read", 2, True, 1), ("read", 2, True, 1)]
+    assert seen == [("read", 2, False, 1, (), ("epub",)),
+                    ("read", 2, True, 1, ("italian",), ("epub", "pdf")),
+                    ("read", 2, True, 1, ("italian",), ("epub", "pdf"))]
 
 
 def test_browser_zlibrary_import_checks_csrf_and_reports_the_book_when_ready(app_data, monkeypatch):
@@ -334,8 +345,9 @@ def test_zlibrary_settings_admin_csrf_and_encrypted_session(app_data, monkeypatc
     confirmed = client.get(path, headers=admin)
     assert b"Account connected" in confirmed.data and b"saved-session-key" not in confirmed.data
 
-    def search(connection, query, page):
+    def search(connection, query, page, languages, formats):
         assert connection == (origin, "123", "saved-session-key")
+        assert (languages, formats) == ((), ("epub",))
         return {"books": []}
 
     monkeypatch.setattr(zlibrary_catalog, "_post_search", search)

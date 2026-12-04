@@ -4,6 +4,7 @@
 
 from contextlib import contextmanager
 import fcntl
+from functools import lru_cache
 from hashlib import sha256
 import json
 import os
@@ -42,6 +43,17 @@ BOOK_ID = re.compile(r"[1-9][0-9]{0,17}\Z")
 BOOK_HASH = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 LEGACY_BOOK_HASH = re.compile(r"[a-fA-F0-9]{8,64}\Z")
 PROVIDER_CLIENT = "Calibre-Web-Automated"
+LANGUAGE_KEY = re.compile(r"[a-z][a-z0-9_]{0,39}\Z")
+FORMAT_KEY = re.compile(r"[a-z0-9]{1,12}\Z")
+SEARCH_FORMATS = ("epub", "pdf", "mobi", "azw3", "azw", "fb2", "cbz", "djvu", "djv", "lit", "rtf", "txt")
+DEFAULT_FORMATS = ("epub",)
+FALLBACK_LANGUAGES = {
+    "arabic": "Arabic", "brazilian": "Brazilian Portuguese", "chinese": "Chinese", "dutch": "Dutch",
+    "english": "English", "french": "French", "german": "German", "hindi": "Hindi", "italian": "Italian",
+    "japanese": "Japanese", "korean": "Korean", "polish": "Polish", "portuguese": "Portuguese",
+    "russian": "Russian", "spanish": "Spanish", "swedish": "Swedish", "turkish": "Turkish",
+    "ukrainian": "Ukrainian",
+}
 IMPORT_IDENTIFIER = "cwa-zlibrary"
 IMPORT_FILENAME = re.compile(r"cwa-zlibrary-([a-f0-9]{64})\.epub\Z")
 TOKEN_AGE = 24 * 60 * 60
@@ -114,8 +126,8 @@ def enabled():
     return _configuration() is not None
 
 
-def _provider_json(send, url, headers=None, cookies=None, **kwargs):
-    deadline = monotonic() + 25
+def _provider_json(send, url, headers=None, cookies=None, *, timeout=(4, 12), time_budget=25, **kwargs):
+    deadline = monotonic() + time_budget
     request_headers = {"Accept": "application/json", "User-Agent": PROVIDER_CLIENT}
     if urlsplit(url).path.startswith("/eapi/"):
         request_headers["source"] = PROVIDER_CLIENT
@@ -124,7 +136,7 @@ def _provider_json(send, url, headers=None, cookies=None, **kwargs):
         with send(
             url, cookies=cookies,
             headers=request_headers,
-            timeout=(4, 12), stream=True, allow_redirects=False, **kwargs,
+            timeout=timeout, stream=True, allow_redirects=False, **kwargs,
         ) as response:
             if response.status_code == 429:
                 raise CatalogError("provider_limit", 429)
@@ -147,11 +159,14 @@ def _post_json(url, data, headers=None, cookies=None):
     return _provider_json(requests.post, url, headers, cookies, data=data)
 
 
-def _post_search(configuration, query, page):
+def _post_search(configuration, query, page, languages, formats):
     origin, user, key = configuration
+    data = {"message": query, "page": page, "limit": PAGE_SIZE}
+    for parameter, values in (("languages", languages), ("extensions", formats)):
+        data.update((f"{parameter}[{index}]", value) for index, value in enumerate(values))
     status, document = _post_json(
         origin + "/eapi/book/search",
-        data={"message": query, "page": page, "limit": PAGE_SIZE, "extensions[0]": "epub"},
+        data=data,
         cookies={"remix_userid": user, "remix_userkey": key},
     )
     if status in (400, 401, 403):
@@ -247,6 +262,46 @@ def _plain(value, limit):
     return str(value).strip()[:limit]
 
 
+def _filter_values(values, pattern, limit):
+    keys = (_plain(value, 80).lower() for value in values)
+    return tuple(dict.fromkeys(key for key in keys if pattern.fullmatch(key)))[:limit]
+
+
+def requested_filters(parameters):
+    languages = _filter_values(parameters.getlist("language"), LANGUAGE_KEY, 192)
+    formats = _filter_values(parameters.getlist("format"), FORMAT_KEY, 16) if "format" in parameters else DEFAULT_FORMATS
+    return languages, formats
+
+
+@lru_cache(maxsize=8)
+def _provider_languages(origin, _interval):
+    configuration = _configuration()
+    if not configuration or configuration[0] != origin:
+        return {}
+    _, user, key = configuration
+    try:
+        _, document = _provider_json(requests.get, origin + "/eapi/info/languages",
+                                     cookies={"remix_userid": user, "remix_userkey": key},
+                                     timeout=(2, 3), time_budget=5)
+    except CatalogError:
+        return {}
+    languages = document.get("languages") if document else None
+    return {key: _plain(name, 80) for key, name in languages.items()
+            if LANGUAGE_KEY.fullmatch(key) and _plain(name, 80)} if isinstance(languages, dict) else {}
+
+
+def filter_options(languages=(), formats=()):
+    configuration = _configuration()
+    name_by_language = {key: key.replace("_", " ").title() for key in languages}
+    name_by_language.update(FALLBACK_LANGUAGES)
+    if configuration:
+        name_by_language.update(_provider_languages(configuration[0], int(monotonic() // 900)))
+    return {
+        "languages": sorted(name_by_language.items(), key=lambda item: item[1].casefold()),
+        "formats": tuple(dict.fromkeys((*SEARCH_FORMATS, *formats))),
+    }
+
+
 def _cover_url(value):
     if not isinstance(value, str) or len(value) > 2048:
         return None
@@ -283,8 +338,11 @@ def _serializer():
     return URLSafeTimedSerializer(current_app.secret_key, salt="cwa-zlibrary-import-v1")
 
 
-def _safe_entry(row, include_covers, import_user, origin):
-    if not isinstance(row, dict) or _plain(row.get("extension"), 12).lower() != "epub":
+def _safe_entry(row, include_covers, import_user, origin, formats):
+    if not isinstance(row, dict):
+        return None
+    extension = _plain(row.get("extension"), 16).lower()
+    if not FORMAT_KEY.fullmatch(extension) or (formats and extension not in formats):
         return None
     title = _plain(row.get("title"), 512)
     if not title:
@@ -301,27 +359,27 @@ def _safe_entry(row, include_covers, import_user, origin):
         "pages": int(pages) if re.fullmatch(r"[1-9][0-9]{0,6}", pages) else None,
         "isbn": identifier if re.fullmatch(r"[0-9]{13}|[0-9]{9}[0-9Xx]", isbn) else "",
         "year": _plain(row.get("year"), 12),
-        "format": "EPUB",
+        "format": extension.upper(),
         "size": _plain(row.get("filesizeString") or row.get("filesize"), 32),
         "description": _synopsis(row.get("description")),
     }
     if include_covers:
         entry["cover"] = _cover_url(row.get("cover"))
-    if import_user is not None:
+    if extension == "epub" and import_user is not None:
         book_id, book_hash = str(row.get("id")), row.get("hash")
         if BOOK_ID.fullmatch(book_id) and isinstance(book_hash, str) and BOOK_HASH.fullmatch(book_hash):
             entry["import_token"] = _serializer().dumps([import_user, origin, book_id, book_hash])
     return entry
 
 
-def search(query, page=1, *, include_covers=False, import_user=None):
+def search(query, page=1, *, include_covers=False, import_user=None, languages=(), formats=DEFAULT_FORMATS):
     query = query.strip()
     if not 1 <= len(query) <= 200 or not 1 <= page <= MAX_PAGE:
         raise CatalogError("invalid_query", 400)
     configuration = _configuration()
     if configuration is None:
         raise CatalogError("not_configured", 503)
-    document = _post_search(configuration, query, page)
+    document = _post_search(configuration, query, page, languages, formats)
     exact = document.get("exactMatch")
     books = document.get("books", exact.get("books", []) if isinstance(exact, dict) else [])
     if isinstance(books, dict) and "id" in books:
@@ -329,13 +387,13 @@ def search(query, page=1, *, include_covers=False, import_user=None):
     if not isinstance(books, list):
         raise CatalogError("provider_unavailable", 502)
     entries = [item for row in books[:PAGE_SIZE]
-               if (item := _safe_entry(row, include_covers, import_user, configuration[0]))]
+               if (item := _safe_entry(row, include_covers, import_user, configuration[0], formats))]
     pagination = document.get("pagination")
     try:
         total = int(pagination["total_items"])
     except (KeyError, TypeError, ValueError, OverflowError):
         total = None
-    return {"version": 1, "books": entries, "page": page,
+    return {"version": 1, "books": entries, "page": page, "filters": {"languages": languages, "formats": formats},
             "more": page < MAX_PAGE and (total > page * PAGE_SIZE if total is not None else len(books) >= PAGE_SIZE)}
 
 
@@ -537,9 +595,11 @@ def browse():
     page = max(1, min(request.args.get("page", 1, type=int), MAX_PAGE))
     results, failure = None, None
     blocked = import_block_reason(current_user)
+    languages, formats = requested_filters(request.args)
     if query:
         try:
-            results = search(query, page, include_covers=True, import_user=current_user.id if not blocked else None)
+            results = search(query, page, include_covers=True, import_user=current_user.id if not blocked else None,
+                             languages=languages, formats=formats)
             g.zlibrary_cover_origins = sorted({
                 f"https://{urlsplit(book['cover']).netloc}" for book in results["books"] if book.get("cover")
             })
@@ -553,6 +613,8 @@ def browse():
     return _private_response(
         "zlibrary_catalog.html", title=_("Search Z-Library"), page="zlibrary",
         query=query, results=results, failure=failure, current_page=page,
+        languages=languages, formats=formats, options=filter_options(languages, formats),
+        search_params={"q": query, "language": languages, "format": formats or [""]},
         import_block=_import_message(blocked) if blocked else None,
     )
 
@@ -594,4 +656,6 @@ def import_from_browser():
     flash(result["message"], "success" if status == 200 else "error")
     query = request.form.get("q", "")[:200]
     page = max(1, min(request.form.get("page", 1, type=int), MAX_PAGE))
-    return redirect(url_for("zlibrary_catalog.browse", q=query, page=page), code=303)
+    languages, formats = requested_filters(request.form)
+    return redirect(url_for("zlibrary_catalog.browse", q=query, page=page, language=languages,
+                            format=formats or [""]), code=303)

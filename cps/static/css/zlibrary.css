@@ -36,12 +36,15 @@ body.blur .zlc {
 }
 
 .zlc-search {
-    display: flex;
-    gap: .8rem;
     max-width: 48rem;
 }
 
-.zlc .zlc-search input {
+.zlc-search-query {
+    display: flex;
+    gap: .8rem;
+}
+
+.zlc .zlc-search input[type="search"] {
     flex: 1;
     min-width: 0;
     min-height: 4.4rem;
@@ -51,9 +54,73 @@ body.blur .zlc {
     font-size: 1.6rem;
 }
 
-.zlc .zlc-search input::placeholder {
+.zlc .zlc-search input[type="search"]::placeholder {
     color: var(--zlc-muted);
     opacity: 1;
+}
+
+.zlc-filters {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+    gap: .8rem;
+    margin-top: .8rem;
+}
+
+.zlc-filter {
+    border: 1px solid var(--zlc-line);
+    border-radius: .4rem;
+    background: var(--zlc-paper);
+}
+
+.zlc-filter summary {
+    padding: .8rem 1.2rem;
+    cursor: pointer;
+}
+
+.zlc-filter-value {
+    display: block;
+    margin-inline-start: 1.6rem;
+    overflow: hidden;
+    color: var(--zlc-muted);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.zlc-filter-panel {
+    padding: .4rem 1.2rem 1rem;
+}
+
+.zlc-filter-find {
+    width: 100%;
+    margin-bottom: .6rem;
+}
+
+.zlc-filter-options {
+    max-height: 18rem;
+    overflow: auto;
+}
+
+.zlc-filter-options label {
+    display: flex;
+    align-items: baseline;
+    gap: .7rem;
+    min-height: 3.2rem;
+    margin: 0;
+    padding: .45rem .2rem;
+    font-weight: 400;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+}
+
+.zlc-filter-find[hidden],
+.zlc-filter-options label[hidden] {
+    display: none;
+}
+
+.zlc-filter :focus-visible {
+    outline: 2px solid var(--zlc-link);
+    outline-offset: 1px;
 }
 
 .zlc-results {

@@ -7,10 +7,49 @@
   <header class="zlc-header">
     <h1 id="zlc-heading">{{ _('Search Z-Library') }}</h1>
     <form method="get" action="{{ url_for('zlibrary_catalog.browse') }}" class="zlc-search" role="search">
-      <label for="zlibrary-search" class="sr-only">{{ _('Title or author') }}</label>
-      <input id="zlibrary-search" type="search" class="form-control" name="q" value="{{ query }}"
-             placeholder="{{ _('Title or author') }}" maxlength="200" required>
-      <button type="submit" class="btn btn-primary">{{ _('Search') }}</button>
+      <div class="zlc-search-query">
+        <label for="zlibrary-search" class="sr-only">{{ _('Title or author') }}</label>
+        <input id="zlibrary-search" type="search" class="form-control" name="q" value="{{ query }}"
+               placeholder="{{ _('Title or author') }}" maxlength="200" required>
+        <button type="submit" class="btn btn-primary">{{ _('Search') }}</button>
+      </div>
+      <input type="hidden" name="format" value="">
+      <div class="zlc-filters">
+        <details class="zlc-filter">
+          <summary><strong>{{ _('Language') }}</strong>
+            <span class="zlc-filter-value" data-all="{{ _('Any language') }}">
+              {{ (options.languages | selectattr('0', 'in', languages) | map(attribute='1') | join(', ')) or _('Any language') }}
+            </span>
+          </summary>
+          <div class="zlc-filter-panel">
+            <label class="zlc-filter-find" hidden>
+              <span class="sr-only">{{ _('Find a language') }}</span>
+              <input type="search" class="form-control" placeholder="{{ _('Find a language') }}">
+            </label>
+            <fieldset class="zlc-filter-options">
+              <legend class="sr-only">{{ _('Languages') }}</legend>
+              {% for key, label in options.languages %}
+                <label><input type="checkbox" name="language" value="{{ key }}" {% if key in languages %}checked{% endif %}> {{ label }}</label>
+              {% endfor %}
+            </fieldset>
+          </div>
+        </details>
+        <details class="zlc-filter">
+          <summary><strong>{{ _('Format') }}</strong>
+            <span class="zlc-filter-value" data-all="{{ _('All formats') }}">
+              {{ (formats | map('upper') | join(', ')) or _('All formats') }}
+            </span>
+          </summary>
+          <div class="zlc-filter-panel">
+            <fieldset class="zlc-filter-options">
+              <legend class="sr-only">{{ _('Formats') }}</legend>
+              {% for key in options.formats %}
+                <label><input type="checkbox" name="format" value="{{ key }}" {% if key in formats %}checked{% endif %}> {{ key|upper }}</label>
+              {% endfor %}
+            </fieldset>
+          </div>
+        </details>
+      </div>
     </form>
   </header>
 
@@ -54,9 +93,15 @@
                   <input type="hidden" name="start" value="1">
                   <input type="hidden" name="q" value="{{ query }}">
                   <input type="hidden" name="page" value="{{ current_page }}">
+                  {% for key in languages %}<input type="hidden" name="language" value="{{ key }}">{% endfor %}
+                  {% for key in formats or [''] %}<input type="hidden" name="format" value="{{ key }}">{% endfor %}
                 {% endif %}
                 <button type="submit" class="btn btn-primary" {% if not book.import_token %}disabled aria-describedby="zlc-import-{{ loop.index }}"{% endif %}>{{ _('Download into CWA') }}</button>
-                <p id="zlc-import-{{ loop.index }}" class="zlc-import-status" role="status">{{ (import_block or _('Z-Library did not provide a download reference for this edition.')) if not book.import_token else '' }}</p>
+                <p id="zlc-import-{{ loop.index }}" class="zlc-import-status" role="status">
+                  {% if book.format != 'EPUB' %}{{ _('CWA imports EPUB editions.') }}
+                  {% elif not book.import_token %}{{ import_block or _('Z-Library did not provide a download reference for this edition.') }}
+                  {% endif %}
+                </p>
               </form>
               {% if book.description %}
                 {% set paragraphs = book.description.split('\n\n') %}
@@ -82,16 +127,16 @@
         {% endfor %}
       </ol>
     {% else %}
-      <p class="zlc-state" role="status">{{ _('No EPUBs found.') }}</p>
+      <p class="zlc-state" role="status">{{ _('No books match this search.') }}</p>
     {% endif %}
     {% if current_page > 1 or results.more %}
       <nav class="zlc-pagination" aria-label="{{ _('Pages') }}">
         {% if current_page > 1 %}
-          <a class="btn btn-default" rel="prev" href="{{ url_for('zlibrary_catalog.browse', q=query, page=current_page - 1) }}">{{ _('Previous') }}</a>
+          <a class="btn btn-default" rel="prev" href="{{ url_for('zlibrary_catalog.browse', page=current_page - 1, **search_params) }}">{{ _('Previous') }}</a>
         {% endif %}
         <span aria-current="page">{{ _('Page %(number)d', number=current_page) }}</span>
         {% if results.more %}
-          <a class="btn btn-default" rel="next" href="{{ url_for('zlibrary_catalog.browse', q=query, page=current_page + 1) }}">{{ _('Next') }}</a>
+          <a class="btn btn-default" rel="next" href="{{ url_for('zlibrary_catalog.browse', page=current_page + 1, **search_params) }}">{{ _('Next') }}</a>
         {% endif %}
       </nav>
     {% endif %}

@@ -68,12 +68,12 @@ local function fold(value)
     return util.stringLower(value)
 end
 
-local function searchPrompt(title, old_query, search)
+local function searchPrompt(title, old_query, search, description)
     local dialog
     dialog = InputDialog:new{
         title = title,
         input = old_query,
-        description = _("Title or author"),
+        description = description or _("Title or author"),
         buttons = {{
             { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
             { text = _("Search"), is_enter_default = true, callback = function()
@@ -402,6 +402,9 @@ local function externalAction(plugin, book, results, changed)
     if book.import_token then
         return _("Download"), function() importExternalBook(plugin, book, changed) end
     end
+    if text(book.format) ~= "" and text(book.format):upper() ~= "EPUB" then
+        return _("Preview"), nil, _("CWA imports EPUB editions.")
+    end
     local reason
     if results.import_block == "epub_upload_disabled" then
         reason = _("EPUB uploads are disabled in CWA.")
@@ -449,7 +452,7 @@ local function showExternalBook(plugin, book, results, changed)
     UIManager:show(viewer)
 end
 
-local function externalResults(plugin, query, results, page, search, previous, cached)
+local function externalResults(plugin, query, results, page, search, edit_search, previous, cached)
     local compact = plugin.settings.zlibrary_compact == true
     local screen = Device.screen
     local per_page = compact and 8 or (screen:getHeight() >= screen:getWidth() and 4 or 3)
@@ -494,7 +497,7 @@ local function externalResults(plugin, query, results, page, search, previous, c
     end
 
     if page > 1 then rows[#rows + 1] = {
-        text = _("Previous results"), callback = function() search(plugin, query, page - 1, view) end,
+        text = _("Previous results"), callback = function() search(query, page - 1, view) end,
     } end
     for _, book in ipairs(results.books) do
         local title = text(book.title)
@@ -519,9 +522,9 @@ local function externalResults(plugin, query, results, page, search, previous, c
             }
         end
     end
-    if #results.books == 0 then rows[#rows + 1] = { text = _("No EPUBs found.") } end
+    if #results.books == 0 then rows[#rows + 1] = { text = _("No books match this search.") } end
     if results.more == true then rows[#rows + 1] = {
-        text = _("More results"), callback = function() search(plugin, query, page + 1, view) end,
+        text = _("More results"), callback = function() search(query, page + 1, view) end,
     } end
     local options = {
         name = Z_RESULTS,
@@ -540,6 +543,7 @@ local function externalResults(plugin, query, results, page, search, previous, c
                 local row = rows[index]
                 if row.book then
                     local label, action = externalAction(plugin, row.book, results, changed)
+                    if label == _("Preview") then action = row.callback end
                     local button = Button:new{ text = label, width = action_w,
                         text_font_size = 13, padding_h = Size.padding.tiny, padding_v = Size.padding.small,
                         enabled = action ~= nil, callback = action }
@@ -564,13 +568,11 @@ local function externalResults(plugin, query, results, page, search, previous, c
             plugin.settings.zlibrary_compact = not compact
             G_reader_settings:saveSetting("cwasync", plugin.settings)
             G_reader_settings:flush()
-            externalResults(plugin, query, results, page, search, view, cached)
+            externalResults(plugin, query, results, page, search, edit_search, view, cached)
         end
         choose(_("Z-Library results"), {
             { compact and _("Show covers and details") or _("Show compact list"), switchMode },
-            { _("New Z-Library search"), function()
-                searchPrompt(_("Search Z-Library"), query, function(value) search(plugin, value, 1, view) end)
-            end },
+            { _("Edit search"), function() edit_search(query, view) end },
         })
     end
     if previous then previous:onClose() end
@@ -578,7 +580,9 @@ local function externalResults(plugin, query, results, page, search, previous, c
     if not compact then UIManager:nextTick(visibleCovers) end
 end
 
-local function searchZ(plugin, query, page, previous)
+local openZSearch
+
+local function searchZ(plugin, filters, query, page, previous)
     if plugin.closed then return end
     if query == "" then return end
     if #query > 200 then notify(_("Enter a shorter search.")); return end
@@ -586,11 +590,11 @@ local function searchZ(plugin, query, page, previous)
     if not config then notify(_("Log in to CWA to search Z-Library.")); return end
     if not NetworkMgr:isConnected() then
         NetworkMgr:runWhenOnline(function()
-            if NetworkMgr:isConnected() then searchZ(plugin, query, page, previous) end
+            if NetworkMgr:isConnected() then searchZ(plugin, filters, query, page, previous) end
         end)
         return
     end
-    background(function() return Client.searchZLibrary(config, query, page) end, function(results, _error, status, code)
+    background(function() return Client.searchZLibrary(config, query, page, filters) end, function(results, _error, status, code)
         if plugin.closed then return end
         if not results or type(results.books) ~= "table" then
             local error_text = ({
@@ -602,14 +606,135 @@ local function searchZ(plugin, query, page, previous)
             notify(error_text or _("Could not search Z-Library."))
             return
         end
+        if not results.filters and (#filters.languages > 0 or #filters.formats ~= 1 or filters.formats[1] ~= "epub") then
+            return notify(_("Update CWA on the server to filter Z-Library results."))
+        end
         if not previous or UIManager:isWidgetShown(previous) then
-            externalResults(plugin, query, results, page, searchZ, previous)
+            externalResults(plugin, query, results, page, function(value, new_page, view)
+                searchZ(plugin, filters, value, new_page, view)
+            end, function(value, view) openZSearch(plugin, value, filters, view) end, previous)
         end
     end)
 end
 
+local function zOption(kind, option)
+    if kind == "languages" then return option[1], option[2] end
+    return option, option:upper()
+end
+
+local function zFilterLabel(options, kind, selected)
+    if #selected == 0 then return kind == "languages" and _("Any language") or _("All formats") end
+    local key = selected[1]
+    local label = kind == "languages" and key:gsub("_", " ") or key:upper()
+    for _, option in ipairs(options and options[kind] or {}) do
+        local value, name = zOption(kind, option)
+        if value == key then label = name; break end
+    end
+    return #selected == 1 and label or T(_("%1 and %2 more"), label, #selected - 1)
+end
+
+local function zFilterPicker(kind, options, selected, done, cancel)
+    local active, view = {}, nil
+    local language = kind == "languages"
+    for _, value in ipairs(selected) do active[value] = true end
+    local function apply()
+        local values = {}
+        for _, option in ipairs(options) do
+            local value = zOption(kind, option)
+            if active[value] then values[#values + 1] = value end
+        end
+        UIManager:close(view)
+        done(values)
+    end
+    local function rows(query)
+        local items = {
+            { text = _("Apply"), callback = apply },
+            { text = language and _("Any language") or _("All formats"), callback = function()
+                active = {}
+                apply()
+            end },
+        }
+        if language then
+            items[#items + 1] = { text = _("Find a language"), callback = function()
+                searchPrompt(_("Find a language"), query, function(value)
+                    view:switchItemTable(nil, rows(value), 1)
+                end, _("Language name"))
+            end }
+        end
+        local needle = util.stringLower(query)
+        for _index, option in ipairs(options) do
+            local value, label = zOption(kind, option)
+            if needle == "" or util.stringLower(label .. " " .. value):find(needle, 1, true) then
+                local item = { text = label, mandatory = active[value] and _("Selected") or "" }
+                item.callback = function()
+                    active[value] = not active[value] or nil
+                    item.mandatory = active[value] and _("Selected") or ""
+                    view:updateItems(nil, true)
+                end
+                items[#items + 1] = item
+            end
+        end
+        return items
+    end
+    view = menu(language and _("Languages") or _("Formats"), rows(""), {
+        title_bar_left_icon = "check", onLeftButtonTap = apply, close_callback = cancel,
+    })
+end
+
+openZSearch = function(plugin, query, current, previous)
+    local filters = { languages = current.languages, formats = current.formats }
+    local options = plugin.zlibrary_filter_options
+    local dialog
+    local function edit(kind)
+        local function show_picker(available)
+            if plugin.closed or not UIManager:isWidgetShown(dialog) then return end
+            local draft = dialog:getInputText()
+            UIManager:close(dialog)
+            zFilterPicker(kind, available[kind], filters[kind], function(values)
+                filters[kind] = values
+                openZSearch(plugin, draft, filters, previous)
+            end, function() openZSearch(plugin, draft, filters, previous) end)
+        end
+        if options then return show_picker(options) end
+        local config = configuration(plugin)
+        if not config then return notify(_("Log in to CWA to search Z-Library.")) end
+        if not NetworkMgr:isConnected() then return notify(_("Connect to Wi-Fi to load the search filters.")) end
+        background(function() return Client.zlibraryFilters(config) end, function(available, _error, status)
+            if plugin.closed then return end
+            if not available or type(available.languages) ~= "table" or type(available.formats) ~= "table" then
+                return notify(status == 404 and _("Update CWA on the server to filter Z-Library results.")
+                    or _("Could not load Z-Library filters."))
+            end
+            plugin.zlibrary_filter_options = available
+            show_picker(available)
+        end)
+    end
+    dialog = InputDialog:new{
+        title = _("Search Z-Library"), input = query, description = _("Title or author"),
+        buttons = {
+            {
+                { text = T(_("Language · %1"), zFilterLabel(options, "languages", filters.languages)),
+                    callback = function() edit("languages") end },
+                { text = T(_("Format · %1"), zFilterLabel(options, "formats", filters.formats)),
+                    callback = function() edit("formats") end },
+            },
+            {
+                { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
+                { text = _("Search"), is_enter_default = true, callback = function()
+                    local value = dialog:getInputText():match("^%s*(.-)%s*$")
+                    UIManager:close(dialog)
+                    plugin.zlibrary_search_filters = filters
+                    searchZ(plugin, filters, value, 1, previous)
+                end },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
 function Catalog.searchZLibrary(plugin)
-    searchPrompt(_("Search Z-Library"), "", function(value) searchZ(plugin, value, 1) end)
+    openZSearch(plugin, "", plugin.zlibrary_search_filters or { languages = {}, formats = {"epub"} })
 end
 
 local function shelfSection(shelf, name, label)

@@ -1042,16 +1042,31 @@ def search_zlibrary():
         return create_sync_response({"error": ERROR_UNAUTHORIZED_USER, "message": "Unauthorized"}, 401)
     blocked = zlibrary_catalog.import_block_reason(user)
     try:
+        languages, formats = zlibrary_catalog.requested_filters(request.args)
         result = zlibrary_catalog.search(
             request.args.get("q", ""), request.args.get("page", 1, type=int),
             include_covers=request.args.get("covers") == "1",
             import_user=user.id if blocked is None else None,
+            languages=languages, formats=formats,
         )
     except zlibrary_catalog.CatalogError as error:
         return create_sync_response({"error": error.code}, error.status)
     result["import_enabled"] = blocked is None
     result["import_block"] = blocked
     response = jsonify(result)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+@kosync.get("/kosync/catalog/zlibrary/filters")
+def zlibrary_filters():
+    blocked = _require_kosync_enabled()
+    if blocked:
+        return blocked
+    user = authenticate_user()
+    if not user or user.role_anonymous():
+        return create_sync_response({"error": ERROR_UNAUTHORIZED_USER, "message": "Unauthorized"}, 401)
+    response = jsonify({"version": 1, **zlibrary_catalog.filter_options()})
     response.headers["Cache-Control"] = "private, no-store"
     return response
 

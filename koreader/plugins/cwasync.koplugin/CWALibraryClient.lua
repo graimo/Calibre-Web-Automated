@@ -170,9 +170,18 @@ function Client.libraryCover(config, book_id)
     end
 end
 
-function Client.searchZLibrary(config, query, page)
+function Client.searchZLibrary(config, query, page, filters)
     local path = "/kosync/catalog/zlibrary?covers=1&q=" .. url.escape(query) .. "&page=" .. page
+    if filters then
+        for _, language in ipairs(filters.languages) do path = path .. "&language=" .. url.escape(language) end
+        if #filters.formats == 0 then path = path .. "&format=" end
+        for _, book_format in ipairs(filters.formats) do path = path .. "&format=" .. url.escape(book_format) end
+    end
     return requestJson(config, path, 512 * 1024)
+end
+
+function Client.zlibraryFilters(config)
+    return requestJson(config, "/kosync/catalog/zlibrary/filters", 64 * 1024)
 end
 
 function Client.importZLibrary(config, token, start)
