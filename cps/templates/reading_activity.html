@@ -1,0 +1,87 @@
+{% extends "layout.html" %}
+{% block header %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/reading_activity.css') }}">
+{% endblock %}
+{% macro duration(seconds) -%}
+  {% if seconds >= 3600 %}
+    {{ _('%(hours)s h %(minutes)02d min', hours=seconds // 3600, minutes=(seconds // 60) % 60) }}
+  {% elif seconds >= 60 %}
+    {{ _('%(minutes)s min', minutes=seconds // 60) }}
+  {% else %}
+    {{ _('%(seconds)s s', seconds=seconds) }}
+  {% endif %}
+{%- endmacro %}
+{% macro page_controls(page_number, has_next, by_day) %}
+  {% if page_number > 1 or has_next %}
+    <nav class="reading-report-pages" aria-label="{{ _('Daily activity') if by_day else _('Books read') }}">
+      {% if page_number > 1 %}
+        <a href="{{ url_for('reading_notebook.activity', period=period, day_page=day_page - 1 if by_day else day_page,
+                             book_page=book_page if by_day else book_page - 1, _anchor='reading-days' if by_day else 'reading-books') }}">{{ _('Previous') }}</a>
+      {% endif %}
+      {% if has_next %}
+        <a href="{{ url_for('reading_notebook.activity', period=period, day_page=day_page + 1 if by_day else day_page,
+                             book_page=book_page if by_day else book_page + 1, _anchor='reading-days' if by_day else 'reading-books') }}">{{ _('Next') }}</a>
+      {% endif %}
+    </nav>
+  {% endif %}
+{% endmacro %}
+{% block body %}
+<article class="reading-report">
+  <header class="reading-report-header">
+    <h1>{{ _('My Reading') }}</h1>
+    <a href="{{ url_for('reading_notebook.index') }}">{{ _('Reading Notebook') }}</a>
+  </header>
+  <nav class="reading-report-periods" aria-label="{{ _('Time period') }}">
+    {% for key, label in [('month', _('Last 30 days')), ('year', _('This year')), ('all', _('All time'))] %}
+      <a href="{{ url_for('reading_notebook.activity', period=key) }}"{% if period == key %} aria-current="page"{% endif %}>{{ label }}</a>
+    {% endfor %}
+  </nav>
+  {% if report.active_days %}
+    <dl class="reading-report-summary">
+      <div><dt>{{ _('Reading time') }}</dt><dd>{{ duration(report.seconds) }}</dd></div>
+      <div><dt>{{ _('Pages read') }}</dt><dd>{{ report.pages }}</dd></div>
+      <div><dt>{{ _('Reading sessions') }}</dt><dd>{{ report.sessions }}</dd></div>
+      <div><dt>{{ _('Longest streak') }}</dt><dd>{{ ngettext('%(num)s day', '%(num)s days', report.streak) }}</dd></div>
+    </dl>
+    <div class="reading-report-columns">
+      <section id="reading-days" aria-labelledby="reading-days-title">
+        <h2 id="reading-days-title">{{ _('Day by day') }}</h2>
+        {% set max_seconds = report.days|map(attribute='seconds')|max if report.days else 1 %}
+        <ol class="reading-report-list">
+          {% for day in report.days %}
+            <li>
+              <div><time datetime="{{ day.day }}">{{ day.day }}</time><span>{{ duration(day.seconds) }}</span></div>
+              <div class="reading-report-day-detail">
+                <meter aria-hidden="true" min="0" max="{{ max_seconds }}" value="{{ day.seconds }}"></meter>
+                <small>{{ ngettext('%(num)s page', '%(num)s pages', day.pages) }}</small>
+              </div>
+            </li>
+          {% endfor %}
+        </ol>
+        {{ page_controls(day_page, report.more_days, true) }}
+      </section>
+      <section id="reading-books" aria-labelledby="reading-books-title">
+        <h2 id="reading-books-title">{{ _('By book') }}</h2>
+        <ol class="reading-report-list reading-report-books">
+          {% for book in report.books %}
+            <li>
+              <div><strong>{{ book.title or _('Untitled book') }}</strong><span>{{ duration(book.seconds) }}</span></div>
+              <div class="reading-report-book-detail">
+                {% if book.authors %}<small>{{ book.authors }}</small>{% endif %}
+                <small>{{ ngettext('%(num)s page', '%(num)s pages', book.pages) }}</small>
+              </div>
+            </li>
+          {% endfor %}
+        </ol>
+        {{ page_controls(book_page, report.more_books, false) }}
+      </section>
+    </div>
+    <p class="reading-report-note">{{ _('Sessions are separated by at least 30 minutes without recorded reading.') }}</p>
+  {% else %}
+    <div class="reading-report-empty">
+      <h2>{{ _('No recorded reading in this period') }}</h2>
+      <p>{{ _('In KOReader, open CWA Progress Sync → Reading statistics to import your existing reading history.') }}</p>
+    </div>
+  {% endif %}
+</article>
+{% endblock %}

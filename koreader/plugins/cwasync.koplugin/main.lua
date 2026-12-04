@@ -3,6 +3,7 @@ local CWACatalog = require("CWACatalog")
 local CWAHome = require("CWAHome")
 local CWALibrary = require("CWALibrary")
 local CWANotebook = require("CWANotebook")
+local CWAReadingActivity = require("CWAReadingActivity")
 local Device = require("device")
 local Dispatcher = require("dispatcher")
 local Event = require("ui/event")
@@ -29,7 +30,7 @@ end
 local CWASync = WidgetContainer:extend{
     name = "cwasync",
     title = _("Login to CWA Server"),
-    version = "1.6.0",  -- Plugin version
+    version = "1.7.0",  -- Plugin version
 
     push_timestamp = nil,
     pull_timestamp = nil,
@@ -138,6 +139,7 @@ function CWASync:init()
         CWAHome.register(self)
         CWALibrary.syncStatus(self)
         CWANotebook.sync(self, false)
+        CWAReadingActivity.sync(self, false)
     end)
 end
 
@@ -465,6 +467,7 @@ If set to 0, updating progress based on page turns will be disabled.]]),
             },
             CWALibrary.menu(self),
             CWANotebook.menu(self),
+            CWAReadingActivity.menu(self),
             {
                 text = T(_("Plugin version: %1"), self.version),
                 keep_menu_open = true,
@@ -1095,6 +1098,7 @@ function CWASync:onResume()
         CWALibrary.sync(self, false)
         CWALibrary.syncStatus(self)
         CWANotebook.sync(self, false)
+        CWAReadingActivity.sync(self, false)
     end)
 end
 
@@ -1106,6 +1110,7 @@ function CWASync:onNetworkConnected()
         CWALibrary.sync(self, false)
         CWALibrary.syncStatus(self, true)
         CWANotebook.sync(self, false, false, true)
+        CWAReadingActivity.sync(self, false)
     end)
 end
 

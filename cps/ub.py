@@ -867,6 +867,32 @@ class ReadingNotebookEntry(Base):
     favorite = Column(Boolean, default=False, nullable=False)
 
 
+class ReadingActivityBook(Base):
+    __tablename__ = "reading_activity_book"
+    __table_args__ = (UniqueConstraint("user_id", "document"),)
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("user.id", ondelete="CASCADE"), nullable=False)
+    document = Column(String(32), nullable=False)
+    title = Column(String(512), nullable=False)
+    authors = Column(String(512), nullable=False)
+
+
+class ReadingActivityPage(Base):
+    __tablename__ = "reading_activity_page"
+    __table_args__ = (
+        UniqueConstraint("book_id", "page", "started_at"),
+        Index("reading_activity_book_day", "book_id", "day"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    book_id = Column(Integer, ForeignKey("reading_activity_book.id", ondelete="CASCADE"), nullable=False)
+    page = Column(Integer, nullable=False)
+    started_at = Column(Integer, nullable=False)
+    seconds = Column(Integer, nullable=False)
+    day = Column(String(10), nullable=False)
+
+
 class ZLibraryConnection(Base):
     __tablename__ = "zlibrary_connection"
 

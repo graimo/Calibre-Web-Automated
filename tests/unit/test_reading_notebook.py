@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import base64
+from datetime import date, datetime, timezone
 from importlib import import_module
 from pathlib import Path
 import re
@@ -13,7 +14,7 @@ from jinja2 import ChoiceLoader, DictLoader, FileSystemLoader
 from sqlalchemy.orm import Session
 from werkzeug.security import generate_password_hash
 
-from cps import constants, csrf, reading_notebook, ub, zlibrary_catalog
+from cps import constants, csrf, reading_activity, reading_notebook, ub, zlibrary_catalog
 from cps.config_sql import ConfigSQL
 from cps.cw_login import LoginManager
 
@@ -88,6 +89,51 @@ def put(client, entries, user=1):
         "version": 1, "document": DOCUMENT, "title": "Libro di prova", "authors": "Autore",
         "entries": entries,
     })
+
+
+def test_reading_activity_deduplicates_imports_and_keeps_accounts_private(app_data):
+    client, db = app_data
+    path = "/kosync/reading-activity"
+    start = int(datetime(2026, 12, 3, 20, tzinfo=timezone.utc).timestamp())
+    first = [DOCUMENT, 12, start, 40, "2026-12-03"]
+    second = [DOCUMENT, 12, start + 180, 60, "2026-12-03"]
+    next_day = [DOCUMENT, 12, start + 24 * 60 * 60, 30, "2026-12-04"]
+    payload = {"version": 1, "books": {DOCUMENT: ["Il libro di prova", "Autrice"]}, "pages": [first, second, next_day]}
+    assert client.put(path, json=payload).status_code == 401
+    assert client.put(path, headers=device(1, "wrong"), json=payload).status_code == 401
+    for _attempt in range(2):
+        response = client.put(path, headers=device(1), json=payload)
+        assert response.json == {"accepted": 3, "version": 1}
+        assert response.headers["Cache-Control"] == "private, no-store"
+    assert db.query(ub.ReadingActivityPage).count() == 3
+    revised = dict(payload, pages=[[DOCUMENT, 12, start, 50, "2026-12-03"]])
+    assert client.put(path, headers=device(1), json=revised).status_code == 200
+    assert client.put(path, headers=device(1), json=dict(payload, pages=[first])).status_code == 200
+
+    ours = reading_activity.activity(1, "all", 1, 1, today=date(2026, 12, 4))
+    assert (ours["seconds"], ours["pages"], ours["sessions"], ours["streak"]) == (140, 2, 2, 2)
+    assert [(row.day, row.pages) for row in ours["days"]] == [("2026-12-04", 1), ("2026-12-03", 1)]
+    assert ours["books"][0].title == "Il libro di prova"
+    assert reading_activity.activity(2, "all", 1, 1)["seconds"] == 0
+    page = client.get("/reading-activity?period=all", headers={"X-Test-User": "1"})
+    assert page.status_code == 200 and "Il libro di prova" in page.get_data(as_text=True)
+    assert "Il libro di prova" not in client.get("/reading-activity?period=all", headers={
+        "X-Test-User": "2",
+    }).get_data(as_text=True)
+    assert client.put(path, headers=device(2), json=payload).status_code == 200
+    assert db.query(ub.ReadingActivityPage).count() == 6
+
+
+def test_invalid_reading_activity_batch_does_not_import_any_rows(app_data):
+    client, db = app_data
+    start = int(datetime(2026, 12, 4, 20, tzinfo=timezone.utc).timestamp())
+    payload = {
+        "version": 1,
+        "books": {DOCUMENT: ["Book", "Author"]},
+        "pages": [[DOCUMENT, 1, start, 30, "2026-12-04"], [DOCUMENT, True, start, 900, "2026-12-04"]],
+    }
+    assert client.put("/kosync/reading-activity", headers=device(1), json=payload).status_code == 400
+    assert db.query(ub.ReadingActivityBook).count() == db.query(ub.ReadingActivityPage).count() == 0
 
 
 def test_annotations_are_private_and_upserts_keep_favorites(app_data):

@@ -1,6 +1,7 @@
 {% extends "layout.html" %}
 {% block body %}
 <h1>{{ _('Reading Notebook') }}</h1>
+<p><a href="{{ url_for('reading_notebook.activity') }}">{{ _('My Reading') }}</a></p>
 <form method="get" action="{{ url_for('reading_notebook.index') }}" class="form-inline" role="search">
   <div class="form-group">
     <label for="notebook-search" class="sr-only">{{ _('Search annotations') }}</label>

@@ -17,6 +17,70 @@ msgstr ""
 "X-Loco-Parser: loco_parse_po\n"
 "X-Generator: Poedit 3.8\n"
 
+msgid "My Reading"
+msgstr "Le mie letture"
+
+msgid "Reading Notebook"
+msgstr "Taccuino di lettura"
+
+msgid "Time period"
+msgstr "Periodo"
+
+msgid "Last 30 days"
+msgstr "Ultimi 30 giorni"
+
+msgid "This year"
+msgstr "Quest’anno"
+
+msgid "All time"
+msgstr "Tutto lo storico"
+
+msgid "Reading time"
+msgstr "Tempo di lettura"
+
+msgid "Pages read"
+msgstr "Pagine lette"
+
+msgid "Reading sessions"
+msgstr "Sessioni di lettura"
+
+msgid "Longest streak"
+msgstr "Serie più lunga"
+
+msgid "Daily activity"
+msgstr "Attività giornaliera"
+
+msgid "Books read"
+msgstr "Libri letti"
+
+msgid "Day by day"
+msgstr "Giorno per giorno"
+
+msgid "By book"
+msgstr "Per libro"
+
+msgid "Untitled book"
+msgstr "Libro senza titolo"
+
+msgid "%(num)s day"
+msgid_plural "%(num)s days"
+msgstr[0] "%(num)s giorno"
+msgstr[1] "%(num)s giorni"
+
+msgid "%(num)s page"
+msgid_plural "%(num)s pages"
+msgstr[0] "%(num)s pagina"
+msgstr[1] "%(num)s pagine"
+
+msgid "Sessions are separated by at least 30 minutes without recorded reading."
+msgstr "Una nuova sessione inizia dopo almeno 30 minuti senza attività di lettura."
+
+msgid "No recorded reading in this period"
+msgstr "Nessuna lettura registrata in questo periodo"
+
+msgid "In KOReader, open CWA Progress Sync → Reading statistics to import your existing reading history."
+msgstr "In KOReader, apri CWA Progress Sync → Reading statistics per importare lo storico di lettura."
+
 #: cps/about.py:65
 msgid "Statistics"
 msgstr "Statistiche"

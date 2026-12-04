@@ -1,0 +1,123 @@
+.reading-report {
+    --reading-rule: color-mix(in srgb, currentColor 22%, transparent);
+    max-width: 1080px;
+    margin: 0 auto 4rem;
+    font-variant-numeric: tabular-nums;
+}
+
+.reading-report-header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: .75rem 2rem;
+    margin: 2.5rem 0 1.5rem;
+}
+
+.reading-report-header h1 {
+    margin: 0;
+    font-size: clamp(2.7rem, 6vw, 4.2rem);
+    letter-spacing: -.035em;
+}
+
+.reading-report-periods {
+    display: flex;
+    gap: 2rem;
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--reading-rule);
+}
+
+.reading-report-periods a {
+    color: inherit;
+    padding: .8rem 0;
+}
+
+.reading-report-periods [aria-current] {
+    border-bottom: 2px solid currentColor;
+    font-weight: 700;
+}
+
+.reading-report-summary {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 2rem;
+    margin: 0 0 3rem;
+    padding: 2.2rem 0;
+    border-bottom: 1px solid var(--reading-rule);
+}
+
+.reading-report-summary dt {
+    font-weight: 400;
+}
+
+.reading-report-summary dd {
+    margin-top: .35rem;
+    font-size: clamp(1.8rem, 3.5vw, 2.7rem);
+    font-weight: 650;
+    letter-spacing: -.02em;
+}
+
+.reading-report-columns {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr);
+    gap: 4rem;
+}
+
+.reading-report h2 {
+    font-size: 1.8rem;
+    margin: 0 0 1rem;
+}
+
+.reading-report-list {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+}
+
+.reading-report-list li {
+    padding: .9rem 0;
+    border-top: 1px solid var(--reading-rule);
+}
+
+.reading-report-list li > div {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 1rem;
+}
+
+.reading-report-list li > div > span,
+.reading-report-list li > div > small:last-child {
+    flex-shrink: 0;
+}
+
+.reading-report-list strong,
+.reading-report-book-detail small {
+    overflow-wrap: anywhere;
+}
+
+.reading-report-list meter {
+    width: 72%;
+    height: .9rem;
+    accent-color: var(--cwa-accent, currentColor);
+}
+
+.reading-report-book-detail small:last-child {
+    margin-inline-start: auto;
+}
+
+.reading-report-pages {
+    display: flex;
+    gap: 2rem;
+    margin-top: 1.5rem;
+}
+
+.reading-report-note,
+.reading-report-empty {
+    margin-top: 2.5rem;
+}
+
+@media (max-width: 700px) {
+    .reading-report-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .reading-report-columns { grid-template-columns: minmax(0, 1fr); gap: 2.5rem; }
+}

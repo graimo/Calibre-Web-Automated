@@ -49,7 +49,7 @@ from werkzeug.security import check_password_hash
 from sqlalchemy import func, desc
 from sqlalchemy.exc import SQLAlchemyError
 
-from ... import logger, ub, csrf, config, constants, reading_notebook, services, usermanagement, zlibrary_catalog
+from ... import logger, ub, csrf, config, constants, reading_activity, reading_notebook, services, usermanagement, zlibrary_catalog
 from ...render_template import render_title_template
 from ..models import KOSyncProgress
 from ..settings import is_koreader_sync_enabled
@@ -879,6 +879,30 @@ def sync_reading_notebook():
         return create_sync_response({"error": ERROR_INTERNAL, "message": "Could not access notebook"}, 500)
 
     response = jsonify(result)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+@kosync.put("/kosync/reading-activity")
+@csrf.exempt
+def sync_reading_activity():
+    blocked = _require_kosync_enabled()
+    if blocked:
+        return blocked
+    user = authenticate_user()
+    if not user or user.role_anonymous():
+        return create_sync_response({"error": ERROR_UNAUTHORIZED_USER, "message": "Unauthorized"}, 401)
+    if request.content_length is None or request.content_length > reading_activity.MAX_BODY:
+        return create_sync_response({"error": ERROR_INVALID_FIELDS, "message": "Invalid body size"}, 413)
+    try:
+        count = reading_activity.save_pages(user.id, request.get_json(silent=True))
+    except (ValueError, RecursionError):
+        return create_sync_response({"error": ERROR_INVALID_FIELDS, "message": "Invalid reading activity"}, 400)
+    except SQLAlchemyError:
+        ub.session.rollback()
+        log.warning("Could not save KOReader reading activity")
+        return create_sync_response({"error": ERROR_INTERNAL, "message": "Could not save reading activity"}, 500)
+    response = jsonify({"version": 1, "accepted": count})
     response.headers["Cache-Control"] = "private, no-store"
     return response
 

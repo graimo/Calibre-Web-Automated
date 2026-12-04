@@ -7,7 +7,7 @@ from flask import Blueprint, Response, abort, redirect, request, stream_with_con
 from flask_babel import gettext as _
 from sqlalchemy.dialects.sqlite import insert
 
-from . import ub
+from . import reading_activity, ub
 from .cw_login import current_user, login_required
 from .render_template import render_title_template
 
@@ -148,6 +148,21 @@ def index():
     return render_title_template(
         "reading_notebook.html", title=_("Reading Notebook"), page="reading-notebook",
         entries=entries[:PAGE_SIZE], filters=terms, current_page=page, has_next=len(entries) > PAGE_SIZE,
+    )
+
+
+@notebook.get("/reading-activity")
+@login_required
+def activity():
+    period = request.args.get("period", "month")
+    if period not in {"month", "year", "all"}:
+        period = "month"
+    day_page = min(100000, max(1, request.args.get("day_page", 1, type=int)))
+    book_page = min(100000, max(1, request.args.get("book_page", 1, type=int)))
+    report = reading_activity.activity(current_user.id, period, day_page, book_page)
+    return render_title_template(
+        "reading_activity.html", title=_("My Reading"), page="reading-activity",
+        report=report, period=period, day_page=day_page, book_page=book_page,
     )
 
 

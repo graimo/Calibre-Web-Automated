@@ -128,6 +128,10 @@ function Client.notebook(config, query, body)
     return requestJson(config, "/kosync/notebook" .. (query or ""), 12 * 1024 * 1024, body)
 end
 
+function Client.readingActivity(config, payload)
+    return requestJson(config, "/kosync/reading-activity", 2048, Json.encode(payload))
+end
+
 function Client.catalogDetails(config, book_id)
     return requestJson(config, "/kosync/library/" .. tostring(book_id), 128 * 1024)
 end
