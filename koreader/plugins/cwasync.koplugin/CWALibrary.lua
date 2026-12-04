@@ -186,8 +186,8 @@ local function recoverPromotion(settings, account)
     return true
 end
 
-local function promote(plugin, account, book, path, staged, format, prior_checksum, replacement, checksum)
-    if not fileExists(staged) or lfs.attributes(staged, "size") ~= format.size then
+local function promote(plugin, account, book, path, staged, download, prior_checksum, replacement)
+    if not fileExists(staged) or lfs.attributes(staged, "size") ~= download.size then
         return nil, "downloaded file is missing or has the wrong size"
     end
     if prior_checksum then
@@ -197,11 +197,12 @@ local function promote(plugin, account, book, path, staged, format, prior_checks
     elseif lfs.symlinkattributes(path, "mode") then
         return nil, "destination already exists"
     end
+    local checksum = download.checksum
     if replacement and not checksum then return nil, "unable to read replacement checksum" end
     if replacement and not copyHashSidecar(prior_checksum or (account.books[tostring(book.id)] or {}).checksum, checksum) then
         return nil, "unable to preserve the hash sidecar"
     end
-    local record = { path = path, uuid = book.uuid, checksum = checksum, size = format.size, downloaded_at = os.time() }
+    local record = { path = path, uuid = book.uuid, checksum = checksum, size = download.size, downloaded_at = os.time() }
     account.pending = { id = tostring(book.id), staged = staged, record = record, replacement = replacement }
     save(plugin.settings)
     local ok, err = os.rename(staged, path)
@@ -339,25 +340,26 @@ local function runSync(plugin, config, run, summary)
                 return _("Could not create the CWA download folder.")
             end
             local staged = staging .. temp_name
-            local finished, downloaded, result = runTransfer(run, function()
+            local finished, download, err = runTransfer(run, function()
                 return Client.download(config, format, staged)
             end)
             if not finished then
                 run.cancelled = true
                 break
             end
-            if downloaded then
-                if type(format.checksum) == "string" and result ~= format.checksum:lower() then
+            local saved
+            if download then
+                if type(format.checksum) == "string" and download.checksum ~= format.checksum:lower() then
                     logger.warn("CWASync: downloaded checksum differs from the CWA feed for book", book.id)
                 end
-                downloaded, result = promote(plugin, account, book, path, staged, format, prior_checksum, record ~= nil, result)
+                saved, err = promote(plugin, account, book, path, staged, download, prior_checksum, record ~= nil)
             end
-            if downloaded then
+            if saved then
                 if prior_checksum then summary.updated = summary.updated + 1 else summary.new = summary.new + 1 end
             end
-            if not downloaded or result then
+            if not saved or err then
                 summary.errors = summary.errors + 1
-                logger.warn("CWASync: book download or update failed", book.id, result)
+                logger.warn("CWASync: book download or update failed", book.id, err)
             end
             os.remove(staged)
             if account.pending then break end

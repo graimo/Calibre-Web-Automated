@@ -80,12 +80,12 @@ local function request(config, address, sink, accept)
         req.verify = "peer"
         req.create = secureSocket(req)
     end
-    local ok, result, status = pcall(http.request, req)
+    local ok, result, status, headers = pcall(http.request, req)
     if not ok then return nil, "request failed" end
     if not result then return nil, status or "request failed" end
     status = tonumber(status)
     if not status then return nil, "invalid HTTP response" end
-    return status
+    return status, nil, headers
 end
 
 function Client.fetch(config)
@@ -130,6 +130,46 @@ local function downloadAddress(server, path)
     return server .. path
 end
 
+local function hasZipEnd(file)
+    -- The 22-byte end record can be followed by a comment of up to 65535 bytes.
+    local size = file:seek("end")
+    if not size or size < 22 or not file:seek("set", math.max(0, size - (22 + 65535))) then return false end
+    local tail = file:read("*a")
+    if not tail then return false end
+    local offset = 1
+    while true do
+        offset = tail:find("PK\5\6", offset, true)
+        if not offset or offset + 21 > #tail then return false end
+        local low, high = tail:byte(offset + 20, offset + 21)
+        if offset + 21 + low + 256 * high == #tail then return true end
+        offset = offset + 4
+    end
+end
+
+local function isEpub(path)
+    local file = io.open(path, "rb")
+    if not file then return false end
+    local complete_zip = file:read(4) == "PK\3\4" and hasZipEnd(file)
+    file:close()
+    if not complete_zip then return false end
+    local archive = require("ffi/archiver").Reader:new()
+    if not archive:open(path) then return false end
+    local mimetype, container
+    for entry in archive:iterate() do
+        if entry.mode == "file" then
+            if entry.path == "mimetype" and entry.size == #"application/epub+zip" then
+                mimetype = archive:extractToMemory("mimetype")
+                if archive.err then break end
+            elseif entry.path == "META-INF/container.xml" and entry.size > 0 then
+                container = true
+            end
+        end
+    end
+    local valid = not archive.err and mimetype == "application/epub+zip" and container
+    archive:close()
+    return valid
+end
+
 function Client.download(config, format, path)
     local address = downloadAddress(config.server, format.url)
     if not address or type(format.size) ~= "number" or format.size < 1 or format.size % 1 ~= 0 then
@@ -143,20 +183,36 @@ function Client.download(config, format, path)
     local function sink(chunk)
         if not chunk then return 1 end
         bytes = bytes + #chunk
-        if bytes > format.size then return nil, "download exceeds expected size" end
         if os.time() - started > socketutil.FILE_TOTAL_TIMEOUT then return nil, "download timed out" end
         return file:write(chunk)
     end
     socketutil:set_timeout(socketutil.FILE_BLOCK_TIMEOUT, socketutil.FILE_TOTAL_TIMEOUT)
-    local status, request_err = request(config, address, sink, "application/epub+zip")
+    local status, request_err, headers = request(config, address, sink, "application/epub+zip")
     socketutil:reset_timeout()
     local closed, close_err = file:close()
-    if status == 200 and closed and lfs.attributes(path, "size") == format.size then
-        return true, Client.checksum(path)
+    local failure
+    if not status then
+        failure = request_err
+    elseif status ~= 200 then
+        failure = "HTTP " .. status
+    elseif not closed then
+        failure = close_err or "could not finish writing the file"
+    else
+        -- OPDS may embed metadata on export. Its Content-Length describes the
+        -- exported file, while the library feed describes the stored copy.
+        local length = headers and headers["content-length"]
+        local expected_size = format.size
+        if length then expected_size = length:match("^%d+$") and tonumber(length) end
+        if bytes ~= expected_size or lfs.attributes(path, "size") ~= bytes then
+            failure = "incorrect download size"
+        elseif bytes ~= format.size and not isEpub(path) then
+            failure = "exported download is not a valid EPUB"
+        else
+            return { size = bytes, checksum = Client.checksum(path) }
+        end
     end
     os.remove(path)
-    return nil, close_err or (not status and request_err)
-        or (status ~= 200 and "HTTP " .. status) or "incorrect download size"
+    return nil, failure
 end
 
 function Client.checksum(path)
