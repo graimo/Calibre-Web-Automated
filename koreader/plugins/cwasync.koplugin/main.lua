@@ -31,7 +31,7 @@ end
 local CWASync = WidgetContainer:extend{
     name = "cwasync",
     title = _("Login to CWA Server"),
-    version = "1.11.0",  -- Plugin version
+    version = "1.12.0",  -- Plugin version
 
     push_timestamp = nil,
     pull_timestamp = nil,
@@ -456,16 +456,16 @@ If set to 0, updating progress based on page turns will be disabled.]]),
                 callback = function() CWACatalog.showCollections(self) end,
             },
             {
+                text = _("CWA filters"),
+                enabled_func = function() return self.cwa_library ~= nil end,
+                callback = function() CWACatalog.showFilters(self) end,
+            },
+            {
                 text_func = function()
                     return self.settings.cwa_home_active and _("Restore previous SimpleUI Home") or _("Use CWA Home in SimpleUI")
                 end,
                 enabled_func = function() return not self.ui.document end,
                 callback = function() CWAHome.toggle(self) end,
-            },
-            {
-                text = _("File manager (advanced)"),
-                enabled_func = function() return self.settings.cwa_home_active and not self.ui.document end,
-                callback = CWAHome.openFiles,
             },
             CWALibrary.menu(self),
             CWANotebook.menu(self),

@@ -104,11 +104,6 @@ local function showStats()
     require("screens/sui_stats_windows").showReadingInsightsWindow()
 end
 
-function Home.openFiles()
-    local home = package.loaded["screens/sui_homescreen"]
-    if home and home._instance then home.close() end
-end
-
 function Home.register(plugin)
     if plugin.closed or plugin.ui.document then return end
     Catalog.installLibraryTab(plugin)
@@ -119,7 +114,7 @@ function Home.register(plugin)
     local passages, passages_books
     local module = {
         id = ID, name = _("CWA library"), category = "books",
-        enabled_key = ID .. "_enabled", default_on = false, owns_chrome = true,
+        enabled_key = ID .. "_enabled", default_on = false,
     }
 
     function module.getHeight()
@@ -265,20 +260,7 @@ function Home.register(plugin)
     end
 
     registry.register(module)
-    if plugin.settings.cwa_home_active then
-        local config = require("infra/sui_config")
-        local tabs = config.loadTabConfig()
-        if not plugin.settings.cwa_home_library_tab and #tabs == 2
-                and tabs[1] == "homescreen" and tabs[2] == "sui_settings" then
-            config.saveTabConfig({ "homescreen", "home", "sui_settings" })
-            plugin.settings.cwa_home_library_tab = true
-            G_reader_settings:saveSetting("cwasync", plugin.settings)
-            G_reader_settings:flush()
-            local bar = package.loaded["screens/sui_bottombar"]
-            if bar and plugin.ui._simpleui_plugin then bar.rebuildAllNavbars(plugin.ui._simpleui_plugin) end
-        end
-        refreshOpen()
-    end
+    if plugin.settings.cwa_home_active then refreshOpen() end
 end
 
 function Home.toggle(plugin)
@@ -299,9 +281,6 @@ function Home.toggle(plugin)
         local previous = settings.cwa_home_previous_layout or {}
         store:saveSetting("simpleui_layout", previous.layout)
         store:saveSetting(ENABLED, previous.enabled)
-        store:saveSetting("simpleui_topbar_enabled", previous.topbar_enabled)
-        config.saveTopbarConfig(previous.topbar)
-        config.saveTabConfig(previous.tabs)
         G_reader_settings:saveSetting("start_with", previous.start_with)
         config.setBookCloseTarget(previous.close_target)
         settings.cwa_home_active, settings.cwa_home_previous_layout = nil, nil
@@ -317,27 +296,12 @@ function Home.toggle(plugin)
                 layout = layout.load(), enabled = store:readSetting(ENABLED),
                 start_with = G_reader_settings:readSetting("start_with"),
                 close_target = config.getBookCloseTarget(),
-                tabs = store:readSetting("simpleui_bar_tabs"),
-                topbar = store:readSetting("simpleui_topbar_config"),
-                topbar_enabled = store:readSetting("simpleui_topbar_enabled"),
             }
-            local topbar = config.getTopbarConfig()
-            topbar.side.clock = "left"
-            for _, position in ipairs({ topbar.order_left, topbar.order_center, topbar.order_right }) do
-                for i = #position, 1, -1 do
-                    if position[i] == "clock" then table.remove(position, i) end
-                end
-            end
-            table.insert(topbar.order_left, 1, "clock")
-            store:saveSetting("simpleui_topbar_enabled", true)
-            config.saveTopbarConfig(topbar)
-            config.saveTabConfig({ "homescreen", "home", "sui_settings" })
             store:saveSetting(ENABLED, true)
             store:saveSetting("simpleui_layout", { pages = {{ id = 1, modules = { ID } }} })
             config.setStartWithHomescreen(true)
             config.setBookCloseTarget(config.BOOK_CLOSE_TARGET.HOMESCREEN)
             settings.cwa_home_active = true
-            settings.cwa_home_library_tab = true
             persist()
         end,
     })

@@ -31,10 +31,11 @@ local _ = require("gettext")
 
 local Catalog = {}
 local storage = LuaSettings:open(DataStorage:getSettingsDir() .. "/cwa-catalog.lua")
-local LIBRARY_TAB = "cwasync_library"
+local Z_RESULTS = "cwasync_zlibrary_results"
 local REMOTE_INK_BACKGROUND = Blitbuffer.Color8(0xEE)
 local fetching, local_files
 local remote_covers, cover_order = {}, {}
+local choose
 
 local function notify(text)
     Notification:notify(text, Notification.SOURCE_ALWAYS_SHOW)
@@ -521,6 +522,7 @@ local function externalResults(plugin, query, results, page, search, previous, c
         text = _("More results"), callback = function() search(plugin, query, page + 1, view) end,
     } end
     local options = {
+        name = Z_RESULTS,
         subtitle = T(_("Page %1"), page),
         items_per_page = per_page,
         items_font_size = compact and 18 or 16,
@@ -553,26 +555,21 @@ local function externalResults(plugin, query, results, page, search, previous, c
             if view then UIManager:nextTick(visibleCovers) end
         end,
     }
+    local core = package.loaded["infra/sui_core"]
+    if plugin.cwa_library and core and core.fitToContentArea then core.fitToContentArea(options) end
     options.onLeftButtonTap = function()
-        local dialog
         local function switchMode()
-            UIManager:close(dialog)
             plugin.settings.zlibrary_compact = not compact
             G_reader_settings:saveSetting("cwasync", plugin.settings)
             G_reader_settings:flush()
             externalResults(plugin, query, results, page, search, view, cached)
         end
-        dialog = ButtonDialog:new{
-            title = _("Z-Library results"),
-            buttons = {
-                {{ text = compact and _("Show covers and details") or _("Show compact list"), callback = switchMode }},
-                {{ text = _("New Z-Library search"), callback = function()
-                    UIManager:close(dialog)
-                    searchPrompt(_("Search Z-Library"), query, function(value) search(plugin, value, 1, view) end)
-                end }},
-            },
-        }
-        UIManager:show(dialog)
+        choose(_("Z-Library results"), {
+            { compact and _("Show covers and details") or _("Show compact list"), switchMode },
+            { _("New Z-Library search"), function()
+                searchPrompt(_("Search Z-Library"), query, function(value) search(plugin, value, 1, view) end)
+            end },
+        })
     end
     if previous then previous:onClose() end
     view = menu(T(_("Z-Library · %1"), query), rows, options)
@@ -643,7 +640,15 @@ local AVAILABILITY = {
 }
 local list, loadLibrary
 
-local function choose(title, choices)
+choose = function(title, choices)
+    local sheet = package.loaded["engines/sui_action_sheet"]
+    if sheet then
+        local items = {}
+        for _, choice in ipairs(choices) do
+            items[#items + 1] = { text = choice[1], callback = choice[2], value = choice[3] }
+        end
+        return sheet.show{ title = title, sections = { sheet.list(items) }, auto_close = true }
+    end
     local dialog, buttons = nil, {}
     for _, choice in ipairs(choices) do
         buttons[#buttons + 1] = {{ text = choice[1], callback = function()
@@ -706,37 +711,34 @@ local function pickSharer(plugin, state, view)
 end
 
 local function catalogActions(plugin, state, view)
+    local function refresh()
+        list(plugin, state, view)
+    end
+    local current_availability = _("All books")
+    for _, filter in ipairs(AVAILABILITY) do
+        if filter[1] == state.availability then current_availability = filter[2] end
+    end
     local actions = {
         { _("Search this library"), function()
             searchPrompt(_("Search my library"), state.query, function(value)
                 state.query = value
-                list(plugin, state, view)
+                refresh()
             end)
-        end },
+        end, state.query ~= "" and state.query or nil },
         { _("Availability"), function()
             local modes = {}
             for _, filter in ipairs(AVAILABILITY) do
                 modes[#modes + 1] = { filter[2], function()
                     state.availability = filter[1]
-                    list(plugin, state, view)
+                    refresh()
                 end }
             end
             choose(_("Availability"), modes)
-        end },
-        { _("Shared by"), function() pickSharer(plugin, state, view) end },
-        { _("My shelves"), function() pickShelf(plugin, state, view) end },
-        { _("Display mode"), function()
-            local modes = {}
-            for _, mode in ipairs(Views.modes()) do
-                modes[#modes + 1] = { mode[2], function()
-                    plugin.settings.catalog_view = mode[1]
-                    G_reader_settings:saveSetting("cwasync", plugin.settings)
-                    G_reader_settings:flush()
-                    list(plugin, state, view, view.page)
-                end }
-            end
-            choose(_("Display mode"), modes)
-        end },
+        end, current_availability },
+        { _("Shared by"), function() pickSharer(plugin, state, view) end,
+            state.sharer == true and _("Shared with me") or state.sharer },
+        { _("My shelves"), function() pickShelf(plugin, state, view) end,
+            state.section and state.section.title },
         { _("Refresh library"), function() loadLibrary(plugin, state, view, true) end },
         { _("Search Z-Library"), function() Catalog.searchZLibrary(plugin) end },
     }
@@ -746,13 +748,7 @@ local function catalogActions(plugin, state, view)
             list(plugin, state, view)
         end }
     end
-    if state.tab then
-        actions[#actions + 1] = { _("Browse Kindle files"), function()
-            UIManager:close(view)
-            state.tab.show_files()
-        end }
-    end
-    choose(_("Library"), actions)
+    choose(_("CWA filters"), actions)
 end
 
 local function matches(state, entry, title, author, series)
@@ -772,15 +768,24 @@ local function matches(state, entry, title, author, series)
         :find(fold(state.query), 1, true) ~= nil
 end
 
-local function loadCovers(plugin, view, key)
+local function shown(state, view)
+    if state.native then return state.native:active() and state.native.fm.file_chooser == view end
+    return UIManager:isWidgetShown(view)
+end
+
+local function loadCovers(plugin, view, state)
+    local key = state.key
     local config, current_key = configuration(plugin)
     if view.cwa_closing or not config or key ~= current_key or not NetworkMgr:isConnected()
-            or not UIManager:isWidgetShown(view) then return end
+            or not shown(state, view) then return end
     local start = (view.page - 1) * view.perpage + 1
     local queue = {}
     for index = start, math.min(start + view.perpage - 1, #view.item_table) do
         local row = view.item_table[index]
         if row.remote and remote_covers[row.cover_key] == nil then queue[#queue + 1] = row end
+        for _, member in ipairs(row.series_items or {}) do
+            if member.remote and remote_covers[member.cover_key] == nil then queue[#queue + 1] = member end
+        end
     end
     if #queue == 0 or view.cwa_cover_request then return end
     local page = view.page
@@ -790,7 +795,7 @@ local function loadCovers(plugin, view, key)
         for _, row in ipairs(queue) do
             local _, active_key = configuration(plugin)
             if plugin.closed or view.cwa_closing or key ~= active_key or view.page ~= page
-                    or not UIManager:isWidgetShown(view) then break end
+                    or not shown(state, view) then break end
             if remote_covers[row.cover_key] == nil then
                 local ok, completed, bytes = pcall(Trapper.dismissableRunInSubprocess, Trapper,
                     function() return Client.libraryCover(config, row.book.id) end, request, true)
@@ -802,22 +807,22 @@ local function loadCovers(plugin, view, key)
             end
         end
         view.cwa_cover_request = nil
-        if not view.cwa_closing and UIManager:isWidgetShown(view) then
+        if not view.cwa_closing and shown(state, view) then
             if view.page == page then
                 view.cwa_cover_finished = page
                 view:updateItems(nil, true)
             else
-                view:loadCatalogCovers()
+                loadCovers(plugin, view, state)
             end
         end
     end)
 end
 
-list = function(plugin, state, previous, page)
-    if plugin.closed then return end
-    local rows, view = {}
+local function catalogRows(plugin, state, getView)
+    local rows = {}
     local function redraw(keep_page)
-        if UIManager:isWidgetShown(view) then list(plugin, state, view, keep_page and view.page) end
+        local view = getView()
+        if shown(state, view) then list(plugin, state, view, keep_page and view.page) end
     end
     for _index, entry in ipairs(Index.merge(plugin, state.catalog.books or {}, local_files or {})) do
         local book, path = entry.book, entry.local_path
@@ -829,10 +834,17 @@ list = function(plugin, state, previous, page)
             local can_download = edition and text(edition.url) ~= ""
             local shared = book and text(book.shared_by) or ""
             local remote = not path
+            local modified = book and text(book.last_modified) or ""
+            local suffix = edition and "epub" or (book and book.formats and book.formats[1]
+                and text(book.formats[1].format):lower())
+            suffix = type(suffix) == "string" and suffix:match("^%w+$") or "epub"
             local row = {
-                title = title, author = author, book = book, remote = remote, is_file = true,
+                title = title, author = author, series = series, book = book, remote = remote, is_file = true,
+                suffix = suffix,
+                size = edition and edition.size or nil,
+                modified = modified,
                 finished = book and book.read_status == "finished",
-                path = path or ("/__cwa_catalog/" .. book.id .. ".epub"),
+                path = path or ("/__cwa_catalog/" .. book.id .. "." .. suffix),
                 cover_key = remote and (state.key .. ":" .. book.uuid .. ":" .. text(book.last_modified)) or nil,
                 text_bgcolor = remote and REMOTE_INK_BACKGROUND or nil,
             }
@@ -842,9 +854,11 @@ list = function(plugin, state, previous, page)
                 local badge = path and _("On Kindle") or (can_download and _("Download") or _("CWA only"))
                 if active then badge = percent and T(_("Downloading %1%"), percent) or _("Downloading…") end
                 row.badge = badge
-                row.mandatory = row.finished and T(_("%1 · Read"), badge) or badge
-                row.text = title .. (author ~= "" and "\n" .. author or "")
-                    .. (shared ~= "" and "\n" .. T(_("Shared by %1"), shared) or "")
+                row.mandatory = not state.native and row.finished and T(_("%1 · Read"), badge) or badge
+                if not state.native then
+                    row.text = title .. (author ~= "" and "\n" .. author or "")
+                        .. (shared ~= "" and "\n" .. T(_("Shared by %1"), shared) or "")
+                end
                 return active
             end
             local function details()
@@ -852,15 +866,16 @@ list = function(plugin, state, previous, page)
             end
             row.hold = details
             row.callback = function()
+                local view = getView()
                 if path then
-                    UIManager:close(view)
+                    if not state.native then UIManager:close(view) end
                     return openBook(plugin, path)
                 end
                 if not can_download then return details() end
                 if Library.downloadProgress(book) then return end
                 if not NetworkMgr:isConnected() then return notify(_("Connect to Wi-Fi to download this book.")) end
                 local function poll()
-                    if not UIManager:isWidgetShown(view) then return end
+                    if not shown(state, view) then return end
                     local old = row.badge
                     local active = update()
                     if old ~= row.badge then view:updateItems(nil, true) end
@@ -873,17 +888,29 @@ list = function(plugin, state, previous, page)
             rows[#rows + 1] = row
         end
     end
+    return rows
+end
+
+local function emptyLibrary(state)
+    return state.loading and _("Loading your library…")
+        or (not state.catalog.books and not NetworkMgr:isConnected() and _("Connect to Wi-Fi to load the CWA catalog."))
+        or _("No books match this view.")
+end
+
+list = function(plugin, state, previous, page)
+    if plugin.closed then return end
+    if state.native then
+        state.native:refresh(not page)
+        return state.native.fm.file_chooser
+    end
+    local view
+    local rows = catalogRows(plugin, state, function() return view end)
     table.sort(rows, function(a, b)
         local at, bt = fold(a.title), fold(b.title)
         return at == bt and a.path < b.path or at < bt
     end)
     local count = #rows
-    if count == 0 then
-        local empty = state.loading and _("Loading your library…")
-            or (not state.catalog.books and not NetworkMgr:isConnected() and _("Connect to Wi-Fi to load the CWA catalog."))
-            or _("No books match this view.")
-        rows[1] = { text = empty, dim = true }
-    end
+    if count == 0 then rows[1] = { text = emptyLibrary(state), dim = true } end
     local summary = { T(_("%1 books"), count) }
     for _, filter in ipairs(AVAILABILITY) do
         if filter[1] == state.availability and filter[1] ~= "all" then summary[#summary + 1] = filter[2] end
@@ -892,27 +919,16 @@ list = function(plugin, state, previous, page)
     if state.query ~= "" then summary[#summary + 1] = state.query end
     if state.cached then summary[#summary + 1] = _("Saved catalog") end
     local options = {
-        name = state.tab and LIBRARY_TAB or "cwasync_catalog",
-        subtitle = table.concat(summary, " · "), item_table = rows,
+        name = "cwasync_catalog", items_max_lines = 3,
+        subtitle = table.concat(summary, " · "),
         title_bar_left_icon = "appbar.menu", title_shrink_font_to_fit = true,
         onLeftButtonTap = function() catalogActions(plugin, state, view) end,
-        onCWALibraryFilesChanged = function() UIManager:nextTick(function() redraw(true) end) end,
-        loadCatalogCovers = function(self)
-            if self.cwa_cover_finished ~= self.page then loadCovers(plugin, self, state.key) end
-            self.cwa_cover_finished = nil
+        onCWALibraryFilesChanged = function()
+            UIManager:nextTick(function()
+                if shown(state, view) then list(plugin, state, view, view.page) end
+            end)
         end,
     }
-    if state.tab then state.tab.fit(options) end
-    local mode = count > 0 and Views.selected(plugin.settings) or "classic"
-    if mode == "classic" then options.items_max_lines = 3 end
-    Views.apply(options, mode, remote_covers)
-    local close_widget = options.onCloseWidget or Menu.onCloseWidget
-    options.onCloseWidget = function(self)
-        self.cwa_closing = true
-        local request = self.cwa_cover_request
-        if request and request.dismiss_callback then request.dismiss_callback() end
-        close_widget(self)
-    end
     if previous then UIManager:close(previous) end
     view = menu(state.section and state.section.title or _("Library"), rows, options)
     state.view = view
@@ -933,7 +949,7 @@ local function saveCatalog(cache_key, books, shelves)
 end
 
 loadLibrary = function(plugin, state, view, explicit)
-    if plugin.closed or not UIManager:isWidgetShown(view) then return end
+    if plugin.closed or state.fetching or not shown(state, view) then return end
     local config, key = configuration(plugin)
     if state.key ~= key then return end
     if explicit and config and not NetworkMgr:isConnected() then
@@ -943,10 +959,15 @@ loadLibrary = function(plugin, state, view, explicit)
         return
     end
     if fetching then
-        UIManager:scheduleIn(1, loadLibrary, plugin, state, view, explicit)
+        state.fetching = true
+        UIManager:scheduleIn(1, function()
+            state.fetching = false
+            loadLibrary(plugin, state, state.native and state.native.fm.file_chooser or view, explicit)
+        end)
         return
     end
     local online = config and NetworkMgr:isConnected()
+    state.fetching = true
     background(function()
         local body, _error, status
         if online then body, _error, status = Client.fetch(config, true) end
@@ -954,7 +975,7 @@ loadLibrary = function(plugin, state, view, explicit)
     end, function(result)
         local _config, current = configuration(plugin)
         if plugin.closed or key ~= current then return end
-        state.loading = false
+        state.fetching, state.loading, state.loaded_at = false, false, os.time()
         if result then
             local_files = result.files
             local books, _decode_error, shelves
@@ -965,9 +986,19 @@ loadLibrary = function(plugin, state, view, explicit)
                 notify(result.status == 401 and _("CWA rejected the login.") or _("Could not refresh the CWA catalog."))
             end
         end
+        if state.native then
+            if state.native:active() then
+                state.native:refresh()
+                if state.pick_shelf then
+                    state.pick_shelf = nil
+                    pickShelf(plugin, state, state.native.fm.file_chooser)
+                end
+            end
+            return
+        end
         local function redraw()
             local current_view = state.view
-            if plugin.closed or not current_view or not UIManager:isWidgetShown(current_view) then return end
+            if plugin.closed or not current_view or not shown(state, current_view) then return end
             local top = UIManager:getTopmostVisibleWidget()
             if top ~= current_view then
                 if top and not top.covers_fullscreen then UIManager:scheduleIn(0.6, redraw) end
@@ -983,28 +1014,39 @@ loadLibrary = function(plugin, state, view, explicit)
     end)
 end
 
-local function openLibrary(plugin, tab, section, previous, query)
-    if plugin.closed then return end
+local function newState(plugin)
     local config, key = configuration(plugin)
     local catalog = key and storage:readSetting(key) or {}
-    local state = { catalog = catalog, key = key, tab = tab, section = section,
-        query = query or "", availability = "all", loading = true,
+    return { catalog = catalog, key = key, query = "", availability = "all", loading = true,
         cached = catalog.books ~= nil and (not config or not NetworkMgr:isConnected()) }
+end
+
+local function openLibrary(plugin, section, previous, query)
+    if plugin.closed then return end
+    local state = configuration(plugin) and plugin.cwa_library or newState(plugin)
+    state.section, state.query, state.availability, state.sharer = section, query or "", "all", nil
+    if state.native and configuration(plugin) then
+        local home = package.loaded["screens/sui_homescreen"]
+        if home and home._instance then home.close() end
+        state.native:goHome()
+        state.native:refresh(true)
+        return state.native.fm.file_chooser, state
+    end
     local view = list(plugin, state, previous)
     UIManager:nextTick(function() loadLibrary(plugin, state, view) end)
     return view, state
 end
 
 function Catalog.connected(plugin)
-    local state = plugin.cwa_library_tab
-    if state and not state.loading and (state.cached or not state.catalog.books) then
-        loadLibrary(plugin, state, state.view)
+    local state = plugin.cwa_library
+    if state and not state.fetching and state.native:active() and (state.cached or not state.catalog.books) then
+        loadLibrary(plugin, state, state.native.fm.file_chooser)
     end
 end
 
 function Catalog.searchLibrary(plugin, query, previous)
     searchPrompt(_("Search my library"), query or "", function(value)
-        openLibrary(plugin, nil, nil, previous, value)
+        openLibrary(plugin, nil, previous, value)
     end)
 end
 
@@ -1033,13 +1075,23 @@ function Catalog.refresh(plugin, on_refreshed)
 end
 
 function Catalog.show(plugin, section)
-    openLibrary(plugin, nil, section)
+    openLibrary(plugin, section)
+end
+
+function Catalog.showFilters(plugin)
+    local state = plugin.cwa_library
+    if state and configuration(plugin) then
+        state.native:goHome()
+        catalogActions(plugin, state, state.native.fm.file_chooser)
+    else
+        Catalog.show(plugin)
+    end
 end
 
 function Catalog.showCollections(plugin)
     local view, state = openLibrary(plugin)
     if not view then return end
-    if state.catalog.books or not NetworkMgr:isConnected() then
+    if state.catalog.books or state.loaded_at or not NetworkMgr:isConnected() then
         pickShelf(plugin, state, view)
         return
     end
@@ -1090,34 +1142,47 @@ function Catalog.homeCovers(plugin, books, callback)
 end
 
 function Catalog.installLibraryTab(plugin)
-    if plugin.closed or plugin.ui.document or plugin.restore_library_tab then return end
-    local core = package.loaded["infra/sui_core"]
-    local quick = package.loaded["features/sui_quickactions"]
-    if not core or not core.BarInjection or not core.fitToContentArea or not quick or not quick.execute then return end
-    local original = quick.execute
-    local function execute(id, ctx)
-        local reader = package.loaded["apps/reader/readerui"]
-        if id == "home" and not plugin.closed and not (reader and reader.instance) then
-            local config = configuration(plugin)
-            if config then
-                local shown = plugin.cwa_library_tab
-                if shown and UIManager:isWidgetShown(shown.view) then return end
-                local tab = {
-                    fit = core.fitToContentArea,
-                    show_files = function() original(id, ctx) end,
-                }
-                local _, state = openLibrary(plugin, tab)
-                plugin.cwa_library_tab = state
-                return
+    if plugin.closed or plugin.ui.document or plugin.cwa_library then return end
+    local state = newState(plugin)
+    local bridge = Views.install(plugin, {
+        enabled = function() return not plugin.closed and configuration(plugin) ~= nil end,
+        rows = function(view)
+            local _, key = configuration(plugin)
+            if state.key ~= key then
+                local next_state = newState(plugin)
+                state.catalog, state.key, state.cached = next_state.catalog, next_state.key, next_state.cached
+                state.loaded_at, state.fetching, state.loading = nil, false, true
             end
+            if not state.fetching and (not state.loaded_at or os.time() - state.loaded_at > 300) then
+                state.fetching = true
+                UIManager:nextTick(function()
+                    state.fetching = false
+                    loadLibrary(plugin, state, state.native.fm.file_chooser)
+                end)
+            end
+            local filtered = state.section or state.sharer or state.availability ~= "all" or state.query ~= ""
+            return catalogRows(plugin, state, function() return view end), filtered
+        end,
+        covers = function(view)
+            if view.cwa_cover_finished ~= view.page then loadCovers(plugin, view, state) end
+            view.cwa_cover_finished = nil
+        end,
+        knownLocal = function(path) return local_files and local_files[ffiutil.realpath(path) or path] end,
+        empty = function() return emptyLibrary(state) end,
+        filters = function() catalogActions(plugin, state, state.native.fm.file_chooser) end,
+    }, remote_covers)
+    if bridge then
+        state.native = bridge
+        plugin.cwa_library = state
+        local core = package.loaded["infra/sui_core"]
+        if core and core.BarInjection then
+            core.BarInjection.register{ id = Z_RESULTS, widget_name = Z_RESULTS, is_pageable = true }
         end
-        return original(id, ctx)
-    end
-    core.BarInjection.register{ id = LIBRARY_TAB, widget_name = LIBRARY_TAB, active_action_id = "home" }
-    quick.execute = execute
-    plugin.restore_library_tab = function()
-        if quick.execute == execute then quick.execute = original end
-        core.BarInjection.unregister(LIBRARY_TAB)
+        plugin.restore_library_tab = function()
+            bridge:close()
+            if core and core.BarInjection then core.BarInjection.unregister(Z_RESULTS) end
+            plugin.cwa_library = nil
+        end
     end
 end
 
@@ -1132,7 +1197,9 @@ function Catalog.installSearch(plugin)
             local original = instance_method or getmetatable(self).onShowFileSearch
             return original(self, search_string)
         end
-        if plugin.closed or search_string ~= nil then return searchFiles() end
+        if plugin.closed or search_string ~= nil or (plugin.cwa_library and not configuration(plugin)) then
+            return searchFiles()
+        end
         local dialog
         local function choose(action)
             UIManager:close(dialog)
@@ -1146,7 +1213,12 @@ function Catalog.installSearch(plugin)
                 choose(function() Catalog.searchZLibrary(plugin) end)
             end }},
         }
-        if not plugin.settings.cwa_home_active then
+        if plugin.cwa_library and configuration(plugin) then
+            buttons[#buttons + 1] = {{ text = _("CWA filters"), callback = function()
+                choose(function() Catalog.showFilters(plugin) end)
+            end }}
+        end
+        if not plugin.settings.cwa_home_active and not plugin.cwa_library then
             buttons[#buttons + 1] = {{ text = _("Search files"), callback = function() choose(searchFiles) end }}
             buttons[#buttons + 1] = {{ text = _("CWA collections"), callback = function()
                 choose(function() Catalog.showCollections(plugin) end)

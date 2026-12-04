@@ -507,7 +507,7 @@ Tap the magnifying glass in the KOReader file browser or the SimpleUI library an
 
 For books downloaded by CWA Sync, the read tag is synchronized between CWA and KOReader, including SimpleUI, when the Kindle reconnects, starts KOReader, or syncs the library. Position and annotations have their own sync. Update both CWA and the KOReader plugin for read and shelf edits.
 
-In **CWA Progress Sync → CWA Library → Link existing EPUBs**, match EPUBs already stored on the Kindle to books in your CWA library. The plugin uses current and previous file checksums and keeps matched files in place with their existing KOReader settings. Linked files appear in the library and can sync their read tag. The library sync only replaces or removes files it downloaded itself.
+Library sync automatically recognizes existing EPUBs using the current and previous CWA checksums. Matched files stay in place with their existing KOReader settings and can sync their read tag. Library sync only replaces or removes files it downloaded itself.
 
 With SimpleUI 3.1.1, choose **CWA Progress Sync → Use CWA Home in SimpleUI**. This layout opens at startup and after reading. It shows recent additions from CWA, shortcuts to your shelves, searches and statistics, and rotating highlights from your books. Tap a highlight to open its passage. Use **Restore previous SimpleUI Home** to return to your original layout.
 
@@ -517,7 +517,7 @@ The search menu also includes **Search Z-Library**, **CWA collections**, and **S
 
 In Z-Library search results, choose **Download into CWA** in the browser or **Download** on the Kindle. Both import the EPUB into your CWA library. When initiated from KOReader, the Kindle also downloads it from CWA when ready. Your CWA account needs upload permission to import it and download permission to receive it on the Kindle.
 
-In SimpleUI, open **Library** to browse the Kindle and CWA together. Use its top-left menu to filter by **Availability**, **Shared by** or **My shelves**, including **To Be Read** and **Shared with me**. Filters can be combined. The **Display mode** menu includes the native **Mosaic with covers**, text mosaics and lists. Remote-only books are shaded and show a **Download** label when available.
+Open SimpleUI’s **Library** to browse Kindle and CWA books together. SimpleUI controls the view, sorting, number of items per page, covers, and title and navigation bars. Open **CWA filters** from the Library menu or search to combine **Availability**, **Shared by**, and **My shelves**, including **To Be Read** and **Shared with me**. Remote-only books show **Download** when an EPUB is available.
 
 Local books added by hand to **To Be Read** also appear in that view. In SimpleUI, use **Settings → Home Screen → Edit Home Screen Layout** to add **To Be Read** and **Collections** to Home. You can also add **Open CWA collections** as a **Custom Quick Action → Dispatcher Action**.
 
