@@ -98,6 +98,19 @@ body.blur .zlc {
     overflow-wrap: anywhere;
 }
 
+.zlc-import {
+    margin-block: 1.2rem;
+}
+
+.zlc-import-status {
+    margin: .55rem 0 0;
+    color: var(--zlc-muted);
+}
+
+.zlc-import-status:empty {
+    margin: 0;
+}
+
 .zlc .zlc-book-body h2 {
     margin: 0 0 .4rem;
     color: var(--zlc-ink);

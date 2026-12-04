@@ -19,7 +19,7 @@ from bs4 import BeautifulSoup
 from cryptography.fernet import InvalidToken
 from itsdangerous import BadData, URLSafeTimedSerializer
 import requests
-from flask import Blueprint, abort, current_app, g, has_app_context, make_response, redirect, request, url_for
+from flask import Blueprint, abort, current_app, flash, g, has_app_context, jsonify, make_response, redirect, request, url_for
 from flask_babel import gettext as _
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
@@ -445,6 +445,33 @@ def _import_slot(identifier):
             yield True
 
 
+def _epub_upload_allowed():
+    formats = {item.strip().lower() for item in (getattr(config, "config_upload_formats", "") or "").split(",")}
+    return bool({"", "epub"} & formats)
+
+
+def import_block_reason(user):
+    if not user.role_upload():
+        return "upload_forbidden"
+    if not _epub_upload_allowed():
+        return "epub_upload_disabled"
+
+
+def _import_message(code):
+    messages = {
+        "upload_forbidden": _("Your CWA account needs upload permission to import books."),
+        "epub_upload_disabled": _("EPUB uploads are disabled in CWA."),
+        "invalid_result": _("Search again to refresh this Z-Library result."),
+        "not_configured": _("Z-Library is not configured on this CWA server."),
+        "provider_sign_in": _("Reconnect the Z-Library account in CWA."),
+        "provider_limit": _("The Z-Library download limit has been reached. Try again later."),
+        "provider_book_unavailable": _("This edition is no longer available from Z-Library."),
+        "provider_invalid_epub": _("Z-Library did not return a valid EPUB."),
+        "ingest_unavailable": _("CWA could not write to its import folder."),
+    }
+    return messages.get(code, _("Could not add this EPUB to CWA."))
+
+
 def import_epub(user, token, *, start):
     from .library_control import ensure_user_ingest_dir
 
@@ -461,9 +488,6 @@ def import_epub(user, token, *, start):
         raise CatalogError("invalid_result", 400)
 
     identifier = sha256(f"{owner}\n{origin}\n{book_id}\n{book_hash.lower()}".encode()).hexdigest()
-    allowed_formats = config.config_upload_formats.split(",")
-    if start and "" not in allowed_formats and "epub" not in allowed_formats:
-        raise CatalogError("epub_upload_disabled", 403)
     try:
         folder = ensure_user_ingest_dir(user)
         if folder is None:
@@ -480,6 +504,8 @@ def import_epub(user, token, *, start):
                 return {"version": 1, "state": "ready", "id": book.id, "uuid": book.uuid}
             if not start:
                 return {"version": 1, "state": "missing"}
+            if not _epub_upload_allowed():
+                raise CatalogError("epub_upload_disabled", 403)
             link = _download_link(configuration, book_id, book_hash)
             staged = tempfile.NamedTemporaryFile(dir=folder, suffix=".uploading", delete=False)
             try:
@@ -501,9 +527,10 @@ def browse():
     query = request.args.get("q", "").strip()[:200]
     page = max(1, min(request.args.get("page", 1, type=int), MAX_PAGE))
     results, failure = None, None
+    blocked = import_block_reason(current_user)
     if query:
         try:
-            results = search(query, page, include_covers=True)
+            results = search(query, page, include_covers=True, import_user=current_user.id if not blocked else None)
             g.zlibrary_cover_origins = sorted({
                 f"https://{urlsplit(book['cover']).netloc}" for book in results["books"] if book.get("cover")
             })
@@ -517,4 +544,45 @@ def browse():
     return _private_response(
         "zlibrary_catalog.html", title=_("Search Z-Library"), page="zlibrary",
         query=query, results=results, failure=failure, current_page=page,
+        import_block=_import_message(blocked) if blocked else None,
     )
+
+
+@catalog_web.post("/zlibrary/import")
+@login_required
+def import_from_browser():
+    wants_json = request.accept_mimetypes.best == "application/json"
+    states = {
+        "queued": _("EPUB received. CWA is adding it to your library."),
+        "waiting": _("CWA is receiving this EPUB…"),
+        "missing": _("The import has not appeared in CWA yet."),
+        "ready": _("Added to your CWA library."),
+    }
+    try:
+        if not current_user.role_upload():
+            raise CatalogError("upload_forbidden", 403)
+        token, start = request.form.get("token", ""), request.form.get("start", "")
+        if not 1 <= len(token) <= 1536 or start not in ("0", "1"):
+            raise CatalogError("invalid_result", 400)
+        result = import_epub(current_user, token, start=start == "1")
+        result["message"] = states[result["state"]]
+        if result["state"] == "ready":
+            result["book_url"] = url_for("web.show_book", book_id=result["id"])
+    except CatalogError as error:
+        result = {"error": error.code, "message": _import_message(error.code)}
+        status = error.status
+    except SQLAlchemyError:
+        result = {"error": "import_failed", "message": _import_message(None)}
+        status = 500
+    else:
+        status = 200
+    if wants_json:
+        response = jsonify(result)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response, status
+    if result.get("book_url"):
+        return redirect(result["book_url"], code=303)
+    flash(result["message"], "success" if status == 200 else "error")
+    query = request.form.get("q", "")[:200]
+    page = max(1, min(request.form.get("page", 1, type=int), MAX_PAGE))
+    return redirect(url_for("zlibrary_catalog.browse", q=query, page=page), code=303)

@@ -207,6 +207,8 @@ def test_catalog_routes_require_sign_in_and_use_the_same_search(app_data, monkey
                 "description": "First paragraph.\n\nSecond paragraph with <unsafe> markup."}
         if include_covers:
             book["cover"] = "https://covers.example.test/one.jpg"
+        if import_user:
+            book["import_token"] = "signed-result"
         return {"version": 1, "books": [book], "more": True}
 
     monkeypatch.setattr(zlibrary_catalog, "search", search)
@@ -224,11 +226,43 @@ def test_catalog_routes_require_sign_in_and_use_the_same_search(app_data, monkey
     assert "Found &amp; read" in web_response.get_data(as_text=True)
     assert b"https://covers.example.test/one.jpg" in web_response.data
     assert b"1 page" in web_response.data and b"Read synopsis" in web_response.data
+    assert b"Download into CWA" in web_response.data and b'value="signed-result"' in web_response.data
     assert b"<p dir=\"auto\">Second paragraph with &lt;unsafe&gt; markup.</p>" in web_response.data
     assert web_response.headers["Cache-Control"] == "private, no-store"
     assert "img-src 'self' https://covers.example.test data:" in web_response.headers["Content-Security-Policy"]
     assert "covers.example.test" not in device_response.headers["Content-Security-Policy"]
-    assert seen == [("read", 2, False, 1), ("read", 2, True, 1), ("read", 2, True, None)]
+    assert seen == [("read", 2, False, 1), ("read", 2, True, 1), ("read", 2, True, 1)]
+
+
+def test_browser_zlibrary_import_checks_csrf_and_reports_the_book_when_ready(app_data, monkeypatch):
+    client, db = app_data
+    client.application.add_url_rule("/book/<int:book_id>", "web.show_book", lambda book_id: str(book_id))
+    db.get(ub.User, 1).role = constants.ROLE_UPLOAD
+    db.commit()
+    headers = {"X-Test-User": "1", "Accept": "application/json"}
+    endpoint = "/zlibrary/import"
+    calls = []
+
+    def import_epub(user, token, *, start):
+        calls.append((user.id, token, start))
+        return {"version": 1, "state": "queued"} if start else {"version": 1, "state": "ready", "id": 42}
+
+    monkeypatch.setattr(zlibrary_catalog, "import_epub", import_epub)
+    page = client.get("/zlibrary", headers=headers)
+    assert page.status_code == 200
+    assert client.post(endpoint, headers=headers, data={"token": "edition", "start": "1"}).status_code == 400
+    assert not calls
+    with client.session_transaction() as session:
+        session["csrf_token"] = "browser-session-token"
+    serializer = zlibrary_catalog.URLSafeTimedSerializer(client.application.secret_key, salt="wtf-csrf-token")
+    body = {"token": "edition", "start": "1", "csrf_token": serializer.dumps("browser-session-token")}
+    assert client.post(endpoint, headers={**headers, "X-Test-User": "2"}, data=body).status_code == 403
+    queued = client.post(endpoint, headers=headers, data=body)
+    assert queued.json["state"] == "queued"
+    assert queued.headers["Cache-Control"] == "private, no-store"
+    ready = client.post(endpoint, headers=headers, data={**body, "start": "0"})
+    assert ready.json["book_url"] == "/book/42"
+    assert calls == [(1, "edition", True), (1, "edition", False)]
 
 
 def test_zlibrary_import_requires_upload_permission(app_data, monkeypatch):

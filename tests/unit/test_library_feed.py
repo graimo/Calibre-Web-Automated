@@ -95,6 +95,25 @@ def test_catalog_includes_empty_shelves_owned_by_the_signed_in_user(catalog_api)
     assert recipient["shelves"] == ["Favorites"]
 
 
+def test_browsing_lists_visible_books_in_other_formats_without_changing_epub_sync(catalog_api):
+    client, _, _ = catalog_api
+    books = calibre_db.session
+    db.Base.metadata.create_all(books.get_bind())
+    books.execute(db.Data.__table__.insert(), [
+        {"book": 7, "format": "PDF", "uncompressed_size": 123, "name": "shared"},
+        {"book": 9, "format": "EPUB", "uncompressed_size": 456, "name": "private"},
+    ])
+    books.commit()
+    path = "/kosync/library"
+    owner = {"X-Test-Account": "1"}
+    recipient = {"X-Test-Account": "2"}
+    assert [book["id"] for book in client.get(path, headers=owner).json["books"]] == [9]
+    assert not client.get(path, headers=recipient).json["books"]
+    visible = client.get(path + "?catalog=1", headers=recipient).json["books"]
+    assert [book["id"] for book in visible] == [7]
+    assert visible[0]["formats"][0]["format"] == "PDF"
+
+
 def test_shared_highlights_need_book_ownership_direct_sharing_and_author_consent(catalog_api, monkeypatch):
     client, state, _ = catalog_api
     books = calibre_db.session

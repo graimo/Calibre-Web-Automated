@@ -219,10 +219,11 @@ function Client.externalCover(address)
     end
 end
 
-function Client.fetch(config)
+function Client.fetch(config, browsing)
     socketutil:set_timeout(socketutil.LARGE_BLOCK_TIMEOUT, socketutil.LARGE_TOTAL_TIMEOUT)
     local sink, chunks = socketutil.table_sink()
-    local status, err = request(config, config.server .. "/kosync/library?formats=epub", sink, "application/json")
+    local path = browsing and "/kosync/library?catalog=1" or "/kosync/library?formats=epub"
+    local status, err = request(config, config.server .. path, sink, "application/json")
     socketutil:reset_timeout()
     if not status then return nil, err end
     local body = table.concat(chunks)

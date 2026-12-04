@@ -31,7 +31,7 @@ end
 local CWASync = WidgetContainer:extend{
     name = "cwasync",
     title = _("Login to CWA Server"),
-    version = "1.10.0",  -- Plugin version
+    version = "1.11.0",  -- Plugin version
 
     push_timestamp = nil,
     pull_timestamp = nil,
@@ -1122,6 +1122,7 @@ function CWASync:onNetworkConnected()
         self:_onNetworkConnected()
     end
     UIManager:nextTick(function()
+        CWACatalog.connected(self)
         CWALibrary.sync(self, false)
         CWALibrary.syncStatus(self, true)
         CWANotebook.sync(self, false, false, true)

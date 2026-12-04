@@ -71,7 +71,7 @@ def serialize_book(book, formats, ctx, download_url):
     entry_formats = []
     for data in getattr(book, "data", None) or []:
         fmt = str(data.format).upper()
-        if fmt not in formats:
+        if formats is not None and fmt not in formats:
             continue
         sums = ctx["checksums"].get((book.id, fmt), {})
         entry_formats.append({
@@ -122,23 +122,25 @@ def _load_checksums(session, book_ids, formats):
     """Latest/previous checksums for the given books, in one query per chunk."""
     from sqlalchemy import text
     book_params = {f"b{i}": int(v) for i, v in enumerate(book_ids)}
-    fmt_params = {f"f{i}": v for i, v in enumerate(formats)}
+    fmt_params = {f"f{i}": v for i, v in enumerate(formats or ())}
     sql = (
         "SELECT book, format, checksum FROM book_format_checksums "
         "WHERE book IN (" + ",".join(":" + k for k in book_params) + ") "
-        "AND upper(format) IN (" + ",".join(":" + k for k in fmt_params) + ") "
-        "ORDER BY created DESC, id DESC"
     )
+    if fmt_params:
+        sql += "AND upper(format) IN (" + ",".join(":" + k for k in fmt_params) + ") "
+    sql += "ORDER BY created DESC, id DESC"
     rows = session.execute(text(sql), {**book_params, **fmt_params}).fetchall()
     return group_checksums(rows)
 
 
-def build_library_payload(user, formats=("EPUB",), download_url=None):
+def build_library_payload(user, formats=("EPUB",), download_url=None, *, all_books=False):
     """Return the JSON-serialisable library listing for ``user``.
 
     Books are sorted by "owned since", newest first. ``download_url(book_id, fmt)``
     returns the path a client should GET (with the same Basic auth); pass a function
     returning None to omit download links (e.g. user without download permission).
+    Catalog browsing can include all visible books and their available formats.
     """
     from flask import url_for
     from . import calibre_db, db, ub
@@ -149,10 +151,11 @@ def build_library_payload(user, formats=("EPUB",), download_url=None):
             return url_for("opds.opds_download_link", book_id=book_id, book_format=fmt.lower())
 
     calibre_db.ensure_session()
-    books = (calibre_db.session.query(db.Books)
-             .filter(calibre_db.common_filters())
-             .filter(db.Books.data.any(db.Data.format.in_(formats)))
-             .all())
+    query = calibre_db.session.query(db.Books).filter(calibre_db.common_filters())
+    if not all_books:
+        query = query.filter(db.Books.data.any(db.Data.format.in_(formats)))
+    books = query.all()
+    entry_formats = None if all_books else formats
 
     ctx = {"checksums": {}, "grants": {}, "user_names": {}, "shelves": {}, "read": {}}
     ids = [book.id for book in books]
@@ -169,7 +172,7 @@ def build_library_payload(user, formats=("EPUB",), download_url=None):
                 ub.ReadBook.user_id == user.id, ub.ReadBook.book_id.in_(chunk)):
             ctx["read"][book_id] = status
         try:
-            ctx["checksums"].update(_load_checksums(calibre_db.session, chunk, formats))
+            ctx["checksums"].update(_load_checksums(calibre_db.session, chunk, entry_formats))
         except Exception as error:
             # Missing checksum table (KOReader sync never enabled): entries simply
             # carry no checksum and clients skip verification.
@@ -180,7 +183,7 @@ def build_library_payload(user, formats=("EPUB",), download_url=None):
         ctx["user_names"] = dict(ub.session.query(ub.User.id, ub.User.name).filter(
             ub.User.id.in_(list(granters))).all())
 
-    entries = [serialize_book(book, formats, ctx, download_url) for book in books]
+    entries = [serialize_book(book, entry_formats, ctx, download_url) for book in books]
     entries.sort(key=lambda entry: entry["owned_since"] or "", reverse=True)
     shelves = [name for (name,) in ub.session.query(ub.Shelf.name)
                .filter(ub.Shelf.user_id == user.id).order_by(ub.Shelf.name)]

@@ -216,14 +216,14 @@ function Home.register(plugin)
             end
         else
             column[#column + 1] = button(_("Load CWA library"), w, function()
-                Catalog.refresh(plugin, nil, nil, nil, refreshOpen)
+                Catalog.refresh(plugin, refreshOpen)
             end, true)
         end
         if not refresh_attempted and NetworkMgr:isConnected() and plugin.settings.username and plugin.settings.password then
             refresh_attempted = true
             UIManager:scheduleIn(1, function()
                 if visible() and not plugin.closed then
-                    Catalog.refresh(plugin, nil, nil, nil, refreshOpen)
+                    Catalog.refresh(plugin, refreshOpen)
                 else
                     refresh_attempted = false
                 end

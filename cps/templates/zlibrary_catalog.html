@@ -45,6 +45,19 @@
                   {% endfor %}
                 </dl>
               {% endif %}
+              <form class="zlc-import" action="{{ url_for('zlibrary_catalog.import_from_browser') }}" method="post"
+                    data-starting="{{ _('Downloading into CWA…') }}" data-failure="{{ _('Could not check the import. Try again.') }}"
+                    data-open="{{ _('Open in CWA') }}">
+                {% if book.import_token %}
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <input type="hidden" name="token" value="{{ book.import_token }}">
+                  <input type="hidden" name="start" value="1">
+                  <input type="hidden" name="q" value="{{ query }}">
+                  <input type="hidden" name="page" value="{{ current_page }}">
+                {% endif %}
+                <button type="submit" class="btn btn-primary" {% if not book.import_token %}disabled aria-describedby="zlc-import-{{ loop.index }}"{% endif %}>{{ _('Download into CWA') }}</button>
+                <p id="zlc-import-{{ loop.index }}" class="zlc-import-status" role="status">{{ (import_block or _('This edition is unavailable for import.')) if not book.import_token else '' }}</p>
+              </form>
               {% if book.description %}
                 {% set paragraphs = book.description.split('\n\n') %}
                 {% if paragraphs|length > 1 or book.description|length > 260 %}
@@ -84,4 +97,7 @@
     {% endif %}
   {% endif %}
 </section>
+{% endblock %}
+{% block js %}
+<script src="{{ url_for('static', filename='js/zlibrary-catalog.js') }}" defer></script>
 {% endblock %}

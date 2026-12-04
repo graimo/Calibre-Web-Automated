@@ -811,6 +811,7 @@ def get_library():
     Same visibility rules as the web UI (owner isolation incl. books shared with
     the user, tag/language restrictions, archived books excluded). Query param
     ``formats`` (comma separated, default ``epub``) selects which formats to list.
+    ``catalog=1`` lists all visible books for browsing, including their formats.
 
     Returns:
         200: {"version", "generated_at", "user", "count", "books": [...]}
@@ -842,7 +843,8 @@ def get_library():
     from ... import library_feed
     download_url = None if user.role_download() else (lambda _book_id, _fmt: None)
     try:
-        payload = library_feed.build_library_payload(user, formats, download_url=download_url)
+        payload = library_feed.build_library_payload(user, formats, download_url=download_url,
+                                                     all_books=request.args.get("catalog") == "1")
     except Exception as e:
         log.error(f"get_library: Unexpected error: {str(e)}")
         return handle_sync_error(KOSyncError(ERROR_INTERNAL, "Internal server error"))
@@ -1038,15 +1040,17 @@ def search_zlibrary():
     user = authenticate_user()
     if not user or user.role_anonymous():
         return create_sync_response({"error": ERROR_UNAUTHORIZED_USER, "message": "Unauthorized"}, 401)
+    blocked = zlibrary_catalog.import_block_reason(user)
     try:
         result = zlibrary_catalog.search(
             request.args.get("q", ""), request.args.get("page", 1, type=int),
             include_covers=request.args.get("covers") == "1",
-            import_user=user.id if user.role_upload() else None,
+            import_user=user.id if blocked is None else None,
         )
     except zlibrary_catalog.CatalogError as error:
         return create_sync_response({"error": error.code}, error.status)
-    result["import_enabled"] = user.role_upload()
+    result["import_enabled"] = blocked is None
+    result["import_block"] = blocked
     response = jsonify(result)
     response.headers["Cache-Control"] = "private, no-store"
     return response
