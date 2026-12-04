@@ -849,6 +849,24 @@ class KoboStatistics(Base):
     spent_reading_minutes = Column(Integer)
 
 
+class ReadingNotebookEntry(Base):
+    __tablename__ = "reading_notebook_entry"
+    __table_args__ = (
+        UniqueConstraint("user_id", "document", "annotation_key"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("user.id", ondelete="CASCADE"), nullable=False)
+    document = Column(String(32), nullable=False)
+    annotation_key = Column(String(32), nullable=False)
+    title = Column(String(512), nullable=False)
+    authors = Column(String(512), nullable=False)
+    annotation = Column(JSON, nullable=False)
+    search_text = Column(String, nullable=False)
+    modified_at = Column(String(24), nullable=False)
+    favorite = Column(Boolean, default=False, nullable=False)
+
+
 class KoboAnnotationSync(Base):
     """Track which Kobo annotations have been synced to external services (e.g., Hardcover)."""
     __tablename__ = 'kobo_annotation_sync'

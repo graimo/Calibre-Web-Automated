@@ -1,0 +1,72 @@
+{% extends "layout.html" %}
+{% block body %}
+<h1>{{ _('Reading Notebook') }}</h1>
+<form method="get" action="{{ url_for('reading_notebook.index') }}" class="form-inline" role="search">
+  <div class="form-group">
+    <label for="notebook-search" class="sr-only">{{ _('Search annotations') }}</label>
+    <input type="search" class="form-control" id="notebook-search" name="q" value="{{ filters.q }}" maxlength="250"
+           placeholder="{{ _('Search annotations') }}">
+  </div>
+  {% if filters.document %}<input type="hidden" name="document" value="{{ filters.document }}">{% endif %}
+  <div class="checkbox">
+    <label><input type="checkbox" name="favorites" value="1" {% if filters.favorites %}checked{% endif %}> {{ _('Favorites only') }}</label>
+  </div>
+  <button type="submit" class="btn btn-primary">{{ _('Search') }}</button>
+  {% if filters.document %}
+    <a class="btn btn-default" href="{{ url_for('reading_notebook.index', q=filters.q, favorites=filters.favorites|default(none)) }}">{{ _('All books') }}</a>
+  {% endif %}
+  {% if entries %}
+    <a class="btn btn-default" href="{{ url_for('reading_notebook.export', **filters) }}">{{ _('Export Markdown') }}</a>
+  {% endif %}
+</form>
+<p id="notebook-copy-status" role="status" aria-live="polite" class="sr-only"></p>
+<hr>
+{% for entry in entries %}
+  {% set annotation = entry.annotation %}
+  <article class="panel panel-default" aria-labelledby="notebook-title-{{ entry.id }}">
+    <div class="panel-heading">
+      <h2 class="panel-title" id="notebook-title-{{ entry.id }}">
+        <a href="{{ url_for('reading_notebook.index', document=entry.document) }}">{{ entry.title }}</a>
+      </h2>
+      {% if entry.authors or annotation.chapter %}
+        <small>{{ [entry.authors, annotation.chapter]|select|join(' · ') }}</small>
+      {% endif %}
+    </div>
+    <div class="panel-body">
+      <div id="notebook-passage-{{ entry.id }}">
+        {% if annotation.text %}<blockquote class="notebook-text">{{ annotation.text }}</blockquote>{% endif %}
+        {% if annotation.note %}<p class="notebook-text">{{ annotation.note }}</p>{% endif %}
+      </div>
+      <form class="form-inline" method="post" action="{{ url_for('reading_notebook.favorite', entry_id=entry.id, page=current_page, **filters) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="btn btn-default btn-sm" type="submit" name="favorite" value="{{ '0' if entry.favorite else '1' }}"
+                aria-pressed="{{ 'true' if entry.favorite else 'false' }}">
+          <span class="glyphicon {{ 'glyphicon-star' if entry.favorite else 'glyphicon-star-empty' }}" aria-hidden="true"></span>
+          {{ _('Remove from favorites') if entry.favorite else _('Add to favorites') }}
+        </button>
+        <button class="btn btn-default btn-sm notebook-copy" type="button" hidden
+                data-source="notebook-passage-{{ entry.id }}" data-success="{{ _('Copied') }}">{{ _('Copy') }}</button>
+      </form>
+    </div>
+  </article>
+{% else %}
+  {% if filters.q or filters.favorites or filters.document %}
+    <p>{{ _('No annotations match these filters.') }}</p>
+  {% else %}
+    <p>{{ _('Import your existing highlights from the Reading Notebook menu in KOReader.') }}</p>
+  {% endif %}
+{% endfor %}
+{% if current_page > 1 or has_next %}
+  <nav aria-label="{{ _('Pages') }}">
+    {% if current_page > 1 %}
+      <a class="btn btn-default" href="{{ url_for('reading_notebook.index', page=current_page - 1, **filters) }}">{{ _('Previous') }}</a>
+    {% endif %}
+    {% if has_next %}
+      <a class="btn btn-default" href="{{ url_for('reading_notebook.index', page=current_page + 1, **filters) }}">{{ _('Next') }}</a>
+    {% endif %}
+  </nav>
+{% endif %}
+{% endblock %}
+{% block js %}
+<script src="{{ url_for('static', filename='js/reading_notebook.js') }}"></script>
+{% endblock %}

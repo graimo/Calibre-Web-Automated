@@ -1,5 +1,6 @@
 local Json = require("json")
 local http = require("socket.http")
+local ltn12 = require("ltn12")
 local lfs = require("libs/libkoreader-lfs")
 local mime = require("mime")
 local socketutil = require("socketutil")
@@ -63,7 +64,7 @@ function Client.serverAddress(value)
     end
 end
 
-local function request(config, address, sink, accept)
+local function request(config, address, sink, accept, body)
     local req = {
         url = address,
         redirect = false,
@@ -74,6 +75,12 @@ local function request(config, address, sink, accept)
             ["accept-encoding"] = "identity",
         },
     }
+    if body then
+        req.method = "PUT"
+        req.source = ltn12.source.string(body)
+        req.headers["content-type"] = "application/json"
+        req.headers["content-length"] = tostring(#body)
+    end
     if address:sub(1, 8) == "https://" then
         if http.PROXY then return nil, "HTTPS proxy is not supported" end
         req.cafile = "data/ca-bundle.crt"
@@ -86,6 +93,29 @@ local function request(config, address, sink, accept)
     status = tonumber(status)
     if not status then return nil, "invalid HTTP response" end
     return status, nil, headers
+end
+
+function Client.notebook(config, query, body)
+    local chunks, bytes = {}, 0
+    local function sink(chunk)
+        if chunk then
+            bytes = bytes + #chunk
+            if bytes > 12 * 1024 * 1024 then return nil, "notebook response too large" end
+            chunks[#chunks + 1] = chunk
+        end
+        return 1
+    end
+    socketutil:set_timeout(socketutil.LARGE_BLOCK_TIMEOUT, socketutil.LARGE_TOTAL_TIMEOUT)
+    local status, err = request(config, config.server .. "/kosync/notebook" .. (query or ""),
+        sink, "application/json", body)
+    socketutil:reset_timeout()
+    if not status then return nil, err end
+    if status ~= 200 then return nil, "HTTP " .. status, status end
+    local ok, response = pcall(Json.decode, table.concat(chunks))
+    if not ok or type(response) ~= "table" or response.version ~= 1 then
+        return nil, "invalid notebook response"
+    end
+    return response
 end
 
 function Client.fetch(config)

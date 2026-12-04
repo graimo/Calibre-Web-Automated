@@ -49,7 +49,7 @@ from werkzeug.security import check_password_hash
 from sqlalchemy import func, desc
 from sqlalchemy.exc import SQLAlchemyError
 
-from ... import logger, ub, csrf, config, constants, services, usermanagement
+from ... import logger, ub, csrf, config, constants, reading_notebook, services, usermanagement
 from ...render_template import render_title_template
 from ..models import KOSyncProgress
 from ..settings import is_koreader_sync_enabled
@@ -843,6 +843,40 @@ def get_library():
         log.error(f"get_library: Unexpected error: {str(e)}")
         return handle_sync_error(KOSyncError(ERROR_INTERNAL, "Internal server error"))
     return create_sync_response(payload)
+
+
+@kosync.route("/kosync/notebook", methods=["GET", "PUT"])
+@csrf.exempt
+def sync_reading_notebook():
+    blocked = _require_kosync_enabled()
+    if blocked:
+        return blocked
+    user = authenticate_user()
+    if not user or user.role_anonymous():
+        return create_sync_response({"error": ERROR_UNAUTHORIZED_USER, "message": "Unauthorized"}, 401)
+
+    try:
+        if request.method == "GET":
+            document = request.args.get("document")
+            after = request.args.get("after", 0, type=int)
+            if not reading_notebook.valid_id(document) or not 0 <= after < 2**63:
+                raise ValueError("Invalid document or cursor")
+            result = reading_notebook.device_entries(user.id, document, after)
+        else:
+            if request.content_length is None or request.content_length > reading_notebook.MAX_BODY:
+                return create_sync_response({"error": ERROR_INVALID_FIELDS, "message": "Invalid body size"}, 413)
+            count = reading_notebook.save_annotations(user.id, request.get_json(silent=True))
+            result = {"version": 1, "accepted": count}
+    except (ValueError, RecursionError):
+        return create_sync_response({"error": ERROR_INVALID_FIELDS, "message": "Invalid notebook payload"}, 400)
+    except SQLAlchemyError:
+        ub.session.rollback()
+        log.warning("Could not access the reading notebook database")
+        return create_sync_response({"error": ERROR_INTERNAL, "message": "Could not access notebook"}, 500)
+
+    response = jsonify(result)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 ################################################################################

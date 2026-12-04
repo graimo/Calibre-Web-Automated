@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+import base64
+from importlib import import_module
+from pathlib import Path
+import re
+from types import SimpleNamespace
+
+import pytest
+from flask import Flask, g, render_template, request
+from jinja2 import ChoiceLoader, DictLoader, FileSystemLoader
+from sqlalchemy.orm import Session
+from werkzeug.security import generate_password_hash
+
+from cps import csrf, reading_notebook, ub
+from cps.cw_login import LoginManager
+
+
+pytestmark = pytest.mark.unit
+DOCUMENT = "a" * 32
+protocol = import_module("cps.progress_syncing.protocols.kosync")
+
+
+@pytest.fixture
+def app_data(tmp_path, monkeypatch):
+    engine = ub._create_app_db_engine(tmp_path / "app.db")
+    ub.Base.metadata.create_all(engine)
+    app = Flask(__name__)
+    app.config.update(TESTING=True, SECRET_KEY="test-notebook")
+    csrf.init_app(app)
+    app.register_blueprint(reading_notebook.notebook)
+    app.register_blueprint(protocol.kosync)
+    app.jinja_loader = ChoiceLoader([
+        DictLoader({"layout.html": "{% block body %}{% endblock %}{% block js %}{% endblock %}"}),
+        FileSystemLoader(Path(reading_notebook.__file__).parent / "templates"),
+    ])
+    app.jinja_env.globals["_"] = lambda value: value
+
+    manager = LoginManager()
+    manager.init_app(app)
+
+    @manager.request_loader
+    def login(req):
+        return db.get(ub.User, req.headers.get("X-Test-User", type=int))
+
+    @app.before_request
+    def load_user():
+        if request.headers.get("X-Test-User"):
+            g._login_user = login(request)
+
+    with Session(engine) as db:
+        hashed_password = generate_password_hash("test", method="pbkdf2:sha256:1000")
+        db.add_all([ub.User(id=user, name=f"reader-{user}", email=f"{user}@example.test", password=hashed_password)
+                    for user in (1, 2)])
+        db.commit()
+        monkeypatch.setattr(ub, "session", db, raising=False)
+        monkeypatch.setattr(protocol, "_require_kosync_enabled", lambda: None)
+        monkeypatch.setattr(protocol, "config", SimpleNamespace(
+            config_allow_reverse_proxy_header_login=False, config_login_type=0,
+        ))
+        monkeypatch.setattr(reading_notebook, "render_title_template", lambda template, **data: render_template(template, **data))
+        monkeypatch.setattr(reading_notebook, "_", lambda value: value)
+        yield app.test_client(), db
+    engine.dispose()
+
+
+def device(user, password="test"):
+    token = base64.b64encode(f"reader-{user}:{password}".encode()).decode()
+    return {"Authorization": f"Basic {token}"}
+
+
+def annotation(key="b" * 32, **overrides):
+    return {
+        "key": key, "text": "Perché questo passaggio?", "note": "La mia nota",
+        "chapter": "Capitolo 1", "page": "/body/p[1].0", "pos1": "/body/p[1].12",
+        "drawer": "lighten", "datetime": "2026-12-04 15:00:00", **overrides,
+    }
+
+
+def put(client, entries, user=1):
+    return client.put("/kosync/notebook", headers=device(user), json={
+        "version": 1, "document": DOCUMENT, "title": "Libro di prova", "authors": "Autore",
+        "entries": entries,
+    })
+
+
+def test_annotations_are_private_and_upserts_keep_favorites(app_data):
+    client, db = app_data
+    assert client.get(f"/kosync/notebook?document={DOCUMENT}").status_code == 401
+    assert client.get(f"/kosync/notebook?document={DOCUMENT}", headers=device(1, "wrong")).status_code == 401
+    assert put(client, [annotation()]).json["accepted"] == 1
+    stored = db.query(ub.ReadingNotebookEntry).one()
+    stored.favorite = True
+    db.commit()
+
+    assert put(client, [annotation(note="Nota aggiornata", datetime_updated="2026-12-04 15:01:00")]).status_code == 200
+    assert put(client, [annotation()]).status_code == 200
+    assert db.query(ub.ReadingNotebookEntry).one().favorite
+
+    owner = client.get(f"/kosync/notebook?document={DOCUMENT}", headers=device(1))
+    assert owner.json["entries"][0]["note"] == "Nota aggiornata"
+    assert owner.headers["Cache-Control"] == "private, no-store"
+    other = client.get(f"/kosync/notebook?document={DOCUMENT}", headers=device(2))
+    assert other.json["entries"] == []
+    assert put(client, [annotation(note="Nota di un secondo lettore")], user=2).status_code == 200
+    assert db.query(ub.ReadingNotebookEntry).count() == 2
+
+
+def test_invalid_batch_is_atomic_and_device_pagination_is_stable(app_data, monkeypatch):
+    client, db = app_data
+    another = annotation(key="c" * 32)
+    assert put(client, [annotation(), dict(another, page={"pos": 1})]).status_code == 400
+    assert db.query(ub.ReadingNotebookEntry).count() == 0
+    assert put(client, [annotation(), another]).status_code == 200
+    monkeypatch.setattr(reading_notebook, "DEVICE_PAGE_SIZE", 1)
+    first = client.get(f"/kosync/notebook?document={DOCUMENT}", headers=device(1)).json
+    second = client.get(f"/kosync/notebook?document={DOCUMENT}&after={first['next']}", headers=device(1)).json
+    assert [first["entries"][0]["key"], second["entries"][0]["key"]] == ["b" * 32, "c" * 32]
+    assert second["next"] is None
+
+
+def test_web_search_export_and_favorite_use_the_current_owner(app_data):
+    client, db = app_data
+    assert put(client, [annotation(note="<img src=example>")]).status_code == 200
+    entry_id = db.query(ub.ReadingNotebookEntry).one().id
+    mine, other = {"X-Test-User": "1"}, {"X-Test-User": "2"}
+    page = client.get("/reading-notebook?q=PERCHÉ", headers=mine)
+    assert page.status_code == 200
+    assert "&lt;img" in page.get_data(as_text=True)
+    assert "passaggio" not in client.get("/reading-notebook", headers=other).get_data(as_text=True)
+    assert "passaggio" not in client.get("/reading-notebook?q=%25", headers=mine).get_data(as_text=True)
+
+    action = f"/reading-notebook/{entry_id}/favorite"
+    token = re.search(r'name="csrf_token" value="([^"]+)"', page.get_data(as_text=True))[1]
+    assert client.post(action, headers=mine, data={"favorite": "1"}).status_code == 400
+    assert client.post(action, headers=other, data={"favorite": "1", "csrf_token": token}).status_code == 404
+    assert client.post(action, headers=mine, data={"favorite": "1", "csrf_token": token}).status_code == 303
+    markdown = client.get("/reading-notebook/export.md?favorites=1", headers=mine)
+    assert r"\<img src\=example\>" in markdown.get_data(as_text=True)
+    assert client.get("/reading-notebook/export.md", headers=other).get_data(as_text=True) == "# Reading Notebook\n"

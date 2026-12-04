@@ -1,5 +1,6 @@
 local ConfirmBox = require("ui/widget/confirmbox")
 local CWALibrary = require("CWALibrary")
+local CWANotebook = require("CWANotebook")
 local Device = require("device")
 local Dispatcher = require("dispatcher")
 local Event = require("ui/event")
@@ -26,7 +27,7 @@ end
 local CWASync = WidgetContainer:extend{
     name = "cwasync",
     title = _("Login to CWA Server"),
-    version = "1.1.2",  -- Plugin version
+    version = "1.2.0",  -- Plugin version
 
     push_timestamp = nil,
     pull_timestamp = nil,
@@ -97,7 +98,20 @@ function CWASync:init()
         title = _("Sync CWA library"),
         general = true,
     })
+    Dispatcher:registerAction("cwasync_book_passages", {
+        category = "none",
+        event = "CWASyncBookPassages",
+        title = _("Show book passages"),
+        reader = true,
+    })
+    Dispatcher:registerAction("cwasync_return_from_passage", {
+        category = "none",
+        event = "CWASyncReturnFromPassage",
+        title = _("Return to my reading position"),
+        reader = true,
+    })
     self.ui.menu:registerToMainMenu(self)
+    UIManager:scheduleIn(3, function() CWANotebook.sync(self, false) end)
 end
 
 function CWASync:getSyncPeriod()
@@ -403,12 +417,13 @@ If set to 0, updating progress based on page turns will be disabled.]]),
                 separator = true,
             },
             CWALibrary.menu(self),
+            CWANotebook.menu(self),
             {
                 text = T(_("Plugin version: %1"), self.version),
                 keep_menu_open = true,
                 callback = function()
                     UIManager:show(InfoMessage:new{
-                        text = T(_("CWA Sync Plugin\nVersion: %1\n\nSyncs your reading progress and downloads your Calibre-Web Automated library."), self.version),
+                        text = T(_("CWA Sync Plugin\nVersion: %1\n\nSyncs reading progress, books and annotations with Calibre-Web Automated."), self.version),
                     })
                 end,
             },
@@ -639,6 +654,7 @@ function CWASync:syncToProgress(progress)
 end
 
 function CWASync:updateProgress(ensure_networking, interactive, on_suspend)
+    if self.notebook_return and not interactive then return end
     if not self.settings.username or not self.settings.password then
         if interactive then
             promptLogin()
@@ -732,6 +748,7 @@ function CWASync:updateProgress(ensure_networking, interactive, on_suspend)
 end
 
 function CWASync:getProgress(ensure_networking, interactive)
+    if self.notebook_return and not interactive then return end
     if not self.settings.username or not self.settings.password then
         if interactive then
             promptLogin()
@@ -913,6 +930,7 @@ function CWASync:_onCloseDocument()
     --       and we handle those system focus events via... Suspend & Resume events, so we need to neuter those handlers early.
     self.closing_document = true
     self.onSuspend = nil
+    if self.notebook_return then return end
     -- NOTE: Because we'll lose the document instance on return, we need to *block* until the connection is actually up here,
     --       we cannot rely on willRerunWhenOnline, because if we're not currently online,
     --       it *will* return early, and that means the actual callback *will* run *after* teardown of the document instance
@@ -931,7 +949,7 @@ function CWASync:schedulePeriodicPush()
 end
 
 function CWASync:_onPageUpdate(page)
-    if page == nil then
+    if page == nil or self.notebook_return then
         return
     end
 
@@ -993,18 +1011,36 @@ function CWASync:onCWASyncLibrary()
     CWALibrary.sync(self, true)
 end
 
+function CWASync:onCWASyncBookPassages()
+    CWANotebook.showPassages(self)
+end
+
+function CWASync:onCWASyncReturnFromPassage()
+    CWANotebook.returnToReading(self)
+end
+
+function CWASync:onAnnotationsModified()
+    CWANotebook.modified(self)
+end
+
 function CWASync:onResume()
     if self.reader_ready and self.settings.auto_sync and self:hasActiveDocument() and not self.closing_document then
         self:_onResume()
     end
-    UIManager:nextTick(function() CWALibrary.sync(self, false) end)
+    UIManager:nextTick(function()
+        CWALibrary.sync(self, false)
+        CWANotebook.sync(self, false)
+    end)
 end
 
 function CWASync:onNetworkConnected()
     if self.reader_ready and self.settings.auto_sync and self:hasActiveDocument() then
         self:_onNetworkConnected()
     end
-    UIManager:nextTick(function() CWALibrary.sync(self, false) end)
+    UIManager:nextTick(function()
+        CWALibrary.sync(self, false)
+        CWANotebook.sync(self, false, false, true)
+    end)
 end
 
 function CWASync:registerEvents()
@@ -1023,6 +1059,7 @@ end
 
 function CWASync:onCloseWidget()
     self.closed = true
+    CWANotebook.close(self)
     UIManager:unschedule(self.periodic_push_task)
     self.periodic_push_task = nil
 end

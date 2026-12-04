@@ -313,6 +313,11 @@
                     </li>
                 {% endif %}
               {% endfor %}
+              {% if current_user.is_authenticated %}
+                <li id="nav_reading_notebook" {% if page == "reading-notebook" %}class="active"{% endif %}>
+                  <a href="{{ url_for('reading_notebook.index') }}"><span class="glyphicon glyphicon-pencil"></span> {{ _('Reading Notebook') }}</a>
+                </li>
+              {% endif %}
               {% if current_user.is_authenticated or g.allow_anonymous %}
                 <li class="nav-head hidden-xs public-shelves">{{_('Shelves')}}</li>
                 {% for shelf in g.shelves_access %}

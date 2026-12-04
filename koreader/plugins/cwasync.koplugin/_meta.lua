@@ -4,5 +4,5 @@ local _ = require("gettext")
 return {
     name = "cwasync",
     fullname = _("CWA Progress Sync"),
-    description = _([[Synchronizes your reading progress and library with Calibre-Web Automated.]]),
+    description = _([[Synchronizes your reading progress, library and annotations with Calibre-Web Automated.]]),
 }
