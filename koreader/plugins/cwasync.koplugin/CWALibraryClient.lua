@@ -243,7 +243,7 @@ function Client.decodeFeed(body)
         end
         seen[book.id] = true
     end
-    return payload.books
+    return payload.books, nil, type(payload.shelves) == "table" and payload.shelves or nil
 end
 
 local function downloadAddress(server, path)

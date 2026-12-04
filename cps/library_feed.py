@@ -182,12 +182,15 @@ def build_library_payload(user, formats=("EPUB",), download_url=None):
 
     entries = [serialize_book(book, formats, ctx, download_url) for book in books]
     entries.sort(key=lambda entry: entry["owned_since"] or "", reverse=True)
+    shelves = [name for (name,) in ub.session.query(ub.Shelf.name)
+               .filter(ub.Shelf.user_id == user.id).order_by(ub.Shelf.name)]
     return {
         "version": FEED_VERSION,
         "generated_at": iso_utc(datetime.now(timezone.utc)),
         "user": user.name,
         "count": len(entries),
         "books": entries,
+        "shelves": shelves,
     }
 
 

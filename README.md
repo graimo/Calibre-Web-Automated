@@ -517,7 +517,9 @@ The search menu also includes **Search Z-Library**, **CWA collections**, and **S
 
 In a Z-Library result, tap **Download into CWA** to import the EPUB into your CWA library. Once the import is ready, KOReader downloads the book from CWA. Your CWA account needs upload permission to import it and download permission to receive it on the Kindle.
 
-**CWA collections** includes **To Be Read**, **Shared with me**, and the shelves found in your cached CWA catalog. Books that still need to be downloaded are dimmed. Open **Downloaded collection** to see the corresponding native KOReader collection, including books you added by hand. In SimpleUI, use **Settings → Home Screen → Edit Home Screen Layout** to add **To Be Read** and **Collections** directly to Home. You can also add **Open CWA collections** as a **Custom Quick Action → Dispatcher Action**.
+In SimpleUI, open **Library** for all CWA books, **To Be Read**, **Shared with me**, and **My shelves**. Books stored only in CWA have a gray row and a **Download** label when a download is available. Books already on the device show **On Kindle**. The **Read** label tracks reading status independently. Tap to open or download a book and hold for details. The Library menu also has **Browse Kindle files**.
+
+Open **Downloaded collection** inside a shelf to see the corresponding KOReader collection, including books you added by hand. In SimpleUI, use **Settings → Home Screen → Edit Home Screen Layout** to add **To Be Read** and **Collections** to Home. You can also add **Open CWA collections** as a **Custom Quick Action → Dispatcher Action**.
 
 To enable **Search Z-Library**, sign in to CWA as an administrator and open **Admin → CWA Settings → Z-Library account**. Enter the HTTPS address, email and password you use for Z-Library, then choose **Connect**. CWA saves the encrypted session. Signed-in CWA users share it for searches on the web and in KOReader. If it expires, return to the same page and sign in again.
 

@@ -2,6 +2,7 @@ local Client = require("CWALibraryClient")
 local Collections = require("CWALibraryCollections")
 local ConfirmBox = require("ui/widget/confirmbox")
 local DocSettings = require("docsettings")
+local Event = require("ui/event")
 local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
 local NetworkMgr = require("ui/network/manager")
@@ -66,6 +67,7 @@ end
 local function refreshFileManager()
     local file_manager = require("apps/filemanager/filemanager").instance
     if file_manager then file_manager:onRefresh() end
+    UIManager:broadcastEvent(Event:new("CWALibraryFilesChanged"))
 end
 
 local function save(settings)

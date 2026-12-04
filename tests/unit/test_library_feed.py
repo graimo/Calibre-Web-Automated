@@ -53,9 +53,10 @@ def _url(book_id, fmt):
 def catalog_api(monkeypatch):
     protocol = import_module("cps.progress_syncing.protocols.kosync")
     app_engine = create_engine("sqlite://")
-    books_engine = create_engine("sqlite://")
+    books_engine = create_engine("sqlite://", execution_options={"schema_translate_map": {"calibre": None}})
     ub.Base.metadata.create_all(app_engine)
     db.Books.__table__.create(books_engine)
+    db.Data.__table__.create(books_engine)
     with Session(app_engine) as state, Session(books_engine) as books:
         books.execute(db.Books.__table__.insert(), [
             {"id": 7, "uuid": "uuid-7", "title": "Shared"},
@@ -82,6 +83,16 @@ def catalog_api(monkeypatch):
         yield app.test_client(), state, protocol
     books_engine.dispose()
     app_engine.dispose()
+
+
+def test_catalog_includes_empty_shelves_owned_by_the_signed_in_user(catalog_api):
+    client, _, _ = catalog_api
+    path = "/kosync/library"
+    owner = client.get(path, headers={"X-Test-Account": "1"}).json
+    recipient = client.get(path, headers={"X-Test-Account": "2"}).json
+    assert owner["books"] == recipient["books"] == []
+    assert owner["shelves"] == ["Da leggere"]
+    assert recipient["shelves"] == ["Favorites"]
 
 
 def test_finished_status_is_private_and_separate_from_position(catalog_api):

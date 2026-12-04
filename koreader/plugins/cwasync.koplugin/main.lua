@@ -30,7 +30,7 @@ end
 local CWASync = WidgetContainer:extend{
     name = "cwasync",
     title = _("Login to CWA Server"),
-    version = "1.8.0",  -- Plugin version
+    version = "1.9.0",  -- Plugin version
 
     push_timestamp = nil,
     pull_timestamp = nil,
@@ -1134,6 +1134,10 @@ function CWASync:onCloseWidget()
     if self.restore_file_search then
         self.restore_file_search()
         self.restore_file_search = nil
+    end
+    if self.restore_library_tab then
+        self.restore_library_tab()
+        self.restore_library_tab = nil
     end
     CWANotebook.close(self)
     UIManager:unschedule(self.periodic_push_task)

@@ -111,6 +111,7 @@ end
 
 function Home.register(plugin)
     if plugin.closed or plugin.ui.document then return end
+    Catalog.installLibraryTab(plugin)
     local registry = simpleUI()
     if not registry or plugin.cwa_home_registry == registry then return end
     plugin.cwa_home_registry = registry
@@ -264,7 +265,20 @@ function Home.register(plugin)
     end
 
     registry.register(module)
-    if plugin.settings.cwa_home_active then refreshOpen() end
+    if plugin.settings.cwa_home_active then
+        local config = require("infra/sui_config")
+        local tabs = config.loadTabConfig()
+        if not plugin.settings.cwa_home_library_tab and #tabs == 2
+                and tabs[1] == "homescreen" and tabs[2] == "sui_settings" then
+            config.saveTabConfig({ "homescreen", "home", "sui_settings" })
+            plugin.settings.cwa_home_library_tab = true
+            G_reader_settings:saveSetting("cwasync", plugin.settings)
+            G_reader_settings:flush()
+            local bar = package.loaded["screens/sui_bottombar"]
+            if bar and plugin.ui._simpleui_plugin then bar.rebuildAllNavbars(plugin.ui._simpleui_plugin) end
+        end
+        refreshOpen()
+    end
 end
 
 function Home.toggle(plugin)
@@ -317,12 +331,13 @@ function Home.toggle(plugin)
             table.insert(topbar.order_left, 1, "clock")
             store:saveSetting("simpleui_topbar_enabled", true)
             config.saveTopbarConfig(topbar)
-            config.saveTabConfig({ "homescreen", "sui_settings" })
+            config.saveTabConfig({ "homescreen", "home", "sui_settings" })
             store:saveSetting(ENABLED, true)
             store:saveSetting("simpleui_layout", { pages = {{ id = 1, modules = { ID } }} })
             config.setStartWithHomescreen(true)
             config.setBookCloseTarget(config.BOOK_CLOSE_TARGET.HOMESCREEN)
             settings.cwa_home_active = true
+            settings.cwa_home_library_tab = true
             persist()
         end,
     })

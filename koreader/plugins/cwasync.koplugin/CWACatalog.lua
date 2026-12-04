@@ -1,6 +1,7 @@
 local Client = require("CWALibraryClient")
 local Library = require("CWALibrary")
 local Collections = require("CWALibraryCollections")
+local Blitbuffer = require("ffi/blitbuffer")
 local ButtonDialog = require("ui/widget/buttondialog")
 local DataStorage = require("datastorage")
 local Device = require("device")
@@ -24,6 +25,8 @@ local _ = require("gettext")
 
 local Catalog = {}
 local storage = LuaSettings:open(DataStorage:getSettingsDir() .. "/cwa-catalog.lua")
+local LIBRARY_TAB = "cwasync_library"
+local REMOTE_INK_BACKGROUND = Blitbuffer.Color8(0xEE)
 local fetching
 
 local function notify(text)
@@ -81,7 +84,7 @@ local function menu(title, rows, options)
     options.title = title
     options.item_table = rows
     options.width = Device.screen:getWidth()
-    options.height = Device.screen:getHeight()
+    options.height = options.height or Device.screen:getHeight()
     options.covers_fullscreen = true
     options.is_borderless = true
     options.is_popout = false
@@ -583,9 +586,75 @@ function Catalog.searchZLibrary(plugin)
     searchPrompt(_("Search Z-Library"), "", function(value) searchZ(plugin, value, 1) end)
 end
 
-local function list(plugin, catalog, query, previous, section, search)
+local function shelfSection(shelf, name, label)
+    return {
+        name = name,
+        title = label,
+        includes = function(book)
+            for _, item in ipairs(type(book.shelves) == "table" and book.shelves or {}) do
+                if item == shelf then return true end
+            end
+            return false
+        end,
+    }
+end
+
+local function toBeRead(plugin)
+    return shelfSection(Library.tbrShelf(plugin.settings), Collections.to_be_read, _("To Be Read"))
+end
+
+local function sharedWithMe()
+    return {
+        name = Collections.shared,
+        title = _("Shared with me"),
+        includes = function(book) return text(book.shared_by) ~= "" end,
+    }
+end
+
+local function libraryTabMenu(plugin, title, rows, tab, refresh, search)
+    local options = {
+        name = LIBRARY_TAB,
+        title_bar_left_icon = "appbar.menu",
+        title_shrink_font_to_fit = true,
+        items_max_lines = 3,
+        onLeftButtonTap = function(view)
+            local dialog
+            local function action(label, run)
+                return {{ text = label, callback = function()
+                    UIManager:close(dialog)
+                    run()
+                end }}
+            end
+            local buttons = {}
+            if search then buttons[#buttons + 1] = action(_("Search this catalog"), function() search(view) end) end
+            buttons[#buttons + 1] = action(_("Refresh CWA catalog"), function() refresh(view) end)
+            buttons[#buttons + 1] = action(_("Search Z-Library"), function() Catalog.searchZLibrary(plugin) end)
+            buttons[#buttons + 1] = action(_("Link existing EPUBs"), function() Library.linkExisting(plugin) end)
+            buttons[#buttons + 1] = action(_("Browse Kindle files"), function()
+                UIManager:close(view)
+                tab.show_files()
+            end)
+            dialog = ButtonDialog:new{ title = title, buttons = buttons }
+            UIManager:show(dialog)
+        end,
+    }
+    tab.fit(options)
+    return menu(title, rows, options)
+end
+
+local function list(plugin, catalog, query, previous, section, search, tab)
     if plugin.closed then return end
     local view
+    local function searchCatalog()
+        searchPrompt(_("Search this catalog"), query, function(value)
+            list(plugin, catalog, value, view, section, nil, tab)
+        end)
+    end
+    local function refreshCatalog(old_view)
+        Catalog.refresh(plugin, old_view, query, section, tab and function(fresh)
+            list(plugin, fresh, query, old_view, section, nil, tab)
+        end)
+    end
     local rows = {
         {
             text = search and _("New search") or _("Search this catalog"),
@@ -593,7 +662,7 @@ local function list(plugin, catalog, query, previous, section, search)
                 if search then
                     Catalog.searchLibrary(plugin, query, view)
                 else
-                    searchPrompt(_("Search this catalog"), query, function(value) list(plugin, catalog, value, view, section) end)
+                    searchCatalog()
                 end
             end,
         },
@@ -615,7 +684,7 @@ local function list(plugin, catalog, query, previous, section, search)
         },
         {
             text = _("Refresh CWA catalog"),
-            callback = function() Catalog.refresh(plugin, view, query, section) end,
+            callback = function() refreshCatalog(view) end,
         },
     }
     if not section then
@@ -624,6 +693,24 @@ local function list(plugin, catalog, query, previous, section, search)
     if search then
         rows = { rows[1] }
         if search.cached then rows[#rows + 1] = { text = _("Showing the last saved CWA catalog."), dim = true } end
+    elseif tab then
+        if section then
+            local collection = section.name and rows[2]
+            rows = {{ text = _("All CWA books"), bold = true, callback = function()
+                list(plugin, catalog, "", view, nil, nil, tab)
+            end }}
+            if collection then rows[#rows + 1] = collection end
+        else
+            rows = {}
+            for _, group in ipairs({ toBeRead(plugin), sharedWithMe() }) do
+                rows[#rows + 1] = { text = group.title, bold = true, callback = function()
+                    list(plugin, catalog, "", view, group, nil, tab)
+                end }
+            end
+            rows[#rows + 1] = { text = _("My shelves"), bold = true, callback = function()
+                Catalog.showCollections(plugin, view, tab)
+            end }
+        end
     end
     local first_book = #rows + 1
     local matched = {}
@@ -638,24 +725,28 @@ local function list(plugin, catalog, query, previous, section, search)
                 or fold(table.concat({ title, author, text(book.series), shelves }, "\n")):find(needle, 1, true)) then
             local path = Library.localPath(plugin, book)
             if search and path then linked_paths[ffiutil.realpath(path) or path] = true end
-            local label = title .. (author ~= "" and "\n" .. author or "")
-            if section and section.name == Collections.shared and text(book.shared_by) ~= "" then
-                label = label .. "\n" .. T(_("Shared by: %1"), book.shared_by)
-            end
-            local row = { text = label }
-            local function update()
+            local row = { sort_title = search and fold(title) or nil }
+            local function update(quiet)
                 local active, percent = Library.downloadProgress(book)
                 local downloaded = Library.localPath(plugin, book) ~= nil
-                local availability = downloaded and _("On Kindle") or _("Not downloaded")
+                local edition = format(book)
+                local can_download = edition and text(edition.url) ~= ""
+                local availability = downloaded and _("On Kindle") or (can_download and _("Download") or _("CWA only"))
                 if active then
                     availability = percent and T(_("Downloading %1%"), percent) or _("Downloading…")
                 end
-                local description = book.read_status == "finished" and label .. "\n" .. _("Read") or label
+                local heading = book.read_status == "finished" and T(_("Read · %1"), title) or title
+                local description = heading .. (author ~= "" and "\n" .. author or "")
+                if section and section.name == Collections.shared and text(book.shared_by) ~= "" then
+                    description = description .. "\n" .. T(_("Shared by: %1"), book.shared_by)
+                end
                 local changed = row.text ~= description or row.dim == downloaded or row.mandatory ~= availability
-                row.text, row.dim, row.mandatory, row.mandatory_dim = description, not downloaded, availability, not downloaded
-                if changed and view and UIManager:isWidgetShown(view) then view:updateItems(nil, true) end
-                return active
+                row.text, row.dim, row.mandatory = description, not downloaded, availability
+                row.text_bgcolor = not downloaded and REMOTE_INK_BACKGROUND or nil
+                if changed and not quiet and view and UIManager:isWidgetShown(view) then view:updateItems(nil, true) end
+                return active, changed
             end
+            row.updateAvailability = update
             local function details()
                 detailsFor(plugin, catalog, book, function()
                     if view and UIManager:isWidgetShown(view) then update() end
@@ -663,10 +754,13 @@ local function list(plugin, catalog, query, previous, section, search)
             end
             row.hold = details
             row.callback = details
-            if search then
+            if search or tab then
                 row.callback = function()
                     local path = Library.localPath(plugin, book)
-                    if path then return openBook(plugin, path) end
+                    if path then
+                        if tab then UIManager:close(view) end
+                        return openBook(plugin, path)
+                    end
                     if Library.downloadProgress(book) then return end
                     local edition = format(book)
                     if not edition or type(edition.url) ~= "string" or edition.url == "" then return details() end
@@ -692,25 +786,42 @@ local function list(plugin, catalog, query, previous, section, search)
             if not linked_paths[ffiutil.realpath(entry.path) or entry.path] then
                 matched[#matched + 1] = {
                     text = entry.author ~= "" and entry.title .. "\n" .. entry.author or entry.title,
+                    sort_title = fold(entry.title),
                     mandatory = _("On Kindle"),
                     callback = function() openBook(plugin, entry.path) end,
                 }
             end
         end
-        table.sort(matched, function(a, b) return fold(a.text) < fold(b.text) end)
+        table.sort(matched, function(a, b) return a.sort_title < b.sort_title end)
     end
     for _, row in ipairs(matched) do rows[#rows + 1] = row end
     if #rows < first_book then
-        rows[first_book] = { text = query ~= "" and _("No matching books.") or _("No books in this view.") }
+        if tab and not catalog.books then
+            rows[first_book] = { text = _("Load CWA library"), callback = function() refreshCatalog(view) end }
+        else
+            rows[first_book] = { text = query ~= "" and _("No matching books.") or _("No books in this view.") }
+        end
     end
     if previous then UIManager:close(previous) end
-    local title = search and _("My library") or (section and section.title or _("CWA catalog"))
-    view = menu(query ~= "" and (title .. " · " .. query) or title, rows)
+    local title = search and _("My library") or (section and section.title or (tab and _("Library") or _("CWA catalog")))
+    if query ~= "" then title = title .. " · " .. query end
+    view = tab and libraryTabMenu(plugin, title, rows, tab, refreshCatalog, searchCatalog) or menu(title, rows)
+    function view:onCWALibraryFilesChanged()
+        local changed = false
+        for _, row in ipairs(matched) do
+            if row.updateAvailability then
+                local _active, updated = row.updateAvailability(true)
+                changed = updated or changed
+            end
+        end
+        if changed then self:updateItems(nil, true) end
+    end
+    return view
 end
 
-local function saveCatalog(cache_key, books)
+local function saveCatalog(cache_key, books, shelves)
     local old = storage:readSetting(cache_key) or {}
-    local catalog = { books = books, details = {} }
+    local catalog = { books = books, shelves = shelves, details = {} }
     for _, book in ipairs(books) do
         local detail = old.details and old.details[book.uuid]
         if detail and detail.modified == text(book.last_modified) then catalog.details[book.uuid] = detail end
@@ -762,9 +873,13 @@ function Catalog.searchLibrary(plugin, query, previous)
         end, function(result)
             local _config, current_key = configuration(plugin)
             if plugin.closed or current_key ~= key or (previous and not UIManager:isWidgetShown(previous)) then return end
-            local books = type(result) == "table" and result.body and Client.decodeFeed(result.body)
+            local books, shelves
+            if type(result) == "table" and result.body then
+                local _error
+                books, _error, shelves = Client.decodeFeed(result.body)
+            end
             local cached = key and storage:readSetting(key)
-            local catalog = books and saveCatalog(key, books) or cached or {}
+            local catalog = books and saveCatalog(key, books, shelves) or cached or {}
             if type(result) ~= "table" then notify(_("Could not search the Kindle.")) end
             if online and not books and not cached then notify(_("Could not reach the CWA catalog.")) end
             list(plugin, catalog, value, previous, nil, {
@@ -786,8 +901,13 @@ function Catalog.refresh(plugin, previous, query, section, on_refreshed)
         return
     end
     background(function() return Client.fetch(config) end, function(body, _error, status)
-        if plugin.closed then return end
-        local books = body and Client.decodeFeed(body)
+        local _config, current_key = configuration(plugin)
+        if plugin.closed or current_key ~= cache_key then return end
+        local books, shelves
+        if body then
+            local _decode_error
+            books, _decode_error, shelves = Client.decodeFeed(body)
+        end
         if not books then
             if status == 401 then
                 notify(_("CWA rejected the login."))
@@ -796,10 +916,10 @@ function Catalog.refresh(plugin, previous, query, section, on_refreshed)
             end
             return
         end
-        local catalog = saveCatalog(cache_key, books)
+        local catalog = saveCatalog(cache_key, books, shelves)
         if not previous or UIManager:isWidgetShown(previous) then
             if on_refreshed then
-                on_refreshed()
+                on_refreshed(catalog)
             else
                 list(plugin, catalog, query or "", previous, section)
             end
@@ -820,51 +940,56 @@ function Catalog.show(plugin, section)
     end
 end
 
-local function shelfSection(shelf, name, label)
-    return {
-        name = name,
-        title = label,
-        includes = function(book)
-            for _, item in ipairs(type(book.shelves) == "table" and book.shelves or {}) do
-                if item == shelf then return true end
-            end
-            return false
-        end,
-    }
-end
-
-function Catalog.showCollections(plugin, previous)
+function Catalog.showCollections(plugin, previous, tab)
     if plugin.closed then return end
     local tbr_shelf = Library.tbrShelf(plugin.settings)
-    local sections = {
-        shelfSection(tbr_shelf, Collections.to_be_read, _("To Be Read")),
-        { name = Collections.shared, title = _("Shared with me"),
-            includes = function(book) return text(book.shared_by) ~= "" end },
-    }
     local config, cache_key = configuration(plugin)
-    local catalog = config and storage:readSetting(cache_key)
-    local shelves = {}
-    for _, book in ipairs(catalog and catalog.books or {}) do
-        for _, shelf in ipairs(type(book.shelves) == "table" and book.shelves or {}) do
-            if text(shelf) ~= "" and shelf ~= tbr_shelf then shelves[shelf] = true end
+    local catalog = config and storage:readSetting(cache_key) or {}
+    local names, seen = {}, {}
+    local function addShelf(shelf)
+        if text(shelf) ~= "" and shelf ~= tbr_shelf and not seen[shelf] then
+            names[#names + 1], seen[shelf] = shelf, true
         end
     end
-    local names = {}
-    for shelf in pairs(shelves) do names[#names + 1] = shelf end
-    table.sort(names)
-    for _, shelf in ipairs(names) do
-        sections[#sections + 1] = shelfSection(shelf, Collections.shelfName(shelf), shelf)
+    for _, shelf in ipairs(catalog.shelves or {}) do addShelf(shelf) end
+    for _, book in ipairs(catalog.books or {}) do
+        for _, shelf in ipairs(type(book.shelves) == "table" and book.shelves or {}) do addShelf(shelf) end
     end
+    table.sort(names, function(a, b) return fold(a) < fold(b) end)
     local rows, view = {}
-    for _, section in ipairs(sections) do
-        rows[#rows + 1] = { text = section.title, callback = function() Catalog.show(plugin, section) end }
+    local function showSection(section)
+        return { text = section.title, callback = function()
+            if tab then
+                list(plugin, catalog, "", view, section, nil, tab)
+            else
+                Catalog.show(plugin, section)
+            end
+        end }
     end
-    rows[#rows + 1] = { text = _("All CWA books"), callback = function() Catalog.show(plugin) end }
-    rows[#rows + 1] = { text = _("Refresh CWA catalog"), callback = function()
-        Catalog.refresh(plugin, view, nil, nil, function() Catalog.showCollections(plugin, view) end)
-    end }
+    if tab then
+        rows[1] = { text = _("All CWA books"), bold = true, callback = function()
+            list(plugin, catalog, "", view, nil, nil, tab)
+        end }
+    else
+        rows[1], rows[2] = showSection(toBeRead(plugin)), showSection(sharedWithMe())
+    end
+    for _, shelf in ipairs(names) do
+        rows[#rows + 1] = showSection(shelfSection(shelf, Collections.shelfName(shelf), shelf))
+    end
+    if tab and #names == 0 and catalog.books then
+        rows[#rows + 1] = { text = _("No other CWA shelves.") }
+    end
+    local function refresh(old_view)
+        Catalog.refresh(plugin, old_view, nil, nil, function() Catalog.showCollections(plugin, old_view, tab) end)
+    end
+    if not tab then
+        rows[#rows + 1] = { text = _("All CWA books"), callback = function() Catalog.show(plugin) end }
+        rows[#rows + 1] = { text = _("Refresh CWA catalog"), callback = function() refresh(view) end }
+    elseif not catalog.books then
+        rows[#rows + 1] = { text = _("Load CWA library"), callback = function() refresh(view) end }
+    end
     if previous then UIManager:close(previous) end
-    view = menu(_("CWA collections"), rows)
+    view = tab and libraryTabMenu(plugin, _("My shelves"), rows, tab, refresh) or menu(_("CWA collections"), rows)
 end
 
 function Catalog.cachedBooks(plugin)
@@ -878,10 +1003,9 @@ function Catalog.homeSection(plugin, name)
     if name == "reading" then
         test = { title = _("In progress"), includes = function(book) return book.read_status == "in_progress" end }
     elseif name == "tbr" then
-        test = shelfSection(Library.tbrShelf(plugin.settings), Collections.to_be_read, _("To Be Read"))
+        test = toBeRead(plugin)
     elseif name == "shared" then
-        test = { title = _("Shared with me"), name = Collections.shared,
-            includes = function(book) return text(book.shared_by) ~= "" end }
+        test = sharedWithMe()
     end
     if name == "shelves" then return Catalog.showCollections(plugin) end
     Catalog.show(plugin, test)
@@ -909,6 +1033,47 @@ function Catalog.homeCovers(plugin, books, callback)
             callback(ok and completed and type(covers) == "table" and covers or {})
         end
     end)
+end
+
+function Catalog.installLibraryTab(plugin)
+    if plugin.closed or plugin.ui.document or plugin.restore_library_tab then return end
+    local core = package.loaded["infra/sui_core"]
+    local quick = package.loaded["features/sui_quickactions"]
+    if not core or not core.BarInjection or not core.fitToContentArea or not quick or not quick.execute then return end
+    local original = quick.execute
+    local function execute(id, ctx)
+        local reader = package.loaded["apps/reader/readerui"]
+        if id == "home" and not plugin.closed and not (reader and reader.instance) then
+            local config, key = configuration(plugin)
+            if config then
+                local catalog = storage:readSetting(key) or {}
+                local tab = {
+                    fit = core.fitToContentArea,
+                    show_files = function() original(id, ctx) end,
+                }
+                local view = list(plugin, catalog, "", nil, nil, nil, tab)
+                if NetworkMgr:isConnected() and not fetching then
+                    UIManager:nextTick(function()
+                        if not plugin.closed and not fetching and UIManager:isWidgetShown(view) then
+                            Catalog.refresh(plugin, view, nil, nil, function(fresh)
+                                if view.page == 1 and UIManager:getTopmostVisibleWidget() == view then
+                                    list(plugin, fresh, "", view, nil, nil, tab)
+                                end
+                            end)
+                        end
+                    end)
+                end
+                return
+            end
+        end
+        return original(id, ctx)
+    end
+    core.BarInjection.register{ id = LIBRARY_TAB, widget_name = LIBRARY_TAB, active_action_id = "home" }
+    quick.execute = execute
+    plugin.restore_library_tab = function()
+        if quick.execute == execute then quick.execute = original end
+        core.BarInjection.unregister(LIBRARY_TAB)
+    end
 end
 
 function Catalog.installSearch(plugin)
