@@ -100,7 +100,7 @@ local function request(config, address, sink, accept, body)
     return status, nil, headers
 end
 
-local function requestJson(config, path, max_bytes, body)
+local function requestJson(config, path, max_bytes, body, timeout)
     local chunks, bytes = {}, 0
     local function sink(chunk)
         if chunk then
@@ -110,7 +110,7 @@ local function requestJson(config, path, max_bytes, body)
         end
         return 1
     end
-    socketutil:set_timeout(socketutil.LARGE_BLOCK_TIMEOUT, socketutil.LARGE_TOTAL_TIMEOUT)
+    socketutil:set_timeout(timeout or socketutil.LARGE_BLOCK_TIMEOUT, timeout or socketutil.LARGE_TOTAL_TIMEOUT)
     local status, err = request(config, config.server .. path, sink, "application/json", body)
     socketutil:reset_timeout()
     if not status then return nil, err end
@@ -176,7 +176,9 @@ function Client.searchZLibrary(config, query, page)
 end
 
 function Client.importZLibrary(config, token, start)
-    return requestJson(config, "/kosync/catalog/zlibrary/import", 2048, Json.encode{ token = token, start = start })
+    -- The server may spend up to 25 s getting a link and another 45 s receiving the EPUB.
+    return requestJson(config, "/kosync/catalog/zlibrary/import", 2048,
+        Json.encode{ token = token, start = start }, start and 80 or nil)
 end
 
 function Client.externalCover(address)

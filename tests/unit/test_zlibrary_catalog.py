@@ -44,6 +44,7 @@ def test_search_uses_configured_origin_and_only_returns_epub_metadata(provider, 
         assert kwargs["data"] == {"message": "un título", "page": 2, "limit": 20, "extensions[0]": "epub"}
         assert kwargs["cookies"] == {"remix_userid": "42", "remix_userkey": "test-session-key"}
         assert kwargs["allow_redirects"] is False
+        assert kwargs["headers"]["source"] == "Calibre-Web-Automated"
         return RemoteResponse(200, {
             "books": [
                 {"title": "Un título", "author": "Ada", "extension": "epub", "language": "Italian",
@@ -63,7 +64,8 @@ def test_search_uses_configured_origin_and_only_returns_epub_metadata(provider, 
     }]
 
 
-def test_import_result_is_user_bound_and_only_queues_a_complete_epub(provider, monkeypatch, tmp_path):
+@pytest.mark.parametrize("book_hash", ["aB12c3", "Zr_8-X", "ABCD0123"])
+def test_import_result_is_user_bound_and_only_queues_a_complete_epub(provider, monkeypatch, tmp_path, book_hash):
     app = Flask(__name__)
     app.secret_key = "test-key"
     reader = SimpleNamespace(id=7, name="reader")
@@ -71,16 +73,20 @@ def test_import_result_is_user_bound_and_only_queues_a_complete_epub(provider, m
     monkeypatch.setattr(zlibrary_catalog, "config", SimpleNamespace(config_upload_formats="epub,pdf"))
     monkeypatch.setattr(zlibrary_catalog, "_import_slot", lambda identifier: nullcontext(True))
     monkeypatch.setattr(zlibrary_catalog.requests, "post", lambda *a, **kw: RemoteResponse(200, {"books": [
-        {"title": "A book", "extension": "epub", "id": 42, "hash": "abcd0123", "download_url": "private"},
-        {"title": "Invalid id", "extension": "epub", "id": "../42", "hash": "abcd0123"},
+        {"title": "A book", "extension": "epub", "id": 42, "hash": book_hash, "download_url": "private"},
+        {"title": "Invalid id", "extension": "epub", "id": "../42", "hash": book_hash},
+        {"title": "Invalid hash", "extension": "epub", "id": 43, "hash": "../file"},
+        {"title": "Escaped hash", "extension": "epub", "id": 44, "hash": "a%2fb"},
+        {"title": "Long hash", "extension": "epub", "id": 45, "hash": "a" * 65},
     ]}))
     found = None
     monkeypatch.setattr(zlibrary_catalog, "_visible_import", lambda identifier: found)
     fetched = []
 
     def get_link(url, **kwargs):
-        assert url == "https://catalog.example.test/eapi/book/42/abcd0123/file"
+        assert url == f"https://catalog.example.test/eapi/book/42/{book_hash}/file"
         assert kwargs["cookies"] == {"remix_userid": "42", "remix_userkey": "test-session-key"}
+        assert kwargs["headers"]["source"] == "Calibre-Web-Automated"
         fetched.append(url)
         return RemoteResponse(200, {"success": 1, "file": {"downloadLink": "/the-book", "allowDownload": True}})
 
@@ -99,7 +105,11 @@ def test_import_result_is_user_bound_and_only_queues_a_complete_epub(provider, m
     with app.app_context():
         entries = zlibrary_catalog.search("book", import_user=reader.id)["books"]
         token = entries[0]["import_token"]
-        assert "import_token" not in entries[1] and "download_url" not in entries[0]
+        assert all("import_token" not in entry for entry in entries[1:])
+        assert "download_url" not in entries[0]
+        invalid = zlibrary_catalog._serializer().dumps([reader.id, "https://catalog.example.test", "42", "../file"])
+        with pytest.raises(zlibrary_catalog.CatalogError, match="invalid_result"):
+            zlibrary_catalog.import_epub(reader, invalid, start=True)
         with pytest.raises(zlibrary_catalog.CatalogError, match="invalid_result"):
             zlibrary_catalog.import_epub(SimpleNamespace(id=8), token, start=True)
         assert not fetched

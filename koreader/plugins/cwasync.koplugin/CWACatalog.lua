@@ -325,6 +325,7 @@ local function importExternalBook(plugin, book, changed)
     end
 
     local deadline = os.time() + 180
+    local queued = false
     plugin.zlibrary_import = true
     notify(T(_("Downloading %1 into CWA…"), book.title))
     local function check(start)
@@ -348,8 +349,9 @@ local function importExternalBook(plugin, book, changed)
                 plugin.zlibrary_import = nil
                 return
             end
-            if result and (result.state == "queued" or result.state == "waiting") then
-                UIManager:scheduleIn(4, check, start and result.state == "waiting")
+            if result and result.state == "queued" then queued = true end
+            if result and (result.state == "queued" or result.state == "waiting" or result.state == "missing") then
+                UIManager:scheduleIn(4, check, not queued and (start or result.state == "missing"))
                 return
             end
             if not result and not status then
@@ -408,7 +410,7 @@ local function externalAction(plugin, book, results, changed)
     elseif results.import_enabled == nil then
         reason = _("Update CWA on the server to import books from Z-Library.")
     else
-        reason = _("This edition is unavailable for import.")
+        reason = _("Z-Library did not provide a download reference for this edition.")
     end
     return _("Download"), nil, reason
 end
@@ -770,17 +772,17 @@ end
 
 local function matches(state, entry, title, author, series)
     local book, path = entry.book, entry.local_path
-    local shared_by = book and text(book.shared_by) or ""
+    local shared_by = text(book.shared_by)
     if state.availability == "local" and not path or state.availability == "remote" and path then return false end
     if state.sharer == true and shared_by == "" or type(state.sharer) == "string" and shared_by ~= state.sharer then
         return false
     end
     local section = state.section
-    if section and not (book and section.includes(book)) then
+    if section and not section.includes(book) then
         if not (path and section.name and section.name ~= Collections.shared
                 and ReadCollection:isFileInCollection(path, section.name)) then return false end
     end
-    local shelves = book and type(book.shelves) == "table" and table.concat(book.shelves, " ") or ""
+    local shelves = type(book.shelves) == "table" and table.concat(book.shelves, " ") or ""
     return state.query == "" or fold(table.concat({ title, author, series, shared_by, shelves, path or "" }, "\n"))
         :find(fold(state.query), 1, true) ~= nil
 end
@@ -843,16 +845,14 @@ local function catalogRows(plugin, state, getView)
     end
     for _index, entry in ipairs(Index.merge(plugin, state.catalog.books or {}, local_files or {})) do
         local book, path = entry.book, entry.local_path
-        local title = book and text(book.title) or entry.local_file.title
-        local author = book and authors(book) or entry.local_file.author
-        local series = book and text(book.series) or entry.local_file.series
+        local title, author, series = text(book.title), authors(book), text(book.series)
         if matches(state, entry, title, author, series) then
-            local edition = book and format(book)
+            local edition = format(book)
             local can_download = edition and text(edition.url) ~= ""
-            local shared = book and text(book.shared_by) or ""
+            local shared = text(book.shared_by)
             local remote = not path
-            local modified = book and text(book.last_modified) or ""
-            local suffix = edition and "epub" or (book and book.formats and book.formats[1]
+            local modified = text(book.last_modified)
+            local suffix = edition and "epub" or (book.formats and book.formats[1]
                 and text(book.formats[1].format):lower())
             suffix = type(suffix) == "string" and suffix:match("^%w+$") or "epub"
             local display_filename = remote and title:gsub("[/\\%c]", " ")
@@ -860,7 +860,7 @@ local function catalogRows(plugin, state, getView)
                 title = title, author = author, series = series, book = book, remote = remote, is_file = true,
                 size = edition and edition.size or nil,
                 modified = modified,
-                finished = book and book.read_status == "finished",
+                finished = book.read_status == "finished",
                 path = path or ("/__cwa_catalog/" .. book.id .. "/" .. display_filename .. "." .. suffix),
                 cover_key = remote and (state.key .. ":" .. book.uuid .. ":" .. text(book.last_modified)) or nil,
                 text_bgcolor = remote and REMOTE_INK_BACKGROUND or nil,
@@ -879,7 +879,7 @@ local function catalogRows(plugin, state, getView)
                 return active
             end
             local function details()
-                if book then detailsFor(plugin, state.catalog, book, function() redraw(true) end, path) end
+                detailsFor(plugin, state.catalog, book, function() redraw(true) end, path)
             end
             row.hold = details
             row.callback = function()
@@ -988,7 +988,7 @@ loadLibrary = function(plugin, state, view, explicit)
     background(function()
         local body, _error, status
         if online then body, _error, status = Client.fetch(config, true) end
-        return { body = body, status = status, files = Index.scan(plugin, local_files or {}) }
+        return { body = body, status = status, files = Index.scan(local_files or {}) }
     end, function(result)
         local _config, current = configuration(plugin)
         if plugin.closed or key ~= current then return end
@@ -1177,8 +1177,7 @@ function Catalog.installLibraryTab(plugin)
                     loadLibrary(plugin, state, state.native.fm.file_chooser)
                 end)
             end
-            local filtered = state.section or state.sharer or state.availability ~= "all" or state.query ~= ""
-            return catalogRows(plugin, state, function() return view end), not local_files and not filtered
+            return catalogRows(plugin, state, function() return view end)
         end,
         covers = function(view)
             if view.cwa_cover_finished ~= view.page then loadCovers(plugin, view, state) end

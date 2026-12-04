@@ -56,7 +56,7 @@
                   <input type="hidden" name="page" value="{{ current_page }}">
                 {% endif %}
                 <button type="submit" class="btn btn-primary" {% if not book.import_token %}disabled aria-describedby="zlc-import-{{ loop.index }}"{% endif %}>{{ _('Download into CWA') }}</button>
-                <p id="zlc-import-{{ loop.index }}" class="zlc-import-status" role="status">{{ (import_block or _('This edition is unavailable for import.')) if not book.import_token else '' }}</p>
+                <p id="zlc-import-{{ loop.index }}" class="zlc-import-status" role="status">{{ (import_block or _('Z-Library did not provide a download reference for this edition.')) if not book.import_token else '' }}</p>
               </form>
               {% if book.description %}
                 {% set paragraphs = book.description.split('\n\n') %}

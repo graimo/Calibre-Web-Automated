@@ -8,12 +8,11 @@ local lfs = require("libs/libkoreader-lfs")
 local Index = {}
 local SKIP = { koreader = true, system = true, extensions = true, mrpackages = true }
 
-function Index.scan(plugin, previous)
+function Index.scan(previous)
     local home = Device.home_dir or require("apps/filemanager/filemanagerutil").getHomeFolder()
     home = type(home) == "string" and (ffiutil.realpath(home) or home):gsub("/+$", "")
     if not home or not home:match("^/") then return {} end
     local files, folders = {}, { home }
-    local bookinfo = plugin.ui.bookinfo
     while #folders > 0 do
         local directory = table.remove(folders)
         local ok, entries, handle = pcall(lfs.dir, directory)
@@ -29,12 +28,7 @@ function Index.scan(plugin, previous)
                         if old and old.mtime == info.modification and old.size == info.size then
                             files[path] = old
                         else
-                            local props = bookinfo and bookinfo:getDocProps(path, nil, true) or {}
-                            local title = type(props.title) == "string" and props.title or ""
                             files[path] = {
-                                title = title ~= "" and title or name,
-                                author = type(props.authors) == "string" and props.authors:gsub("\n", ", ") or "",
-                                series = type(props.series) == "string" and props.series or "",
                                 format = name:match("%.([^%.]+)$"),
                                 hash = Client.checksum(path),
                                 mtime = info.modification, size = info.size,
@@ -85,11 +79,6 @@ function Index.merge(plugin, books, files)
     local entries = {}
     for _, book in ipairs(books) do
         entries[#entries + 1] = { book = book, local_path = downloaded[book.uuid] }
-    end
-    for path, file in pairs(files) do
-        if not used_paths[path] and lfs.attributes(path, "mode") == "file" then
-            entries[#entries + 1] = { local_file = file, local_path = path }
-        end
     end
     return entries
 end

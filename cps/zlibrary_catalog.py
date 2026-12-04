@@ -39,7 +39,9 @@ MAX_UNPACKED_EPUB = 512 * 1024 * 1024
 CONNECTION_ID = 1
 SESSION_VALUE = re.compile(r"[A-Za-z0-9._%=+/-]{1,512}\Z")
 BOOK_ID = re.compile(r"[1-9][0-9]{0,17}\Z")
-BOOK_HASH = re.compile(r"[a-fA-F0-9]{8,64}\Z")
+BOOK_HASH = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+LEGACY_BOOK_HASH = re.compile(r"[a-fA-F0-9]{8,64}\Z")
+PROVIDER_CLIENT = "Calibre-Web-Automated"
 IMPORT_IDENTIFIER = "cwa-zlibrary"
 IMPORT_FILENAME = re.compile(r"cwa-zlibrary-([a-f0-9]{64})\.epub\Z")
 TOKEN_AGE = 24 * 60 * 60
@@ -114,10 +116,14 @@ def enabled():
 
 def _provider_json(send, url, headers=None, cookies=None, **kwargs):
     deadline = monotonic() + 25
+    request_headers = {"Accept": "application/json", "User-Agent": PROVIDER_CLIENT}
+    if urlsplit(url).path.startswith("/eapi/"):
+        request_headers["source"] = PROVIDER_CLIENT
+    request_headers.update(headers or {})
     try:
         with send(
             url, cookies=cookies,
-            headers={"Accept": "application/json", "User-Agent": "Calibre-Web-Automated", **(headers or {})},
+            headers=request_headers,
             timeout=(4, 12), stream=True, allow_redirects=False, **kwargs,
         ) as response:
             if response.status_code == 429:
@@ -346,7 +352,7 @@ def _download_link(configuration, book_id, book_hash):
         if (str(record.get("extension", "epub")).lower() == "epub"
                 and isinstance(link := record.get("downloadLink"), str) and link):
             return link
-    if status == 404:
+    if status in (404, 410):
         raise CatalogError("provider_book_unavailable", 410)
     raise CatalogError("provider_unavailable", 502)
 
@@ -477,7 +483,8 @@ def import_epub(user, token, *, start):
 
     try:
         owner, origin, book_id, book_hash = _serializer().loads(token, max_age=TOKEN_AGE)
-        if owner != user.id:
+        if (owner != user.id or not isinstance(book_id, str) or not BOOK_ID.fullmatch(book_id)
+                or not isinstance(book_hash, str) or not BOOK_HASH.fullmatch(book_hash)):
             raise ValueError
     except (BadData, ValueError, TypeError):
         raise CatalogError("invalid_result", 400) from None
@@ -487,7 +494,9 @@ def import_epub(user, token, *, start):
     if origin != configuration[0]:
         raise CatalogError("invalid_result", 400)
 
-    identifier = sha256(f"{owner}\n{origin}\n{book_id}\n{book_hash.lower()}".encode()).hexdigest()
+    # Preserve the identifiers written by earlier CWA releases.
+    identity_hash = book_hash.lower() if LEGACY_BOOK_HASH.fullmatch(book_hash) else book_hash
+    identifier = sha256(f"{owner}\n{origin}\n{book_id}\n{identity_hash}".encode()).hexdigest()
     try:
         folder = ensure_user_ingest_dir(user)
         if folder is None:

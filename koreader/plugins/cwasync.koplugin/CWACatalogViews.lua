@@ -195,8 +195,8 @@ function Views.install(plugin, callbacks, covers)
         end
         wrap(fc, "genItemTableFromPath", function(original, self, path)
             if self.path ~= path or not isCatalog(path) then return original(self, path) end
-            local rows, waiting_for_index = callbacks.rows(self)
-            local files, used_paths, titles = {}, {}, {}
+            local rows = callbacks.rows(self)
+            local files, titles = {}, {}
             local collate = self:getCollate()
             local finished = package.loaded["features/library/sui_finished_books"]
             remote, local_books = {}, {}
@@ -219,18 +219,7 @@ function Views.install(plugin, callbacks, covers)
                             end
                         end
                         files[#files + 1] = item
-                        used_paths[row.path] = true
                         if not self.display_mode_type then titles[row.path] = row.title end
-                    end
-                end
-            end
-            -- Show books already visible at the library root while the background index is built.
-            if waiting_for_index then
-                local home = scan.resolveHomeDir()
-                if home then
-                    local _, local_items = self:getList(home, collate)
-                    for _, item in ipairs(local_items) do
-                        if not used_paths[item.path] then files[#files + 1] = item end
                     end
                 end
             end
