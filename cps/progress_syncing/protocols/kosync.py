@@ -1003,12 +1003,49 @@ def search_zlibrary():
     if not user or user.role_anonymous():
         return create_sync_response({"error": ERROR_UNAUTHORIZED_USER, "message": "Unauthorized"}, 401)
     try:
-        response = jsonify(zlibrary_catalog.search(
+        result = zlibrary_catalog.search(
             request.args.get("q", ""), request.args.get("page", 1, type=int),
             include_covers=request.args.get("covers") == "1",
-        ))
+            import_user=user.id if user.role_upload() else None,
+        )
     except zlibrary_catalog.CatalogError as error:
         return create_sync_response({"error": error.code}, error.status)
+    result["import_enabled"] = user.role_upload()
+    response = jsonify(result)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+@kosync.put("/kosync/catalog/zlibrary/import")
+@csrf.exempt
+def import_zlibrary():
+    blocked = _require_kosync_enabled()
+    if blocked:
+        return blocked
+    user = authenticate_user()
+    if not user or user.role_anonymous():
+        return create_sync_response({"error": ERROR_UNAUTHORIZED_USER, "message": "Unauthorized"}, 401)
+    if not user.role_upload():
+        return create_sync_response({"error": "upload_forbidden"}, 403)
+    if request.content_length is None or request.content_length > 2048:
+        return create_sync_response({"error": "invalid_result"}, 413)
+    try:
+        data = request.get_json(silent=True)
+    except RecursionError:
+        data = None
+    if (not isinstance(data, dict) or not isinstance(data.get("token"), str)
+            or not 1 <= len(data["token"]) <= 1536 or type(data.get("start")) is not bool):
+        return create_sync_response({"error": "invalid_result"}, 400)
+    g.flask_httpauth_user = user
+    try:
+        result = zlibrary_catalog.import_epub(user, data["token"], start=data["start"])
+    except zlibrary_catalog.CatalogError as error:
+        return create_sync_response({"error": error.code}, error.status)
+    except SQLAlchemyError:
+        log.warning("Could not look up an imported Z-Library EPUB")
+        return create_sync_response({"error": ERROR_INTERNAL}, 500)
+    result["can_download"] = user.role_download()
+    response = jsonify(result)
     response.headers["Cache-Control"] = "private, no-store"
     return response
 

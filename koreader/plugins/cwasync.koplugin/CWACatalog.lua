@@ -295,7 +295,90 @@ local function coverWidget(data, width, height)
     end
 end
 
-local function showExternalBook(book)
+local function importExternalBook(plugin, book)
+    if plugin.zlibrary_import or fetching then
+        notify(_("A CWA catalog request is already running."))
+        return
+    end
+    local config, key = configuration(plugin)
+    if not config then
+        notify(_("Log in to CWA to import books."))
+        return
+    end
+    if not NetworkMgr:isConnected() then
+        notify(_("Connect to Wi-Fi to import this book into CWA."))
+        return
+    end
+
+    local deadline = os.time() + 180
+    plugin.zlibrary_import = true
+    notify(T(_("Downloading %1 into CWA…"), book.title))
+    local function check(start)
+        local _config, current_key = configuration(plugin)
+        if plugin.closed or current_key ~= key then
+            plugin.zlibrary_import = nil
+            return
+        end
+        if os.time() >= deadline or not NetworkMgr:isConnected() then
+            plugin.zlibrary_import = nil
+            notify(_("Check the CWA library for this book, or tap Download into CWA to check again."))
+            return
+        end
+        if fetching then
+            UIManager:scheduleIn(4, check, start)
+            return
+        end
+        background(function() return Client.importZLibrary(config, book.import_token, start) end, function(result, _error, status, code)
+            local _config, active_key = configuration(plugin)
+            if plugin.closed or active_key ~= key then
+                plugin.zlibrary_import = nil
+                return
+            end
+            if result and (result.state == "queued" or result.state == "waiting") then
+                UIManager:scheduleIn(4, check, start and result.state == "waiting")
+                return
+            end
+            if not result and not status then
+                -- The server can finish the transfer even if its response was interrupted.
+                UIManager:scheduleIn(4, check, false)
+                return
+            end
+            plugin.zlibrary_import = nil
+            if result and result.state == "ready" and type(result.id) == "number" and type(result.uuid) == "string" then
+                book.cwa_book = { id = result.id, uuid = result.uuid, title = book.title }
+                book.can_download = result.can_download == true
+                notify(T(_("%1 was added to CWA."), book.title))
+                if book.can_download then
+                    Catalog.refresh(plugin, nil, nil, nil, function()
+                        local _config, refreshed_key = configuration(plugin)
+                        if refreshed_key == key and not Library.localPath(plugin, book.cwa_book) then
+                            Library.sync(plugin, true, book.cwa_book)
+                        end
+                    end)
+                end
+                return
+            end
+            local messages = {
+                upload_forbidden = _("Your CWA account needs upload permission to import books."),
+                epub_upload_disabled = _("EPUB uploads are disabled in CWA."),
+                invalid_result = _("Search again to refresh this Z-Library result."),
+                not_configured = _("Z-Library is not configured on the CWA server."),
+                provider_sign_in = _("Reconnect the Z-Library account in CWA."),
+                provider_limit = _("The Z-Library download limit has been reached. Try again later."),
+                provider_book_unavailable = _("This edition is no longer available from Z-Library."),
+                provider_invalid_epub = _("Z-Library did not return a valid EPUB."),
+                ingest_unavailable = _("CWA could not write to its import folder."),
+            }
+            local message = messages[code]
+            if status == 404 then message = _("Update CWA on the server to import books from Z-Library.") end
+            if status == 401 then message = _("CWA rejected the login.") end
+            notify(message or _("Could not add this EPUB to CWA."))
+        end)
+    end
+    check(true)
+end
+
+local function showExternalBook(plugin, book, import_enabled)
     local fields = {}
     if text(book.author) ~= "" then fields[#fields + 1] = book.author end
     local facts = editionFacts(book)
@@ -303,13 +386,42 @@ local function showExternalBook(book)
     if text(book.series) ~= "" then fields[#fields + 1] = T(_("Series: %1"), book.series) end
     if text(book.publisher) ~= "" then fields[#fields + 1] = T(_("Publisher: %1"), book.publisher) end
     if text(book.isbn) ~= "" then fields[#fields + 1] = T(_("ISBN: %1"), book.isbn) end
+    if not book.import_token then
+        local availability = import_enabled == false and _("Your CWA account needs upload permission to import books.")
+            or import_enabled == nil and _("Update CWA on the server to import books from Z-Library.")
+            or _("This edition is unavailable for import.")
+        fields[#fields + 1] = "\n" .. availability
+    elseif book.cwa_book then
+        fields[#fields + 1] = "\n" .. _("In your CWA library")
+    end
     if text(book.description) ~= "" then fields[#fields + 1] = "\n" .. book.description end
-    UIManager:show(TextViewer:new{
+    local viewer
+    local buttons = {{ { text = _("Close"), callback = function() UIManager:close(viewer) end } }}
+    local path = book.cwa_book and Library.localPath(plugin, book.cwa_book)
+    if path then
+        buttons[1][2] = { text = _("Open"), callback = function()
+            UIManager:close(viewer)
+            openBook(plugin, path)
+        end }
+    elseif book.cwa_book and book.can_download then
+        buttons[1][2] = { text = _("Download to Kindle"), callback = function()
+            UIManager:close(viewer)
+            Library.sync(plugin, true, book.cwa_book)
+        end }
+    elseif book.import_token and not book.cwa_book then
+        buttons[1][2] = { text = _("Download into CWA"), callback = function()
+            UIManager:close(viewer)
+            importExternalBook(plugin, book)
+        end }
+    end
+    viewer = TextViewer:new{
         title = text(book.title),
         title_multilines = true,
         text = table.concat(fields, "\n"),
+        buttons_table = buttons,
         show_menu = false,
-    })
+    }
+    UIManager:show(viewer)
 end
 
 local function externalResults(plugin, query, results, page, search, previous, cached)
@@ -374,7 +486,7 @@ local function externalResults(plugin, query, results, page, search, previous, c
                 mandatory = compact and text(book.language) or nil,
                 cover = type(book.cover) == "string" and book.cover or nil,
                 book = book,
-                callback = function() showExternalBook(book) end,
+                callback = function() showExternalBook(plugin, book, results.import_enabled) end,
             }
         end
     end

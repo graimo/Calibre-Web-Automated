@@ -1,23 +1,32 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Optional server-side connector for Z-Library catalog search."""
+"""Optional server-side connector for Z-Library search and EPUB imports."""
 
+from contextlib import contextmanager
+import fcntl
+from hashlib import sha256
 import json
 import os
+from pathlib import Path, PurePosixPath
 import re
+import tempfile
 from time import monotonic
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
+from zipfile import BadZipFile, ZipFile
+from zlib import error as CompressionError
 
 from bs4 import BeautifulSoup
 from cryptography.fernet import InvalidToken
+from itsdangerous import BadData, URLSafeTimedSerializer
 import requests
-from flask import Blueprint, abort, g, has_app_context, make_response, redirect, request, url_for
+from flask import Blueprint, abort, current_app, g, has_app_context, make_response, redirect, request, url_for
 from flask_babel import gettext as _
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from . import config, ub
+from . import config, cw_advocate, ub
+from .cw_advocate.exceptions import UnacceptableAddressException
 from .cw_login import current_user, login_required
 from .render_template import render_title_template
 
@@ -25,8 +34,15 @@ from .render_template import render_title_template
 PAGE_SIZE = 20
 MAX_PAGE = 1000
 MAX_RESPONSE = 2 * 1024 * 1024
+MAX_EPUB = 100 * 1024 * 1024
+MAX_UNPACKED_EPUB = 512 * 1024 * 1024
 CONNECTION_ID = 1
 SESSION_VALUE = re.compile(r"[A-Za-z0-9._%=+/-]{1,512}\Z")
+BOOK_ID = re.compile(r"[1-9][0-9]{0,17}\Z")
+BOOK_HASH = re.compile(r"[a-fA-F0-9]{8,64}\Z")
+IMPORT_IDENTIFIER = "cwa-zlibrary"
+IMPORT_FILENAME = re.compile(r"cwa-zlibrary-([a-f0-9]{64})\.epub\Z")
+TOKEN_AGE = 24 * 60 * 60
 COVER_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}\Z")
 COVER_PATH = re.compile(r"/[a-zA-Z0-9/%_.-]+\.(?:jpe?g|png|webp|avif)\Z", re.IGNORECASE)
 catalog_web = Blueprint("zlibrary_catalog", __name__)
@@ -96,13 +112,13 @@ def enabled():
     return _configuration() is not None
 
 
-def _post_json(url, data, headers=None, cookies=None):
+def _provider_json(send, url, headers=None, cookies=None, **kwargs):
     deadline = monotonic() + 25
     try:
-        with requests.post(
-            url, data=data, cookies=cookies,
+        with send(
+            url, cookies=cookies,
             headers={"Accept": "application/json", "User-Agent": "Calibre-Web-Automated", **(headers or {})},
-            timeout=(4, 12), stream=True, allow_redirects=False,
+            timeout=(4, 12), stream=True, allow_redirects=False, **kwargs,
         ) as response:
             if response.status_code == 429:
                 raise CatalogError("provider_limit", 429)
@@ -119,6 +135,10 @@ def _post_json(url, data, headers=None, cookies=None):
     if not isinstance(document, dict):
         raise CatalogError("provider_unavailable", 502)
     return 200, document
+
+
+def _post_json(url, data, headers=None, cookies=None):
+    return _provider_json(requests.post, url, headers, cookies, data=data)
 
 
 def _post_search(configuration, query, page):
@@ -253,7 +273,11 @@ def _synopsis(value):
     return "\n\n".join(line for line in lines if line)[:8000].rstrip()
 
 
-def _safe_entry(row, include_covers):
+def _serializer():
+    return URLSafeTimedSerializer(current_app.secret_key, salt="cwa-zlibrary-import-v1")
+
+
+def _safe_entry(row, include_covers, import_user, origin):
     if not isinstance(row, dict) or _plain(row.get("extension"), 12).lower() != "epub":
         return None
     title = _plain(row.get("title"), 512)
@@ -277,10 +301,14 @@ def _safe_entry(row, include_covers):
     }
     if include_covers:
         entry["cover"] = _cover_url(row.get("cover"))
+    if import_user is not None:
+        book_id, book_hash = str(row.get("id")), row.get("hash")
+        if BOOK_ID.fullmatch(book_id) and isinstance(book_hash, str) and BOOK_HASH.fullmatch(book_hash):
+            entry["import_token"] = _serializer().dumps([import_user, origin, book_id, book_hash])
     return entry
 
 
-def search(query, page=1, *, include_covers=False):
+def search(query, page=1, *, include_covers=False, import_user=None):
     query = query.strip()
     if not 1 <= len(query) <= 200 or not 1 <= page <= MAX_PAGE:
         raise CatalogError("invalid_query", 400)
@@ -294,7 +322,8 @@ def search(query, page=1, *, include_covers=False):
         books = [books]
     if not isinstance(books, list):
         raise CatalogError("provider_unavailable", 502)
-    entries = [item for row in books[:PAGE_SIZE] if (item := _safe_entry(row, include_covers))]
+    entries = [item for row in books[:PAGE_SIZE]
+               if (item := _safe_entry(row, include_covers, import_user, configuration[0]))]
     pagination = document.get("pagination")
     try:
         total = int(pagination["total_items"])
@@ -302,6 +331,168 @@ def search(query, page=1, *, include_covers=False):
         total = None
     return {"version": 1, "books": entries, "page": page,
             "more": page < MAX_PAGE and (total > page * PAGE_SIZE if total is not None else len(books) >= PAGE_SIZE)}
+
+
+def _download_link(configuration, book_id, book_hash):
+    origin, user, key = configuration
+    status, document = _provider_json(requests.get, f"{origin}/eapi/book/{book_id}/{book_hash}/file",
+                                      cookies={"remix_userid": user, "remix_userkey": key})
+    if status in (401, 403):
+        raise CatalogError("provider_sign_in", 502)
+    record = document.get("file") if document and document.get("success") == 1 else None
+    if isinstance(record, dict):
+        if record.get("allowDownload") is False:
+            raise CatalogError("provider_limit", 429)
+        if (str(record.get("extension", "epub")).lower() == "epub"
+                and isinstance(link := record.get("downloadLink"), str) and link):
+            return link
+    if status == 404:
+        raise CatalogError("provider_book_unavailable", 410)
+    raise CatalogError("provider_unavailable", 502)
+
+
+def _download_address(base, link):
+    if not link or len(link) > 4096 or any(char.isspace() or ord(char) < 32 or char == "\\" for char in link):
+        raise CatalogError("provider_unavailable", 502)
+    try:
+        parsed = urlsplit(urljoin(base, link))
+        if (parsed.scheme == "https" and parsed.hostname and parsed.username is None and parsed.password is None
+                and not parsed.fragment and parsed.port != 0):
+            return parsed
+    except ValueError:
+        pass
+    raise CatalogError("provider_unavailable", 502)
+
+
+def _stream_epub(configuration, link, output):
+    origin, user, key = configuration
+    address = _download_address(origin + "/", link)
+    origin_address = urlsplit(origin)
+    deadline = monotonic() + 45
+    try:
+        with cw_advocate.Session() as session:
+            session.trust_env = False
+            for _ in range(5):
+                same_origin = (address.hostname, address.port or 443) == (origin_address.hostname, origin_address.port or 443)
+                cookies = {"remix_userid": user, "remix_userkey": key} if same_origin else None
+                session.cookies.clear()
+                with session.get(address.geturl(), cookies=cookies, stream=True, allow_redirects=False,
+                                 headers={"Accept": "application/epub+zip, application/octet-stream",
+                                          "Accept-Encoding": "identity", "User-Agent": "Calibre-Web-Automated"},
+                                 timeout=(4, 12)) as response:
+                    if monotonic() > deadline:
+                        break
+                    if response.is_redirect:
+                        address = _download_address(address.geturl(), response.headers["Location"])
+                        continue
+                    if response.status_code == 429:
+                        raise CatalogError("provider_limit", 429)
+                    if response.status_code != 200:
+                        break
+                    size = 0
+                    for chunk in response.iter_content(64 * 1024):
+                        size += len(chunk)
+                        if size > MAX_EPUB or monotonic() > deadline:
+                            raise CatalogError("provider_unavailable", 502)
+                        output.write(chunk)
+                    if size:
+                        return
+                    break
+    except (requests.RequestException, UnacceptableAddressException):
+        pass
+    raise CatalogError("provider_unavailable", 502)
+
+
+def _validate_epub(file):
+    try:
+        with ZipFile(file) as archive:
+            members = archive.infolist()
+            if (len(members) <= 10000 and sum(item.file_size for item in members) <= MAX_UNPACKED_EPUB
+                    and all(not item.flag_bits & 1 and "\\" not in item.filename
+                            and not item.filename.startswith("/") and ".." not in PurePosixPath(item.filename).parts
+                            for item in members)
+                    and archive.getinfo("mimetype").file_size == 20
+                    and archive.read("mimetype") == b"application/epub+zip"
+                    and archive.getinfo("META-INF/container.xml").file_size > 0):
+                return
+    except (BadZipFile, CompressionError, KeyError, NotImplementedError, RuntimeError, ValueError):
+        pass
+    raise CatalogError("provider_invalid_epub", 502)
+
+
+def _visible_import(identifier):
+    from . import calibre_db, db
+
+    calibre_db.ensure_session()
+    return (calibre_db.session.query(db.Books.id, db.Books.uuid)
+            .filter(calibre_db.common_filters(),
+                    db.Books.identifiers.any((db.Identifiers.type == IMPORT_IDENTIFIER)
+                                             & (db.Identifiers.val == identifier)),
+                    db.Books.data.any(db.Data.format == "EPUB"))
+            .order_by(db.Books.id.desc()).first())
+
+
+@contextmanager
+def _import_slot(identifier):
+    # Fixed number of lock files shared by this server's web workers.
+    path = Path(tempfile.gettempdir()) / f"cwa-zlibrary-{identifier[:2]}.lock"
+    with path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
+def import_epub(user, token, *, start):
+    from .library_control import ensure_user_ingest_dir
+
+    try:
+        owner, origin, book_id, book_hash = _serializer().loads(token, max_age=TOKEN_AGE)
+        if owner != user.id:
+            raise ValueError
+    except (BadData, ValueError, TypeError):
+        raise CatalogError("invalid_result", 400) from None
+    configuration = _configuration()
+    if configuration is None:
+        raise CatalogError("not_configured", 503)
+    if origin != configuration[0]:
+        raise CatalogError("invalid_result", 400)
+
+    identifier = sha256(f"{owner}\n{origin}\n{book_id}\n{book_hash.lower()}".encode()).hexdigest()
+    allowed_formats = config.config_upload_formats.split(",")
+    if start and "" not in allowed_formats and "epub" not in allowed_formats:
+        raise CatalogError("epub_upload_disabled", 403)
+    try:
+        folder = ensure_user_ingest_dir(user)
+        if folder is None:
+            raise CatalogError("ingest_unavailable", 503)
+        destination = Path(folder) / f"{IMPORT_IDENTIFIER}-{identifier}.epub"
+        with _import_slot(identifier) as acquired:
+            if not acquired:
+                return {"version": 1, "state": "waiting"}
+            # While the source still exists, the ingest worker may be assigning ownership and metadata.
+            if destination.is_file():
+                return {"version": 1, "state": "queued"}
+            book = _visible_import(identifier)
+            if book is not None:
+                return {"version": 1, "state": "ready", "id": book.id, "uuid": book.uuid}
+            if not start:
+                return {"version": 1, "state": "missing"}
+            link = _download_link(configuration, book_id, book_hash)
+            staged = tempfile.NamedTemporaryFile(dir=folder, suffix=".uploading", delete=False)
+            try:
+                with staged:
+                    _stream_epub(configuration, link, staged)
+                    staged.flush()
+                    _validate_epub(staged)
+                os.replace(staged.name, destination)
+            finally:
+                Path(staged.name).unlink(missing_ok=True)
+            return {"version": 1, "state": "queued"}
+    except OSError:
+        raise CatalogError("ingest_unavailable", 503) from None
 
 
 @catalog_web.get("/zlibrary")

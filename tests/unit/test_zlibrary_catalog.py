@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+from contextlib import nullcontext
+from io import BytesIO
 import json
 from types import SimpleNamespace
+from zipfile import ZipFile
 
+from flask import Flask
 import pytest
 
-from cps import library_feed, zlibrary_catalog
+from cps import library_control, library_feed, zlibrary_catalog
 
 
 pytestmark = pytest.mark.unit
@@ -57,6 +61,95 @@ def test_search_uses_configured_origin_and_only_returns_epub_metadata(provider, 
         "format": "EPUB", "size": "", "description": "Anteprima",
         "series": "", "pages": None, "isbn": "",
     }]
+
+
+def test_import_result_is_user_bound_and_only_queues_a_complete_epub(provider, monkeypatch, tmp_path):
+    app = Flask(__name__)
+    app.secret_key = "test-key"
+    reader = SimpleNamespace(id=7, name="reader")
+    monkeypatch.setattr(library_control, "ensure_user_ingest_dir", lambda user: tmp_path)
+    monkeypatch.setattr(zlibrary_catalog, "config", SimpleNamespace(config_upload_formats="epub,pdf"))
+    monkeypatch.setattr(zlibrary_catalog, "_import_slot", lambda identifier: nullcontext(True))
+    monkeypatch.setattr(zlibrary_catalog.requests, "post", lambda *a, **kw: RemoteResponse(200, {"books": [
+        {"title": "A book", "extension": "epub", "id": 42, "hash": "abcd0123", "download_url": "private"},
+        {"title": "Invalid id", "extension": "epub", "id": "../42", "hash": "abcd0123"},
+    ]}))
+    found = None
+    monkeypatch.setattr(zlibrary_catalog, "_visible_import", lambda identifier: found)
+    fetched = []
+
+    def get_link(url, **kwargs):
+        assert url == "https://catalog.example.test/eapi/book/42/abcd0123/file"
+        assert kwargs["cookies"] == {"remix_userid": "42", "remix_userkey": "test-session-key"}
+        fetched.append(url)
+        return RemoteResponse(200, {"success": 1, "file": {"downloadLink": "/the-book", "allowDownload": True}})
+
+    stream = BytesIO()
+    with ZipFile(stream, "w") as archive:
+        archive.writestr("mimetype", "application/epub+zip")
+        archive.writestr("META-INF/container.xml", "<container/>")
+
+    def download(configuration, link, output):
+        assert link == "/the-book"
+        assert not list(tmp_path.glob("*.epub"))
+        output.write(stream.getvalue())
+
+    monkeypatch.setattr(zlibrary_catalog.requests, "get", get_link)
+    monkeypatch.setattr(zlibrary_catalog, "_stream_epub", download)
+    with app.app_context():
+        entries = zlibrary_catalog.search("book", import_user=reader.id)["books"]
+        token = entries[0]["import_token"]
+        assert "import_token" not in entries[1] and "download_url" not in entries[0]
+        with pytest.raises(zlibrary_catalog.CatalogError, match="invalid_result"):
+            zlibrary_catalog.import_epub(SimpleNamespace(id=8), token, start=True)
+        assert not fetched
+        assert zlibrary_catalog.import_epub(reader, token, start=False)["state"] == "missing"
+        assert zlibrary_catalog.import_epub(reader, token, start=True)["state"] == "queued"
+        assert zlibrary_catalog.import_epub(reader, token, start=True)["state"] == "queued"
+        queued_book, = tmp_path.iterdir()
+        assert zlibrary_catalog.IMPORT_FILENAME.fullmatch(queued_book.name)
+        assert queued_book.read_bytes() == stream.getvalue()
+        queued_book.unlink()
+        found = SimpleNamespace(id=10, uuid="book-uuid")
+        assert zlibrary_catalog.import_epub(reader, token, start=False) == {
+            "version": 1, "state": "ready", "id": 10, "uuid": "book-uuid",
+        }
+        assert len(fetched) == 1
+        found = None
+        monkeypatch.setattr(zlibrary_catalog, "_stream_epub", lambda config, link, out: out.write(b"<html/>"))
+        with pytest.raises(zlibrary_catalog.CatalogError, match="provider_invalid_epub"):
+            zlibrary_catalog.import_epub(reader, token, start=True)
+        assert list(tmp_path.iterdir()) == []
+
+
+def test_epub_redirect_drops_provider_credentials(monkeypatch):
+    calls = []
+
+    class FileResponse(RemoteResponse):
+        def __init__(self, status, redirect=None):
+            super().__init__(status, {})
+            self.is_redirect = redirect is not None
+            self.headers = {"Location": redirect}
+
+    class ProviderSession:
+        cookies = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, **kwargs):
+            calls.append((url, kwargs["cookies"]))
+            return FileResponse(302, "https://files.example.test/book") if len(calls) == 1 else FileResponse(200)
+
+    monkeypatch.setattr(zlibrary_catalog.cw_advocate, "Session", ProviderSession)
+    zlibrary_catalog._stream_epub(("https://catalog.example.test", "42", "key"), "/redirect", BytesIO())
+    assert calls == [
+        ("https://catalog.example.test/redirect", {"remix_userid": "42", "remix_userkey": "key"}),
+        ("https://files.example.test/book", None),
+    ]
 
 
 def test_cover_and_structured_synopsis_are_rendered_from_safe_fields(provider, monkeypatch):

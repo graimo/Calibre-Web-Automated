@@ -170,6 +170,10 @@ function Client.searchZLibrary(config, query, page)
     return requestJson(config, path, 512 * 1024)
 end
 
+function Client.importZLibrary(config, token, start)
+    return requestJson(config, "/kosync/catalog/zlibrary/import", 2048, Json.encode{ token = token, start = start })
+end
+
 function Client.externalCover(address)
     local parsed = type(address) == "string" and #address <= 2048 and url.parse(address)
     if not parsed or parsed.scheme ~= "https" or not parsed.host or parsed.userinfo

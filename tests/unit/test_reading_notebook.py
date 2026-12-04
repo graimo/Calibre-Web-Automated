@@ -193,14 +193,16 @@ def test_web_search_export_and_favorite_use_the_current_owner(app_data):
 
 
 def test_catalog_routes_require_sign_in_and_use_the_same_search(app_data, monkeypatch):
-    client, _ = app_data
+    client, db = app_data
+    db.get(ub.User, 1).role = constants.ROLE_UPLOAD
+    db.commit()
     web = import_module("cps.web")
     monkeypatch.setattr(web, "config", SimpleNamespace(config_trustedhosts="", config_use_google_drive=False))
     client.application.after_request(web.add_security_headers)
     seen = []
 
-    def search(query, page, *, include_covers=False):
-        seen.append((query, page, include_covers))
+    def search(query, page, *, include_covers=False, import_user=None):
+        seen.append((query, page, include_covers, import_user))
         book = {"title": "Found & read", "author": "Ada", "pages": 1, "format": "EPUB",
                 "description": "First paragraph.\n\nSecond paragraph with <unsafe> markup."}
         if include_covers:
@@ -214,6 +216,7 @@ def test_catalog_routes_require_sign_in_and_use_the_same_search(app_data, monkey
     assert device_response.status_code == 200
     assert device_response.json["books"][0]["title"] == "Found & read"
     assert "cover" not in device_response.json["books"][0]
+    assert device_response.json["import_enabled"] is True
     illustrated = client.get("/kosync/catalog/zlibrary?q=read&page=2&covers=1", headers=device(1))
     assert illustrated.json["books"][0]["cover"] == "https://covers.example.test/one.jpg"
     web_response = client.get("/zlibrary?q=read&page=2", headers={"X-Test-User": "1"})
@@ -225,7 +228,30 @@ def test_catalog_routes_require_sign_in_and_use_the_same_search(app_data, monkey
     assert web_response.headers["Cache-Control"] == "private, no-store"
     assert "img-src 'self' https://covers.example.test data:" in web_response.headers["Content-Security-Policy"]
     assert "covers.example.test" not in device_response.headers["Content-Security-Policy"]
-    assert seen == [("read", 2, False), ("read", 2, True), ("read", 2, True)]
+    assert seen == [("read", 2, False, 1), ("read", 2, True, 1), ("read", 2, True, None)]
+
+
+def test_zlibrary_import_requires_upload_permission(app_data, monkeypatch):
+    client, db = app_data
+    db.get(ub.User, 1).role = constants.ROLE_UPLOAD | constants.ROLE_DOWNLOAD
+    db.commit()
+    path = "/kosync/catalog/zlibrary/import"
+    body = {"token": "signed-result", "start": True}
+    results = []
+
+    def import_epub(user, token, *, start):
+        assert g.flask_httpauth_user is user
+        results.append((user.id, token, start))
+        return {"version": 1, "state": "queued"}
+
+    monkeypatch.setattr(zlibrary_catalog, "import_epub", import_epub)
+    assert client.put(path, json=body).status_code == 401
+    assert client.put(path, headers=device(2), json=body).status_code == 403
+    assert client.put(path, headers=device(1), json={**body, "start": "yes"}).status_code == 400
+    response = client.put(path, headers=device(1), json=body)
+    assert response.json == {"version": 1, "state": "queued", "can_download": True}
+    assert response.headers["Cache-Control"] == "private, no-store"
+    assert results == [(1, "signed-result", True)]
 
 
 def test_zlibrary_settings_admin_csrf_and_encrypted_session(app_data, monkeypatch):

@@ -515,6 +515,8 @@ After updating CWA and the plugin, open **CWA Progress Sync → Reading statisti
 
 The search menu also includes **Search Z-Library**, **CWA collections**, and **Search files**. With an updated CWA server, Z-Library results show covers when available, alongside edition information. Use the results menu to switch to the compact list. Tap a book for its synopsis and edition details.
 
+In a Z-Library result, tap **Download into CWA** to import the EPUB into your CWA library. Once the import is ready, KOReader downloads the book from CWA. Your CWA account needs upload permission to import it and download permission to receive it on the Kindle.
+
 **CWA collections** includes **To Be Read**, **Shared with me**, and the shelves found in your cached CWA catalog. Books that still need to be downloaded are dimmed. Open **Downloaded collection** to see the corresponding native KOReader collection, including books you added by hand. In SimpleUI, use **Settings → Home Screen → Edit Home Screen Layout** to add **To Be Read** and **Collections** directly to Home. You can also add **Open CWA collections** as a **Custom Quick Action → Dispatcher Action**.
 
 To enable **Search Z-Library**, sign in to CWA as an administrator and open **Admin → CWA Settings → Z-Library account**. Enter the HTTPS address, email and password you use for Z-Library, then choose **Connect**. CWA saves the encrypted session. Signed-in CWA users share it for searches on the web and in KOReader. If it expires, return to the same page and sign in again.

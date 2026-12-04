@@ -565,9 +565,16 @@ class NewBookProcessor:
         # Current file
         self.filepath = filepath
         self.filename = os.path.basename(filepath)
+        self.zlibrary_identifier = None
+        if self.filename.startswith("cwa-zlibrary-") and self._resolve_ingest_owner_id() is not None:
+            from cps.zlibrary_catalog import IMPORT_FILENAME
+
+            match = IMPORT_FILENAME.fullmatch(self.filename)
+            if match:
+                self.zlibrary_identifier = match[1]
         self.can_convert, self.input_format = self.can_convert_check()
         # Determine if the file is already in the desired target format using normalized extensions
-        self.is_target_format = (self.input_format.lower() == str(self.target_format).lower())
+        self.is_target_format = bool(self.zlibrary_identifier) or self.input_format == self.target_format
 
         # Calibre environment
         self.calibre_env = os.environ.copy()
@@ -1007,14 +1014,26 @@ class NewBookProcessor:
 
         try:
             if text:
-                result = subprocess.run([
-                    "calibredb", "add", str(staged_path), "--automerge", self.cwa_settings['auto_ingest_automerge'], f"--library-path={self.library_dir}"
-                ], env=self.calibre_env, check=True, capture_output=True, text=True)
+                add_command = ["calibredb", "add", str(staged_path), f"--library-path={self.library_dir}"]
+                if self.zlibrary_identifier:
+                    from cps.zlibrary_catalog import IMPORT_IDENTIFIER
+
+                    # Keep this edition separate from a similarly titled book owned by someone else.
+                    add_command.extend(["--duplicates", "--identifier", f"{IMPORT_IDENTIFIER}:{self.zlibrary_identifier}"])
+                else:
+                    add_command.extend(["--automerge", self.cwa_settings['auto_ingest_automerge']])
+                result = subprocess.run(add_command, env=self.calibre_env, check=True, capture_output=True, text=True)
                 added_ids = self._parse_added_book_ids((result.stdout or '') + '\n' + (result.stderr or ''))
+                if not added_ids and self.zlibrary_identifier:
+                    with sqlite3.connect(self.metadata_db, timeout=30) as con:
+                        row = con.execute("SELECT book FROM identifiers WHERE type = ? AND val = ? ORDER BY book DESC LIMIT 1",
+                                          (IMPORT_IDENTIFIER, self.zlibrary_identifier)).fetchone()
+                    if row:
+                        added_ids = [int(row[0])]
                 if added_ids:
                     self.last_added_book_ids = added_ids
                     self.last_added_book_id = added_ids[-1]
-                else:
+                elif not self.zlibrary_identifier:
                     self._fallback_last_added_book_id()
             else:  # audiobook path
                 meta = audiobook.get_audio_file_info(str(staged_path), format, os.path.basename(str(staged_path)), False)
@@ -1126,7 +1145,7 @@ class NewBookProcessor:
 
             # If we overwrote an existing book, Calibre does not bump books.timestamp, only last_modified.
             # Update timestamp to last_modified for any rows changed by this import so sorting by 'new' reflects overwrites.
-            if self.cwa_settings.get('auto_ingest_automerge') == 'overwrite':
+            if not self.zlibrary_identifier and self.cwa_settings.get('auto_ingest_automerge') == 'overwrite':
                 try:
                     with sqlite3.connect(self.metadata_db, timeout=30) as con:
                         cur = con.cursor()
