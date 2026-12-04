@@ -32,7 +32,7 @@ except ImportError as e:
         oauth_support = False
 from sqlalchemy import create_engine, exc, exists, event, text
 from sqlalchemy import Column, ForeignKey, Index, UniqueConstraint, CheckConstraint
-from sqlalchemy import String, Integer, SmallInteger, Boolean, DateTime, Float, JSON
+from sqlalchemy import String, Integer, SmallInteger, Boolean, DateTime, Float, JSON, LargeBinary
 from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.sql.expression import func
 try:
@@ -865,6 +865,14 @@ class ReadingNotebookEntry(Base):
     search_text = Column(String, nullable=False)
     modified_at = Column(String(24), nullable=False)
     favorite = Column(Boolean, default=False, nullable=False)
+
+
+class ZLibraryConnection(Base):
+    __tablename__ = "zlibrary_connection"
+
+    id = Column(Integer, primary_key=True)
+    origin = Column(String, nullable=False)
+    session_token = Column(LargeBinary, nullable=False)
 
 
 class KoboAnnotationSync(Base):

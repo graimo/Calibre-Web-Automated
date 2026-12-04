@@ -7,12 +7,14 @@ import re
 from types import SimpleNamespace
 
 import pytest
+from cryptography.fernet import Fernet
 from flask import Flask, g, render_template, request
 from jinja2 import ChoiceLoader, DictLoader, FileSystemLoader
 from sqlalchemy.orm import Session
 from werkzeug.security import generate_password_hash
 
-from cps import csrf, reading_notebook, ub, zlibrary_catalog
+from cps import constants, csrf, reading_notebook, ub, zlibrary_catalog
+from cps.config_sql import ConfigSQL
 from cps.cw_login import LoginManager
 
 
@@ -162,3 +164,65 @@ def test_catalog_routes_require_sign_in_and_use_the_same_search(app_data, monkey
     assert "Found &amp; read" in web_response.get_data(as_text=True)
     assert web_response.headers["Cache-Control"] == "private, no-store"
     assert seen == [("read", 2), ("read", 2)]
+
+
+def test_zlibrary_settings_admin_csrf_and_encrypted_session(app_data, monkeypatch):
+    client, db = app_data
+    db.get(ub.User, 1).role = constants.ROLE_ADMIN
+    db.commit()
+    settings_config = ConfigSQL()
+    settings_config._fernet = Fernet(Fernet.generate_key())
+    monkeypatch.setattr(zlibrary_catalog, "config", settings_config)
+    monkeypatch.setenv("CWA_ZLIBRARY_URL", "https://environment.example.test")
+    monkeypatch.setenv("CWA_ZLIBRARY_USER_ID", "99")
+    monkeypatch.setenv("CWA_ZLIBRARY_USER_KEY", "environment-key")
+
+    origin = "https://web.example.test"
+    path = "https://cwa.example.test/zlibrary/settings"
+    admin = {"X-Test-User": "1", "Referer": path}
+    reader = {"X-Test-User": "2", "Referer": path}
+    login = {"action": "connect", "origin": origin, "email": "external@example.test", "password": "external-password"}
+    sign_ins = []
+
+    def sign_in(address, email, password):
+        sign_ins.append(address)
+        assert (address, email) == (origin, login["email"])
+        if password != login["password"]:
+            raise zlibrary_catalog.CatalogError("provider_sign_in", 502)
+        return "123", "saved-session-key"
+
+    monkeypatch.setattr(zlibrary_catalog, "_sign_in", sign_in)
+    page = client.get(path, headers=admin)
+    assert page.headers["Cache-Control"] == "private, no-store"
+    assert page.headers["Referrer-Policy"] == "same-origin"
+    assert b"https://environment.example.test" in page.data
+    token = re.search(rb'name="csrf_token" value="([^"]+)"', page.data)[1].decode()
+    assert client.get(path, headers=reader).status_code == 403
+    assert client.post(path, headers=reader, data={**login, "csrf_token": token}).status_code == 403
+    assert client.post(path, headers=admin, data=login).status_code == 400
+    assert client.post(path, headers={**admin, "Referer": "https://other.example.test/"},
+                       data={**login, "csrf_token": token}).status_code == 400
+    assert not sign_ins
+
+    assert client.post(path, headers=admin, data={**login, "csrf_token": token}).status_code == 303
+    record = db.get(ub.ZLibraryConnection, 1)
+    assert record.origin == origin and b"saved-session-key" not in record.session_token
+    decrypted = settings_config.decrypt_secret(record.session_token)
+    assert "saved-session-key" in decrypted and login["password"] not in decrypted and login["email"] not in decrypted
+    confirmed = client.get(path, headers=admin)
+    assert b"Account connected" in confirmed.data and b"saved-session-key" not in confirmed.data
+
+    def search(connection, query, page):
+        assert connection == (origin, "123", "saved-session-key")
+        return {"books": []}
+
+    monkeypatch.setattr(zlibrary_catalog, "_post_search", search)
+    assert client.get("/kosync/catalog/zlibrary?q=test", headers=device(2)).status_code == 200
+    failed = client.post(path, headers=admin, data={**login, "password": "invalid", "csrf_token": token})
+    assert b"refused" in failed.data and b'value="invalid"' not in failed.data
+    assert client.get("/kosync/catalog/zlibrary?q=test", headers=device(2)).status_code == 200
+
+    assert client.post(path, headers=admin, data={"action": "disconnect", "csrf_token": token}).status_code == 303
+    db.expire_all()
+    assert db.get(ub.ZLibraryConnection, 1) is None
+    assert b"configured in the server environment" in client.get(path, headers=admin).data

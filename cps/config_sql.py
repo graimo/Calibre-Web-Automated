@@ -354,6 +354,12 @@ class ConfigSQL(object):
                 storage[k] = v
         return storage
 
+    def encrypt_secret(self, value):
+        return self._fernet.encrypt(value.encode())
+
+    def decrypt_secret(self, value):
+        return self._fernet.decrypt(value).decode()
+
     def load(self):
         """Load all configuration values from the underlying storage."""
         s = self._read_from_storage()  # type: _Settings
@@ -366,7 +372,7 @@ class ConfigSQL(object):
                         v = column.default.arg
                 if k.endswith("_e") and v is not None:
                     try:
-                        setattr(self, k, self._fernet.decrypt(v).decode())
+                        setattr(self, k, self.decrypt_secret(v))
                     except cryptography.fernet.InvalidToken:
                         setattr(self, k, "")
                 else:
@@ -417,7 +423,7 @@ class ConfigSQL(object):
                 continue
             if hasattr(s, k):
                 if k.endswith("_e"):
-                    setattr(s, k, self._fernet.encrypt(self.__dict__[k].encode()))
+                    setattr(s, k, self.encrypt_secret(self.__dict__[k]))
                 else:
                     setattr(s, k, self.__dict__[k])
 

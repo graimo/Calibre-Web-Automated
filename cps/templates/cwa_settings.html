@@ -409,6 +409,9 @@
         <br>
         {{_('Note: Enabling this starts a checksum backfill service at startup which can temporarily lock metadata.db. To stop a running backfill, restart the container after disabling.') }}
       </p>
+      <p>
+        <a class="btn btn-default" href="{{ url_for('zlibrary_catalog.settings') }}">{{ _('Z-Library account') }}</a>
+      </p>
       {% if cwa_settings.get('kindle_epub_fixer_aggressive') %}
       <input type="checkbox" id="kindle_epub_fixer_aggressive" name="kindle_epub_fixer_aggressive" value="True" checked style="accent-color: var(--color-secondary);" data-toggle="tooltip" data-placement="right" title="Riskier transformations; use only if safe mode fails">
       {% else %}

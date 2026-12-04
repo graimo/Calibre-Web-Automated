@@ -505,7 +505,9 @@ In KOReader, choose **CWA Progress Sync → Browse CWA catalog** to view your li
 
 In SimpleUI, create a **Custom Quick Action**, choose **Dispatcher Action**, and select **Open CWA catalog**. Place the action on your Home screen or another SimpleUI bar.
 
-To enable **Search Z-Library** from the catalog, set `CWA_ZLIBRARY_URL` to the HTTPS origin of your Z-Library service and set `CWA_ZLIBRARY_USER_ID` and `CWA_ZLIBRARY_USER_KEY` to the two values from your existing session (`remix_userid` and `remix_userkey`). Configure them privately in the CWA container environment. Signed-in CWA users share that Z-Library session for searches. Update the values if the session expires.
+To enable **Search Z-Library**, sign in to CWA as an administrator and open **Admin → CWA Settings → Z-Library account**. Enter the HTTPS address, email and password you use for Z-Library, then choose **Connect**. CWA saves the encrypted session. Signed-in CWA users share it for searches on the web and in KOReader. If it expires, return to the same page and sign in again.
+
+For container-based configuration, set `CWA_ZLIBRARY_URL`, `CWA_ZLIBRARY_USER_ID` and `CWA_ZLIBRARY_USER_KEY` privately. A session saved in the UI takes priority over these values.
 
 ---
 

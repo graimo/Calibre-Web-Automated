@@ -1,0 +1,50 @@
+{% extends "layout.html" %}
+{% block body %}
+<h1>{{ _('Z-Library account') }}</h1>
+<p>{{ _('Signed-in CWA users share this account for searches on the web and in KOReader.') }}</p>
+{% if connected %}
+  <p class="alert alert-success" role="status">{{ _('Account connected.') }}</p>
+{% elif environment_configured %}
+  <p class="alert alert-info" role="status">{{ _('Search uses the account configured in the server environment.') }}</p>
+{% elif has_saved_account %}
+  <p class="alert alert-warning" role="status">{{ _('CWA could not load the saved account. Sign in again to reconnect.') }}</p>
+{% endif %}
+{% if failure %}
+  <p class="alert alert-warning" role="alert">{{ failure }}</p>
+{% endif %}
+<form method="post" action="{{ url_for('zlibrary_catalog.settings') }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <div class="form-group">
+    <label for="zlibrary-origin">{{ _('Z-Library HTTPS address') }}</label>
+    <input id="zlibrary-origin" class="form-control" name="origin" type="url" value="{{ origin }}"
+           maxlength="1024" autocomplete="url" required>
+  </div>
+  <div class="form-group">
+    <label for="zlibrary-email">{{ _('Z-Library email') }}</label>
+    <input id="zlibrary-email" class="form-control" name="email" type="email" maxlength="320"
+           autocomplete="username" required>
+  </div>
+  <div class="form-group">
+    <label for="zlibrary-password">{{ _('Z-Library password') }}</label>
+    <input id="zlibrary-password" class="form-control" name="password" type="password" maxlength="1024"
+           autocomplete="current-password" required>
+  </div>
+  <p class="help-block">{{ _('CWA keeps the session encrypted and uses your password only to sign in.') }}</p>
+  <button type="submit" class="btn btn-primary" name="action" value="connect">
+    {{ _('Sign in again') if has_saved_account else _('Connect') }}
+  </button>
+  {% if connected or environment_configured %}
+    <a class="btn btn-default" href="{{ url_for('zlibrary_catalog.browse') }}">{{ _('Search Z-Library') }}</a>
+  {% endif %}
+</form>
+{% if has_saved_account %}
+  <hr>
+  <form method="post" action="{{ url_for('zlibrary_catalog.settings') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <button type="submit" class="btn btn-default" name="action" value="disconnect">{{ _('Remove saved account') }}</button>
+    {% if environment_configured %}
+      <p class="help-block">{{ _('Removing the saved account restores the account configured in the server environment.') }}</p>
+    {% endif %}
+  </form>
+{% endif %}
+{% endblock %}

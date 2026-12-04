@@ -72,14 +72,57 @@ def test_provider_errors_do_not_expose_remote_response(provider, monkeypatch, st
     assert failure.value.code == expected
 
 
-def test_invalid_config_and_query_do_not_contact_provider(provider, monkeypatch):
-    monkeypatch.setenv("CWA_ZLIBRARY_URL", "https://catalog.example.test/elsewhere")
+@pytest.mark.parametrize("origin", [
+    "https://catalog.example.test/elsewhere", "https://catalog.example.test?",
+    "https://catalog.example.test#", "https://someone@catalog.example.test", "http://catalog.example.test",
+])
+def test_invalid_config_and_query_do_not_contact_provider(provider, monkeypatch, origin):
+    monkeypatch.setenv("CWA_ZLIBRARY_URL", origin)
     monkeypatch.setattr(zlibrary_catalog.requests, "post", lambda *args, **kwargs: pytest.fail("sent a request"))
     assert not zlibrary_catalog.enabled()
     with pytest.raises(zlibrary_catalog.CatalogError, match="not_configured"):
         zlibrary_catalog.search("test")
     with pytest.raises(zlibrary_catalog.CatalogError, match="invalid_query"):
         zlibrary_catalog.search(" ")
+
+
+@pytest.mark.parametrize(("primary_status", "called_paths"), [
+    (200, ["/rpc.php"]),
+    (404, ["/rpc.php", "/eapi/user/login"]),
+])
+def test_sign_in_uses_same_origin_and_reads_session(monkeypatch, primary_status, called_paths):
+    origin = "https://catalog.example.test"
+    calls = []
+
+    def post(url, **kwargs):
+        assert url == origin + called_paths[len(calls)]
+        assert kwargs["allow_redirects"] is False
+        assert kwargs["cookies"] is None
+        assert kwargs["data"]["email"] == "reader@example.test"
+        assert kwargs["data"]["password"] == "password with spaces "
+        calls.append(url)
+        if url.endswith("/rpc.php"):
+            assert kwargs["data"]["action"] == "login"
+            assert kwargs["data"]["redirectUrl"] == origin + "/"
+            return RemoteResponse(primary_status, {"response": {"user_id": 123, "user_key": "web-key"}})
+        return RemoteResponse(200, {"success": 1, "user": {"id": 123, "remix_userkey": "web-key"}})
+
+    monkeypatch.setattr(zlibrary_catalog.requests, "post", post)
+    assert zlibrary_catalog._sign_in(origin, "reader@example.test", "password with spaces ") == ("123", "web-key")
+    assert len(calls) == len(called_paths)
+
+
+@pytest.mark.parametrize(("status", "expected"), [
+    (200, "provider_sign_in"), (302, "provider_unavailable"), (403, "provider_sign_in"), (429, "provider_limit"),
+])
+def test_sign_in_does_not_retry_login_errors(monkeypatch, status, expected):
+    def post(url, **kwargs):
+        assert url == "https://catalog.example.test/rpc.php"
+        return RemoteResponse(status, {"response": {"validationError": True, "message": "Internal data"}})
+
+    monkeypatch.setattr(zlibrary_catalog.requests, "post", post)
+    with pytest.raises(zlibrary_catalog.CatalogError, match=expected):
+        zlibrary_catalog._sign_in("https://catalog.example.test", "reader@example.test", "wrong")
 
 
 def test_catalog_preview_only_looks_up_visible_metadata(monkeypatch):
