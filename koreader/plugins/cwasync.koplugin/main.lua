@@ -4,6 +4,7 @@ local CWAHome = require("CWAHome")
 local CWALibrary = require("CWALibrary")
 local CWANotebook = require("CWANotebook")
 local CWAReadingActivity = require("CWAReadingActivity")
+local CWASharedHighlights = require("CWASharedHighlights")
 local Device = require("device")
 local Dispatcher = require("dispatcher")
 local Event = require("ui/event")
@@ -30,7 +31,7 @@ end
 local CWASync = WidgetContainer:extend{
     name = "cwasync",
     title = _("Login to CWA Server"),
-    version = "1.9.0",  -- Plugin version
+    version = "1.10.0",  -- Plugin version
 
     push_timestamp = nil,
     pull_timestamp = nil,
@@ -254,6 +255,7 @@ function CWASync:onReaderReady()
     self:onDispatcherRegisterActions()
 
     self.last_page = self.ui:getCurrentPage()
+    CWASharedHighlights.modified(self)
 end
 
 function CWASync:addToMainMenu(menu_items)
@@ -468,6 +470,7 @@ If set to 0, updating progress based on page turns will be disabled.]]),
             CWALibrary.menu(self),
             CWANotebook.menu(self),
             CWAReadingActivity.menu(self),
+            CWASharedHighlights.menu(self),
             {
                 text = T(_("Plugin version: %1"), self.version),
                 keep_menu_open = true,
@@ -497,6 +500,7 @@ end
 
 function CWASync:setServer(server)
     logger.dbg("CWASync: Setting server to:", server)
+    if server ~= self.settings.server then CWASharedHighlights.close(self) end
     self.settings.server = server ~= "" and server or nil
 end
 
@@ -590,6 +594,7 @@ function CWASync:doLogin(username, password, menu)
         Device:setIgnoreInput(false)
         return
     elseif status then
+        if username ~= self.settings.username then CWASharedHighlights.close(self) end
         self.settings.username = username
         self.settings.password = password
         if menu then
@@ -607,6 +612,7 @@ function CWASync:doLogin(username, password, menu)
 end
 
 function CWASync:logout(menu)
+    CWASharedHighlights.close(self)
     self.settings.password = nil
     self.settings.auto_sync = true
     if menu then
@@ -1088,7 +1094,14 @@ end
 
 function CWASync:onAnnotationsModified()
     CWANotebook.modified(self)
+    CWASharedHighlights.modified(self)
 end
+
+function CWASync:onReflowUpdated()
+    CWASharedHighlights.reflow(self)
+end
+
+CWASync.onDocumentRerendered = CWASync.onReflowUpdated
 
 function CWASync:onResume()
     if self.reader_ready and self.settings.auto_sync and self:hasActiveDocument() and not self.closing_document then
@@ -1099,6 +1112,8 @@ function CWASync:onResume()
         CWALibrary.syncStatus(self)
         CWANotebook.sync(self, false)
         CWAReadingActivity.sync(self, false)
+        CWASharedHighlights.modified(self)
+        if self.cwa_shared_visible then CWASharedHighlights.refresh(self) end
     end)
 end
 
@@ -1111,6 +1126,8 @@ function CWASync:onNetworkConnected()
         CWALibrary.syncStatus(self, true)
         CWANotebook.sync(self, false, false, true)
         CWAReadingActivity.sync(self, false)
+        CWASharedHighlights.modified(self)
+        if self.cwa_shared_visible then CWASharedHighlights.refresh(self) end
     end)
 end
 
@@ -1140,6 +1157,7 @@ function CWASync:onCloseWidget()
         self.restore_library_tab = nil
     end
     CWANotebook.close(self)
+    CWASharedHighlights.close(self)
     UIManager:unschedule(self.periodic_push_task)
     self.periodic_push_task = nil
 end

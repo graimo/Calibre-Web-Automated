@@ -1,5 +1,8 @@
 {% import 'image.html' as image %}
 {% extends "layout.html" %}
+{% block header %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/catalog-search.css') }}">
+{% endblock %}
 {% block body %}
 <div class="discover">
     {% if entries|length < 1 %}
@@ -39,10 +42,11 @@
       </div>
   {% endif %}
 
-  <div class="row display-flex">
+  <div class="catalog-search-results">
     {% for entry in entries %}
-    <div class="col-sm-3 col-lg-2 col-xs-6 book isotope-item session">
-      <div class="cover">
+    {% set book = entry.Books %}
+    <article class="catalog-search-result">
+      <div class="catalog-search-cover cover">
         {% if entry.Books.has_cover is defined %}
            <a href="{{ url_for('web.show_book', book_id=entry.Books.id) }}" 
               {% if simple==false %}data-toggle="modal" data-target="#bookDetailsModal" data-remote="false"{% endif %}
@@ -56,10 +60,11 @@
           </a>
         {% endif %}
       </div>
-      <div class="meta">
-        <a href="{{ url_for('web.show_book', book_id=entry.Books.id) }}" {% if simple==false %}data-toggle="modal" data-target="#bookDetailsModal" data-remote="false"{% endif %}>
-          <p title="{{entry.Books.title}}" class="title">{{entry.Books.title|shortentitle}}</p>
-        </a>
+      <div class="catalog-search-details meta">
+        <h3 class="catalog-search-title" dir="auto">
+          <a href="{{ url_for('web.show_book', book_id=book.id) }}" {% if simple==false %}data-toggle="modal" data-target="#bookDetailsModal" data-remote="false"{% endif %}
+             data-book-id="{{ book.id }}">{{ book.title }}</a>
+        </h3>
         <p class="author">
           {% for author in entry.Books.authors %}
             {% if loop.index > g.config_authors_max and g.config_authors_max != 0 %}
@@ -90,6 +95,34 @@
         </p>
         {% endif %}
 
+        <dl class="catalog-search-facts">
+          {% if book.publishers %}
+            <div><dt>{{ _('Publisher') }}</dt><dd>{{ book.publishers|map(attribute='name')|join(', ') }}</dd></div>
+          {% endif %}
+          {% if book.pubdate and book.pubdate.year > 101 %}
+            <div><dt>{{ _('Published') }}</dt><dd>{{ book.pubdate|formatdate }}</dd></div>
+          {% endif %}
+          {% if book.languages %}
+            <div><dt>{{ _('Language') }}</dt><dd>
+              {% for language in book.languages %}{{ language_names.get(language.lang_code, language.lang_code) }}{% if not loop.last %}, {% endif %}{% endfor %}
+            </dd></div>
+          {% endif %}
+          {% if book.data %}
+            <div><dt>{{ _('Formats') }}</dt><dd>{{ book.data|map(attribute='format')|join(', ') }}</dd></div>
+          {% endif %}
+          {% for identifier in book.identifiers if identifier.type|lower == 'isbn' %}
+            <div><dt>ISBN</dt><dd>{{ identifier.val }}</dd></div>
+          {% endfor %}
+          {% if book.tags %}
+            <div class="catalog-search-tags"><dt>{{ _('Tags') }}</dt><dd>
+              {% for tag in book.tags %}{{ tag.name }}{% if not loop.last %}, {% endif %}{% endfor %}
+            </dd></div>
+          {% endif %}
+        </dl>
+        {% if book.comments and book.comments[0].text %}
+          <p class="catalog-search-synopsis" dir="auto">{{ book.comments[0].text|striptags|truncate(300, false, '…', 0) }}</p>
+        {% endif %}
+
         {% if entry.Books.ratings.__len__() > 0 %}
         <div class="rating">
           {% for number in range((entry.Books.ratings[0].rating/2)|int(2)) %}
@@ -103,7 +136,7 @@
         </div>
         {% endif %}
       </div>
-    </div>
+    </article>
     {% endfor %}
   </div>
 </div>

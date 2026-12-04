@@ -128,6 +128,11 @@ function Client.notebook(config, query, body)
     return requestJson(config, "/kosync/notebook" .. (query or ""), 12 * 1024 * 1024, body)
 end
 
+function Client.sharedHighlights(config, hash, after, change)
+    local path = "/kosync/notebook/shared?document=" .. hash .. "&after=" .. after
+    return requestJson(config, path, 2 * 1024 * 1024, change and Json.encode(change))
+end
+
 function Client.readingActivity(config, payload)
     return requestJson(config, "/kosync/reading-activity", 2048, Json.encode(payload))
 end

@@ -521,6 +521,8 @@ In SimpleUI, open **Library** for all CWA books, **To Be Read**, **Shared with m
 
 Open **Downloaded collection** inside a shelf to see the corresponding KOReader collection, including books you added by hand. In SimpleUI, use **Settings → Home Screen → Edit Home Screen Layout** to add **To Be Read** and **Collections** to Home. You can also add **Open CWA collections** as a **Custom Quick Action → Dispatcher Action**.
 
+While reading a shared EPUB in KOReader, open **CWA Progress Sync → Shared highlights**. Choose **Share my highlights for this book** to publish your highlighted passages to your co-readers. **Show co-readers’ highlights** adds gray underlines and a small speech bubble to the page. **Browse shared passages** lists their authors and jumps to the selected passage. Sharing requires the same EPUB edition and can be turned off for each book. Personal notes stay private.
+
 To enable **Search Z-Library**, sign in to CWA as an administrator and open **Admin → CWA Settings → Z-Library account**. Enter the HTTPS address, email and password you use for Z-Library, then choose **Connect**. CWA saves the encrypted session. Signed-in CWA users share it for searches on the web and in KOReader. If it expires, return to the same page and sign in again.
 
 For container-based configuration, set `CWA_ZLIBRARY_URL`, `CWA_ZLIBRARY_USER_ID` and `CWA_ZLIBRARY_USER_KEY` privately. A session saved in the UI takes priority over these values.

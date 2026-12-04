@@ -12,7 +12,7 @@ from flask import Flask, g, request
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from cps import calibre_db, db, ub
+from cps import calibre_db, db, owner_library, ub
 from cps.library_feed import group_checksums, iso_utc, serialize_book
 from cps.owner_library import diff_owner_ids
 
@@ -93,6 +93,44 @@ def test_catalog_includes_empty_shelves_owned_by_the_signed_in_user(catalog_api)
     assert owner["books"] == recipient["books"] == []
     assert owner["shelves"] == ["Da leggere"]
     assert recipient["shelves"] == ["Favorites"]
+
+
+def test_shared_highlights_need_book_ownership_direct_sharing_and_author_consent(catalog_api, monkeypatch):
+    client, state, _ = catalog_api
+    books = calibre_db.session
+    db.BookFormatChecksum.__table__.create(books.get_bind())
+    document = "a" * 32
+    books.execute(db.Data.__table__.insert(), {"book": 7, "format": "EPUB", "name": "test", "uncompressed_size": 1})
+    books.add(db.BookFormatChecksum(7, "EPUB", document))
+    books.commit()
+    state.add(ub.User(id=3, name="other", email="other@example.test", password="unused"))
+    state.add(ub.OwnerGrant(book_id=7, user_id=2, granted_by_user_id=1, source=ub.OwnerGrant.SOURCE_SHARE))
+    state.commit()
+    owners = [1, 2, 3]
+    monkeypatch.setattr(owner_library, "get_book_owner_ids", lambda _book: owners)
+    path = f"/kosync/notebook/shared?document={document}"
+    author, reader, other = ({"X-Test-Account": str(uid)} for uid in (1, 2, 3))
+    excerpt = {"start": "/body/p[1].1", "end": "/body/p[1].5", "text": "A quote"}
+    share = {"action": "publish", "entries": [dict(excerpt, note="A private note")]}
+
+    assert client.get(path).status_code == 401
+    assert client.get(path, headers=other).status_code == 404
+    assert client.get(path, headers=reader).json["entries"] == []
+    assert client.put(path, headers=author, json=share).json["published"] is True
+    result = client.get(path, headers=reader)
+    assert result.json["entries"] == [dict(excerpt, shared_by="owner")]
+    assert result.headers["Cache-Control"] == "private, no-store"
+    assert client.get(path, headers=author).json["entries"] == []
+    assert client.get(path.replace(document, "b" * 32), headers=reader).status_code == 404
+
+    owners.remove(2)
+    assert client.get(path, headers=reader).status_code == 404
+    owners.append(2)
+    assert client.put(path, headers=author, json={"action": "update", "entries": []}).json["published"] is True
+    assert client.get(path, headers=reader).json["entries"] == []
+    assert client.put(path, headers=author, json={"action": "revoke"}).json["published"] is False
+    assert client.put(path, headers=author, json={"action": "update", "entries": [excerpt]}).json["published"] is False
+    assert client.get(path, headers=reader).json["entries"] == []
 
 
 def test_finished_status_is_private_and_separate_from_position(catalog_api):

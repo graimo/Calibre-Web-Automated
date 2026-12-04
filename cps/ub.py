@@ -867,6 +867,15 @@ class ReadingNotebookEntry(Base):
     favorite = Column(Boolean, default=False, nullable=False)
 
 
+class SharedReadingHighlights(Base):
+    __tablename__ = "shared_reading_highlights"
+
+    book_uuid = Column(String, primary_key=True)
+    user_id = Column(Integer, ForeignKey("user.id", ondelete="CASCADE"), primary_key=True)
+    document = Column(String(32), nullable=False)
+    highlights = Column(JSON, nullable=False)
+
+
 class ReadingActivityBook(Base):
     __tablename__ = "reading_activity_book"
     __table_args__ = (UniqueConstraint("user_id", "document"),)

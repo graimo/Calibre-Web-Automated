@@ -36,6 +36,7 @@ def build_processor(ingest_processor, tmp_path):
     processor.library_dir = str(tmp_path / "library")
     processor.last_added_book_id = None
     processor.last_added_book_ids = []
+    processor.zlibrary_identifier = None
     processor.db = StubImportDb()
     processor.filepath = str(tmp_path / "source.epub")
     processor.tmp_conversion_dir = str(tmp_path / "conversion")

@@ -883,6 +883,42 @@ def sync_reading_notebook():
     return response
 
 
+@kosync.route("/kosync/notebook/shared", methods=["GET", "PUT"])
+@csrf.exempt
+def sync_shared_highlights():
+    blocked = _require_kosync_enabled()
+    if blocked:
+        return blocked
+    user = authenticate_user()
+    if not user or user.role_anonymous():
+        return create_sync_response({"error": ERROR_UNAUTHORIZED_USER, "message": "Unauthorized"}, 401)
+    g.flask_httpauth_user = user
+    try:
+        document = request.args.get("document")
+        after = request.args.get("after", 0, type=int)
+        if not reading_notebook.valid_id(document) or not 0 <= after < 2**31:
+            raise ValueError("Invalid document or cursor")
+        change = None
+        if request.method == "PUT":
+            if request.content_length is None or request.content_length > reading_notebook.MAX_SHARED_BODY:
+                return create_sync_response({"error": ERROR_INVALID_FIELDS, "message": "Invalid body size"}, 413)
+            change = request.get_json(silent=True)
+            if not isinstance(change, dict):
+                raise ValueError("Invalid sharing request")
+        result = reading_notebook.shared_highlights(user.id, document, after, change)
+    except (ValueError, RecursionError):
+        return create_sync_response({"error": ERROR_INVALID_FIELDS, "message": "Invalid highlights"}, 400)
+    except SQLAlchemyError:
+        ub.session.rollback()
+        log.warning("Could not access shared reading highlights")
+        return create_sync_response({"error": ERROR_INTERNAL}, 500)
+    if result is None:
+        return create_sync_response({"error": "unavailable"}, 404)
+    response = jsonify(result)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
 @kosync.put("/kosync/reading-activity")
 @csrf.exempt
 def sync_reading_activity():

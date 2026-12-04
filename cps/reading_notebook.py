@@ -2,9 +2,11 @@
 
 import re
 import unicodedata
+from itertools import islice
 
 from flask import Blueprint, Response, abort, redirect, request, stream_with_context, url_for
 from flask_babel import gettext as _
+from sqlalchemy import or_
 from sqlalchemy.dialects.sqlite import insert
 
 from . import reading_activity, ub
@@ -105,6 +107,89 @@ def device_entries(user_id, document, after):
         "entries": [dict(row.annotation, key=row.annotation_key) for row in rows[:DEVICE_PAGE_SIZE]],
         "next": rows[DEVICE_PAGE_SIZE - 1].id if len(rows) > DEVICE_PAGE_SIZE else None,
     }
+
+
+MAX_SHARED_HIGHLIGHTS = 1000
+SHARED_PAGE = 40
+MAX_SHARED_BODY = 4 * 1024 * 1024
+
+
+def _shared_book(user_id, document):
+    from . import calibre_db, db, owner_library
+
+    calibre_db.ensure_session()
+    books = (calibre_db.session.query(db.Books).enable_eagerloads(False)
+             .join(db.BookFormatChecksum, db.BookFormatChecksum.book == db.Books.id)
+             .filter(calibre_db.common_filters(), db.BookFormatChecksum.checksum == document,
+                     db.BookFormatChecksum.format == "EPUB", db.Books.data.any(db.Data.format == "EPUB"))
+             .distinct().limit(2).all())
+    if len(books) != 1:
+        return None, set()
+    book = books[0]
+    owners = set(owner_library.get_book_owner_ids(book))
+    if user_id not in owners:
+        return None, set()
+    grants = (ub.session.query(ub.OwnerGrant.user_id, ub.OwnerGrant.granted_by_user_id)
+              .filter(ub.OwnerGrant.book_id == book.id, ub.OwnerGrant.source == ub.OwnerGrant.SOURCE_SHARE,
+                      or_(ub.OwnerGrant.user_id == user_id, ub.OwnerGrant.granted_by_user_id == user_id)))
+    peers = {giver if reader == user_id else reader for reader, giver in grants}
+    return book, (peers & owners) - {user_id}
+
+
+def _shared_entries(payload):
+    entries = payload.get("entries")
+    if not isinstance(entries, list) or len(entries) > MAX_SHARED_HIGHLIGHTS:
+        raise ValueError("Invalid shared highlights")
+    result = []
+    for item in entries:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid shared highlight")
+        start, end = _position(item.get("start")), _position(item.get("end"))
+        text = _text(item.get("text"), 4096)
+        if not isinstance(start, str) or not isinstance(end, str) or not text.strip():
+            raise ValueError("Invalid shared highlight range")
+        result.append({"start": start, "end": end, "text": text})
+    return result
+
+
+def shared_highlights(user_id, document, after=0, change=None):
+    book, peers = _shared_book(user_id, document)
+    if book is None:
+        return None
+    share = ub.SharedReadingHighlights
+    if change is not None:
+        action = change.get("action")
+        if action == "revoke":
+            ub.session.query(share).filter_by(book_uuid=book.uuid, user_id=user_id).delete()
+            ub.session.commit()
+            return {"version": 1, "published": False}
+        if not peers:
+            return None
+        values = {"document": document, "highlights": _shared_entries(change)}
+        if action == "publish":
+            statement = insert(share).values(book_uuid=book.uuid, user_id=user_id, **values)
+            ub.session.execute(statement.on_conflict_do_update(
+                index_elements=["book_uuid", "user_id"], set_=values))
+            published = True
+        elif action == "update":
+            # Updating an old device cannot re-enable sharing after revocation.
+            published = bool(ub.session.query(share).filter_by(
+                book_uuid=book.uuid, user_id=user_id, document=document).update(values))
+        else:
+            raise ValueError("Invalid sharing action")
+        ub.session.commit()
+        return {"version": 1, "published": published}
+
+    if not peers:
+        return None
+    sources = (ub.session.query(share, ub.User).join(ub.User, ub.User.id == share.user_id)
+               .filter(share.book_uuid == book.uuid, share.document == document, share.user_id.in_(peers))
+               .order_by(share.user_id).yield_per(2))
+    entries = (dict(entry, shared_by=author.name)
+               for snapshot, author in sources if not author.role_anonymous() for entry in snapshot.highlights)
+    page = list(islice(entries, after, after + SHARED_PAGE + 1))
+    return {"version": 1, "entries": page[:SHARED_PAGE],
+            "next": after + SHARED_PAGE if len(page) > SHARED_PAGE else None}
 
 
 def _entries(user_id):
