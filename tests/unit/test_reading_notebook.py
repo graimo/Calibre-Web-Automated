@@ -168,6 +168,8 @@ def test_catalog_routes_require_sign_in_and_use_the_same_search(app_data, monkey
     assert device_response.status_code == 200
     assert device_response.json["books"][0]["title"] == "Found & read"
     assert "cover" not in device_response.json["books"][0]
+    illustrated = client.get("/kosync/catalog/zlibrary?q=read&page=2&covers=1", headers=device(1))
+    assert illustrated.json["books"][0]["cover"] == "https://covers.example.test/one.jpg"
     web_response = client.get("/zlibrary?q=read&page=2", headers={"X-Test-User": "1"})
     assert web_response.status_code == 200
     assert "Found &amp; read" in web_response.get_data(as_text=True)
@@ -177,7 +179,7 @@ def test_catalog_routes_require_sign_in_and_use_the_same_search(app_data, monkey
     assert web_response.headers["Cache-Control"] == "private, no-store"
     assert "img-src 'self' https://covers.example.test data:" in web_response.headers["Content-Security-Policy"]
     assert "covers.example.test" not in device_response.headers["Content-Security-Policy"]
-    assert seen == [("read", 2, False), ("read", 2, True)]
+    assert seen == [("read", 2, False), ("read", 2, True), ("read", 2, True)]
 
 
 def test_zlibrary_settings_admin_csrf_and_encrypted_session(app_data, monkeypatch):

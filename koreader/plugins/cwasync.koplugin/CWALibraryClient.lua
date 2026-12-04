@@ -133,8 +133,48 @@ function Client.catalogDetails(config, book_id)
 end
 
 function Client.searchZLibrary(config, query, page)
-    local path = "/kosync/catalog/zlibrary?q=" .. url.escape(query) .. "&page=" .. page
+    local path = "/kosync/catalog/zlibrary?covers=1&q=" .. url.escape(query) .. "&page=" .. page
     return requestJson(config, path, 512 * 1024)
+end
+
+function Client.externalCover(address)
+    local parsed = type(address) == "string" and #address <= 2048 and url.parse(address)
+    if not parsed or parsed.scheme ~= "https" or not parsed.host or parsed.userinfo
+            or parsed.port or parsed.query or parsed.fragment or parsed.params
+            or not address:match("^https://[%a%d%.%-]+/[%a%d/%%_.%-]+$")
+            or not parsed.host:match("%.[a-zA-Z][%w%-]+$")
+            or parsed.host:match("%.localhost$") or parsed.host:match("%.local$")
+            or http.PROXY then
+        return
+    end
+    local chunks, bytes, started = {}, 0, os.time()
+    local req = {
+        url = address,
+        redirect = false,
+        cafile = "data/ca-bundle.crt",
+        verify = "peer",
+        headers = { accept = "image/jpeg,image/png,image/webp", ["accept-encoding"] = "identity" },
+        sink = function(chunk)
+            if chunk then
+                bytes = bytes + #chunk
+                if bytes > 512 * 1024 or os.time() - started > 6 then return nil, "cover limit" end
+                chunks[#chunks + 1] = chunk
+            end
+            return 1
+        end,
+    }
+    socketutil:set_timeout(2, 5)
+    local ok, result, status = pcall(function()
+        req.create = secureSocket(req)
+        return http.request(req)
+    end)
+    socketutil:reset_timeout()
+    if not ok or not result or tonumber(status) ~= 200 then return end
+    local data = table.concat(chunks)
+    if data:sub(1, 3) == "\255\216\255" or data:sub(1, 8) == "\137PNG\r\n\26\n"
+            or (data:sub(1, 4) == "RIFF" and data:sub(9, 12) == "WEBP") then
+        return data
+    end
 end
 
 function Client.fetch(config)

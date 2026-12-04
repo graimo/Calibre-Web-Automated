@@ -251,9 +251,13 @@ local function removeBooks(settings, account, available, candidates)
     return removed, errors
 end
 
+function Library.tbrShelf(settings)
+    return settings.library_tbr_shelf or DEFAULT_TBR_SHELF
+end
+
 local function desiredCollections(settings, books, account, run)
     local wanted = {}
-    local tbr_shelf = settings.library_tbr_shelf or DEFAULT_TBR_SHELF
+    local tbr_shelf = Library.tbrShelf(settings)
     local all_shelves = settings.library_all_shelves
     local function add(name, path)
         wanted[name] = wanted[name] or {}
@@ -569,7 +573,7 @@ function Library.menu(plugin)
                 end,
             },
             {
-                text_func = function() return T(_("To Be Read shelf: %1"), settings.library_tbr_shelf or DEFAULT_TBR_SHELF) end,
+                text_func = function() return T(_("To Be Read shelf: %1"), Library.tbrShelf(settings)) end,
                 keep_menu_open = true,
                 callback = function(menu)
                     editSetting(plugin, menu, "library_tbr_shelf", _("CWA shelf for To Be Read"), DEFAULT_TBR_SHELF, function(value)

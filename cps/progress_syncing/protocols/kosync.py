@@ -907,7 +907,10 @@ def search_zlibrary():
     if not user or user.role_anonymous():
         return create_sync_response({"error": ERROR_UNAUTHORIZED_USER, "message": "Unauthorized"}, 401)
     try:
-        response = jsonify(zlibrary_catalog.search(request.args.get("q", ""), request.args.get("page", 1, type=int)))
+        response = jsonify(zlibrary_catalog.search(
+            request.args.get("q", ""), request.args.get("page", 1, type=int),
+            include_covers=request.args.get("covers") == "1",
+        ))
     except zlibrary_catalog.CatalogError as error:
         return create_sync_response({"error": error.code}, error.status)
     response.headers["Cache-Control"] = "private, no-store"

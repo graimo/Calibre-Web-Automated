@@ -28,7 +28,7 @@ end
 local CWASync = WidgetContainer:extend{
     name = "cwasync",
     title = _("Login to CWA Server"),
-    version = "1.3.0",  -- Plugin version
+    version = "1.4.0",  -- Plugin version
 
     push_timestamp = nil,
     pull_timestamp = nil,
@@ -105,6 +105,18 @@ function CWASync:init()
         title = _("Open CWA catalog"),
         general = true,
     })
+    Dispatcher:registerAction("cwasync_collections", {
+        category = "none",
+        event = "CWASyncCollections",
+        title = _("Open CWA collections"),
+        general = true,
+    })
+    Dispatcher:registerAction("cwasync_search_zlibrary", {
+        category = "none",
+        event = "CWASyncSearchZLibrary",
+        title = _("Search Z-Library"),
+        general = true,
+    })
     Dispatcher:registerAction("cwasync_book_passages", {
         category = "none",
         event = "CWASyncBookPassages",
@@ -118,6 +130,7 @@ function CWASync:init()
         reader = true,
     })
     self.ui.menu:registerToMainMenu(self)
+    CWACatalog.installSearch(self)
     UIManager:scheduleIn(3, function() CWANotebook.sync(self, false) end)
 end
 
@@ -426,6 +439,10 @@ If set to 0, updating progress based on page turns will be disabled.]]),
             {
                 text = _("Browse CWA catalog"),
                 callback = function() CWACatalog.show(self) end,
+            },
+            {
+                text = _("CWA collections"),
+                callback = function() CWACatalog.showCollections(self) end,
             },
             CWALibrary.menu(self),
             CWANotebook.menu(self),
@@ -1026,6 +1043,14 @@ function CWASync:onCWASyncOpenCatalog()
     CWACatalog.show(self)
 end
 
+function CWASync:onCWASyncCollections()
+    CWACatalog.showCollections(self)
+end
+
+function CWASync:onCWASyncSearchZLibrary()
+    CWACatalog.searchZLibrary(self)
+end
+
 function CWASync:onCWASyncBookPassages()
     CWANotebook.showPassages(self)
 end
@@ -1074,6 +1099,10 @@ end
 
 function CWASync:onCloseWidget()
     self.closed = true
+    if self.restore_file_search then
+        self.restore_file_search()
+        self.restore_file_search = nil
+    end
     CWANotebook.close(self)
     UIManager:unschedule(self.periodic_push_task)
     self.periodic_push_task = nil
