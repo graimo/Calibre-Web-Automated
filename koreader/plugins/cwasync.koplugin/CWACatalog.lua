@@ -1351,6 +1351,10 @@ function Catalog.cachedBooks(plugin)
     return catalog and catalog.books or {}
 end
 
+function Catalog.isConfigured(plugin)
+    return configuration(plugin) ~= nil
+end
+
 function Catalog.homeSection(plugin, name)
     local test
     if name == "reading" then

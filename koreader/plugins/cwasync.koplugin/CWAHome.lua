@@ -22,11 +22,13 @@ local UIManager = require("ui/uimanager")
 local Vertical = require("ui/widget/verticalgroup")
 local VerticalSpan = require("ui/widget/verticalspan")
 local Widget = require("ui/widget/widget")
+local util = require("util")
 local _ = require("gettext")
 
 local Home = {}
 local ID = "cwa_library_home"
-local ENABLED = "simpleui_hs_" .. ID .. "_enabled"
+local HOME_PREFIX = "simpleui_hs_"
+local ENABLED = HOME_PREFIX .. ID .. "_enabled"
 local screen = Device.screen
 local s = function(px) return screen:scaleBySize(px) end
 local Cover = Input:extend{}
@@ -102,6 +104,57 @@ end
 
 local function showStats()
     require("screens/sui_stats_windows").showReadingInsightsWindow()
+end
+
+local function saveHomeMode(settings)
+    G_reader_settings:saveSetting("cwasync", settings)
+    G_reader_settings:flush()
+    local home = package.loaded["screens/sui_homescreen"]
+    if home then home.rebuildLayout() end
+end
+
+local function activateHome(plugin, manual)
+    local settings, registry = plugin.settings, plugin.cwa_home_registry
+    local store = require("infra/sui_store")
+    local config = require("infra/sui_config")
+    local layout = require("infra/sui_layout")
+    local previous = layout.load()
+    local next_layout = util.tableDeepCopy(previous)
+    local book_modules = {}
+    if #next_layout.pages == 0 then next_layout.pages[1] = { id = 1, modules = {} } end
+    for _, page in ipairs(next_layout.pages) do
+        local modules = {}
+        for _, entry in ipairs(page.modules) do
+            local id = layout.entryId(entry)
+            if id ~= ID and registry.getCategory(id) == "books" then
+                local module = registry.get(id)
+                if module and module.enabled_key then
+                    local key = HOME_PREFIX .. module.enabled_key
+                    book_modules[key] = { enabled = store:readSetting(key) }
+                end
+            elseif id ~= ID then
+                modules[#modules + 1] = entry
+            end
+        end
+        page.modules = modules
+    end
+    table.insert(next_layout.pages[1].modules, 1, ID)
+    settings.cwa_home_previous_layout = {
+        layout = previous, enabled = store:readSetting(ENABLED),
+        start_with = G_reader_settings:readSetting("start_with"),
+        close_target = config.getBookCloseTarget(),
+        changed_navigation = manual,
+        book_modules = book_modules,
+    }
+    for key in pairs(book_modules) do store:setNoFlush(key, false) end
+    store:setNoFlush(ENABLED, true)
+    store:saveSetting("simpleui_layout", next_layout)
+    if manual then
+        config.setStartWithHomescreen(true)
+        config.setBookCloseTarget(config.BOOK_CLOSE_TARGET.HOMESCREEN)
+    end
+    settings.cwa_home_active = true
+    saveHomeMode(settings)
 end
 
 function Home.register(plugin)
@@ -260,7 +313,12 @@ function Home.register(plugin)
     end
 
     registry.register(module)
-    if plugin.settings.cwa_home_active then refreshOpen() end
+    if plugin.settings.cwa_home_active then
+        refreshOpen()
+    elseif plugin.settings.cwa_home_active == nil and Catalog.isConfigured(plugin)
+            and G_reader_settings:readSetting("start_with") == "homescreen_simpleui" then
+        activateHome(plugin, false)
+    end
 end
 
 function Home.toggle(plugin)
@@ -268,42 +326,25 @@ function Home.toggle(plugin)
     if not plugin.cwa_home_registry then
         return Notification:notify(_("Open SimpleUI before setting the CWA Home."))
     end
-    local store = require("infra/sui_store")
-    local config = require("infra/sui_config")
     local settings = plugin.settings
-    local function persist()
-        G_reader_settings:saveSetting("cwasync", settings)
-        G_reader_settings:flush()
-        local home = package.loaded["screens/sui_homescreen"]
-        if home then home.rebuildLayout() end
-    end
     if settings.cwa_home_active then
         local previous = settings.cwa_home_previous_layout or {}
+        local store = require("infra/sui_store")
+        for key, saved in pairs(previous.book_modules or {}) do store:setNoFlush(key, saved.enabled) end
+        store:setNoFlush(ENABLED, previous.enabled)
         store:saveSetting("simpleui_layout", previous.layout)
-        store:saveSetting(ENABLED, previous.enabled)
-        G_reader_settings:saveSetting("start_with", previous.start_with)
-        config.setBookCloseTarget(previous.close_target)
-        settings.cwa_home_active, settings.cwa_home_previous_layout = nil, nil
-        persist()
+        if previous.changed_navigation ~= false then
+            G_reader_settings:saveSetting("start_with", previous.start_with)
+            require("infra/sui_config").setBookCloseTarget(previous.close_target)
+        end
+        settings.cwa_home_active, settings.cwa_home_previous_layout = false, nil
+        saveHomeMode(settings)
         return
     end
     UIManager:show(ConfirmBox:new{
         text = _("Use the CWA library as the SimpleUI Home? You can restore your previous layout here."),
         ok_text = _("Use CWA Home"),
-        ok_callback = function()
-            local layout = require("infra/sui_layout")
-            settings.cwa_home_previous_layout = {
-                layout = layout.load(), enabled = store:readSetting(ENABLED),
-                start_with = G_reader_settings:readSetting("start_with"),
-                close_target = config.getBookCloseTarget(),
-            }
-            store:saveSetting(ENABLED, true)
-            store:saveSetting("simpleui_layout", { pages = {{ id = 1, modules = { ID } }} })
-            config.setStartWithHomescreen(true)
-            config.setBookCloseTarget(config.BOOK_CLOSE_TARGET.HOMESCREEN)
-            settings.cwa_home_active = true
-            persist()
-        end,
+        ok_callback = function() activateHome(plugin, true) end,
     })
 end
 
