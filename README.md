@@ -503,7 +503,11 @@ CWA now includes built-in KOReader syncing functionality, allowing you to sync y
 
 In KOReader, choose **CWA Progress Sync → Browse CWA catalog** to view your library before downloading. Dimmed rows marked **Not downloaded** open a book preview. Choose **Download** to transfer just that EPUB. The previously fetched catalog and book previews are available offline. Refresh the catalog to pick up changes from CWA.
 
-Tap the magnifying glass in the KOReader file browser or the SimpleUI library and choose **Search Z-Library**, **CWA collections**, or the usual **Search files**. With an updated CWA server, Z-Library results show covers when available, alongside edition information. Use the results menu to switch to the compact list. Tap a book for the full synopsis and edition details.
+Tap the magnifying glass in the KOReader file browser or the SimpleUI library and choose **Search my library**. Results combine books on the Kindle with the CWA catalog. Tap **Not downloaded** to start a background transfer. The result shows its progress and becomes **On Kindle** when the book is ready to open. Hold a result from CWA to preview it, mark it read or unread, or add it to and remove it from existing CWA shelves while connected. Offline search uses the last saved CWA catalog and the books on the Kindle.
+
+For books downloaded by CWA Sync, the read tag is synchronized between CWA and KOReader, including SimpleUI, when the Kindle reconnects, starts KOReader, or syncs the library. Position and annotations have their own sync. Update both CWA and the KOReader plugin for read and shelf edits.
+
+The search menu also includes **Search Z-Library**, **CWA collections**, and **Search files**. With an updated CWA server, Z-Library results show covers when available, alongside edition information. Use the results menu to switch to the compact list. Tap a book for its synopsis and edition details.
 
 **CWA collections** includes **To Be Read**, **Shared with me**, and the shelves found in your cached CWA catalog. Books that still need to be downloaded are dimmed. Open **Downloaded collection** to see the corresponding native KOReader collection, including books you added by hand. In SimpleUI, use **Settings → Home Screen → Edit Home Screen Layout** to add **To Be Read** and **Collections** directly to Home. You can also add **Open CWA collections** as a **Custom Quick Action → Dispatcher Action**.
 

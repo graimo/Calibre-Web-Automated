@@ -329,7 +329,7 @@ def enrich_response_with_book_info(response_data: Dict[str, Any], document_check
     return response_data, book_id, book_format, book_title, checksum_version
 
 
-def update_book_read_status(user, book_id: int, percentage: float) -> None:
+def update_book_read_status(user, book_id: int, percentage: float, managed=False) -> None:
     """
     Update the user's ReadBook status based on reading progress percentage.
 
@@ -356,7 +356,7 @@ def update_book_read_status(user, book_id: int, percentage: float) -> None:
         Caller is responsible for committing the session.
     """
     # Determine the new read status based on percentage
-    if percentage >= 99.0:
+    if percentage >= 99.0 and not managed:
         new_status = ub.ReadBook.STATUS_FINISHED
     elif percentage > 0:
         new_status = ub.ReadBook.STATUS_IN_PROGRESS
@@ -377,6 +377,10 @@ def update_book_read_status(user, book_id: int, percentage: float) -> None:
     if book_read:
         # Update existing record
         old_status = book_read.read_status
+        if managed and (old_status == ub.ReadBook.STATUS_FINISHED
+                        or (old_status == ub.ReadBook.STATUS_IN_PROGRESS and percentage == 0)):
+            # Position updates for managed copies must preserve explicit completion.
+            new_status = old_status
         log.debug(f"Found existing ReadBook: old_status={old_status}, new_status={new_status}")
 
         # Increment times_started_reading when transitioning to IN_PROGRESS
@@ -752,7 +756,7 @@ def update_progress():
         # This is done AFTER kosync_progress is committed, so sync location is always safe
         if book_id:
             try:
-                update_book_read_status(user, book_id, percentage_float)
+                update_book_read_status(user, book_id, percentage_float, managed=data.get("status_managed") is True)
                 ub.session.commit()
                 log.info(f"Updated ReadBook status: user={user.id}, book={book_id} "
                         f"({book_title}), status based on {percentage_float:.1f}%")
@@ -874,6 +878,74 @@ def sync_reading_notebook():
         log.warning("Could not access the reading notebook database")
         return create_sync_response({"error": ERROR_INTERNAL, "message": "Could not access notebook"}, 500)
 
+    response = jsonify(result)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+@kosync.put("/kosync/library/finished")
+@csrf.exempt
+def sync_catalog_finished():
+    from ... import library_feed
+
+    blocked = _require_kosync_enabled()
+    if blocked:
+        return blocked
+    user = authenticate_user()
+    if not user or user.role_anonymous():
+        return create_sync_response({"error": ERROR_UNAUTHORIZED_USER, "message": "Unauthorized"}, 401)
+    g.flask_httpauth_user = user
+    if request.content_length is None or request.content_length > 32 * 1024:
+        return create_sync_response({"error": ERROR_INVALID_FIELDS, "message": "Invalid body size"}, 413)
+    try:
+        changes = request.get_json(silent=True)
+        if not isinstance(changes, dict):
+            raise ValueError("Invalid body")
+        result = library_feed.sync_finished(user, changes.get("books"))
+    except (ValueError, RecursionError):
+        return create_sync_response({"error": ERROR_INVALID_FIELDS, "message": "Invalid status changes"}, 400)
+    except SQLAlchemyError:
+        ub.session.rollback()
+        log.warning("Could not save CWA library reading status")
+        return create_sync_response({"error": ERROR_INTERNAL, "message": "Could not save reading status"}, 500)
+    response = jsonify({"version": 1, "books": result})
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+@kosync.route("/kosync/library/<int:book_id>/shelves", methods=["GET", "PUT"])
+@csrf.exempt
+def edit_catalog_shelves(book_id):
+    from ... import library_feed
+
+    blocked = _require_kosync_enabled()
+    if blocked:
+        return blocked
+    user = authenticate_user()
+    if not user or user.role_anonymous():
+        return create_sync_response({"error": ERROR_UNAUTHORIZED_USER, "message": "Unauthorized"}, 401)
+    g.flask_httpauth_user = user
+    try:
+        change = uuid = None
+        if request.method == "PUT":
+            if request.content_length is None or request.content_length > 2048:
+                return create_sync_response({"error": ERROR_INVALID_FIELDS, "message": "Invalid body size"}, 413)
+            data = request.get_json(silent=True)
+            if (not isinstance(data, dict) or type(data.get("id")) is not int or not 0 < data["id"] < 2**63
+                    or type(data.get("included")) is not bool or not isinstance(data.get("uuid"), str)):
+                raise ValueError("Invalid shelf membership")
+            uuid, change = data["uuid"], (data["id"], data["included"])
+        result = library_feed.catalog_shelves(user, book_id, uuid, change)
+    except (ValueError, RecursionError):
+        return create_sync_response({"error": ERROR_INVALID_FIELDS, "message": "Invalid shelf membership"}, 400)
+    except PermissionError:
+        return create_sync_response({"error": ERROR_INVALID_FIELDS, "message": "Shelf is unavailable"}, 403)
+    except SQLAlchemyError:
+        ub.session.rollback()
+        log.warning("Could not access CWA library shelves")
+        return create_sync_response({"error": ERROR_INTERNAL, "message": "Could not access shelves"}, 500)
+    if result is None:
+        return create_sync_response({"error": ERROR_INVALID_FIELDS, "message": "Book not found"}, 404)
     response = jsonify(result)
     response.headers["Cache-Control"] = "private, no-store"
     return response

@@ -28,7 +28,7 @@ end
 local CWASync = WidgetContainer:extend{
     name = "cwasync",
     title = _("Login to CWA Server"),
-    version = "1.4.0",  -- Plugin version
+    version = "1.5.0",  -- Plugin version
 
     push_timestamp = nil,
     pull_timestamp = nil,
@@ -131,7 +131,11 @@ function CWASync:init()
     })
     self.ui.menu:registerToMainMenu(self)
     CWACatalog.installSearch(self)
-    UIManager:scheduleIn(3, function() CWANotebook.sync(self, false) end)
+    CWALibrary.watchStatus(self)
+    UIManager:scheduleIn(3, function()
+        CWALibrary.syncStatus(self)
+        CWANotebook.sync(self, false)
+    end)
 end
 
 function CWASync:getSyncPeriod()
@@ -744,7 +748,8 @@ function CWASync:updateProgress(ensure_networking, interactive, on_suspend)
                     showSyncError()
                 end
             end
-        end)
+        end,
+        CWALibrary.isManaged(self, self.ui.document and self.ui.document.file) or nil)
     if not ok then
         if interactive then showSyncError() end
         if err then logger.dbg("err:", err) end
@@ -1069,6 +1074,7 @@ function CWASync:onResume()
     end
     UIManager:nextTick(function()
         CWALibrary.sync(self, false)
+        CWALibrary.syncStatus(self)
         CWANotebook.sync(self, false)
     end)
 end
@@ -1079,6 +1085,7 @@ function CWASync:onNetworkConnected()
     end
     UIManager:nextTick(function()
         CWALibrary.sync(self, false)
+        CWALibrary.syncStatus(self, true)
         CWANotebook.sync(self, false, false, true)
     end)
 end
@@ -1099,6 +1106,7 @@ end
 
 function CWASync:onCloseWidget()
     self.closed = true
+    CWALibrary.stopWatchingStatus(self)
     if self.restore_file_search then
         self.restore_file_search()
         self.restore_file_search = nil

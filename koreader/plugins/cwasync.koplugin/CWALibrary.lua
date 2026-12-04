@@ -25,7 +25,7 @@ local UI_WORK_SLICE = time.ms(25)
 local STAGING_NAME = "/.cwasync-downloads"
 
 -- Keep the attempt interval across Reader and File Manager instance changes.
-local last_attempt, running, confirming
+local last_attempt, running, confirming, status_run, last_status_attempt
 local hash_overrides = {}
 
 local function fileExists(path)
@@ -124,6 +124,182 @@ local function activeReader(path)
     if path and file and (ffiutil.realpath(file) or file) == path then return reader end
 end
 
+local function accountFor(settings)
+    local server = Client.serverAddress(settings.server)
+    if not server or not settings.username or not settings.password then return end
+    local key = md5(server .. "\n" .. settings.username)
+    return (settings.library_accounts or {})[key], key,
+        { server = server, username = settings.username, password = settings.password }
+end
+
+local function linkedRecord(account, book)
+    local record = account and account.books[tostring(book.id)]
+    if record and record.uuid == book.uuid and not record.removed and fileExists(record.path) then
+        return record
+    end
+end
+
+function Library.isManaged(plugin, path)
+    local account = accountFor(plugin.settings)
+    path = path and (ffiutil.realpath(path) or path)
+    for _, record in pairs(account and account.books or {}) do
+        if path == record.path and not record.removed and fileExists(path) then return true end
+    end
+    return false
+end
+
+local function statusSidecar(path)
+    local reader = activeReader(path)
+    return reader and reader.doc_settings or (DocSettings:hasSidecarFile(path) and DocSettings:open(path))
+end
+
+local function isFinished(sidecar)
+    local summary = sidecar and sidecar:readSetting("summary")
+    return type(summary) == "table" and summary.status == "complete"
+end
+
+local status_revision = 0
+local function applyFinished(path, finished, sidecar)
+    if isFinished(sidecar) == finished then return true end
+    sidecar = sidecar or DocSettings:open(path)
+    local previous = sidecar:readSetting("summary")
+    local summary = {}
+    for key, value in pairs(type(previous) == "table" and previous or {}) do summary[key] = value end
+    summary.status = finished and "complete" or "reading"
+    summary.modified = os.date("%Y-%m-%d")
+    sidecar:saveSetting("summary", summary)
+    if not sidecar:flush(nil, true) then
+        sidecar:saveSetting("summary", previous)
+        return false
+    end
+    require("ui/widget/booklist").setBookInfoCache(path, sidecar)
+    local stats = package.loaded["modules/module_stats_provider"]
+    if stats and stats.bookChanged then
+        local ok, err = pcall(stats.bookChanged, path, { doc_settings = sidecar, status_changed = true })
+        if not ok then logger.warn("CWASync: could not refresh SimpleUI book status:", err) end
+    end
+    return true, true
+end
+
+function Library.setFinishedLocal(plugin, book, finished)
+    local record = linkedRecord(accountFor(plugin.settings), book)
+    if not record then return true end
+    status_revision = status_revision + 1
+    local ok, changed = applyFinished(record.path, finished, statusSidecar(record.path))
+    if ok then
+        record.finished = finished
+        save(plugin.settings)
+        if changed then refreshFileManager() end
+    end
+    return ok
+end
+
+local function reconcileFinished(plugin, config, account, books, run)
+    local changes, snapshots, dirty, updated = {}, {}
+    local revision = run.status_revision
+    local function stillCurrent()
+        return not run.cancelled and revision == status_revision and accountFor(plugin.settings) == account
+    end
+    local function settled(record, finished, sidecar)
+        local ok, changed = applyFinished(record.path, finished, sidecar)
+        if ok and record.finished ~= finished then
+            record.finished, dirty = finished, true
+        end
+        updated = updated or changed
+    end
+    local function push()
+        if #changes == 0 then return end
+        local completed, result, err = runTransfer(run, function() return Client.syncFinished(config, changes) end)
+        if not stillCurrent() then return end
+        if completed and type(result) == "table" and type(result.books) == "table" then
+            for _, state in ipairs(result.books) do
+                local record = snapshots[state.id]
+                if record and record.uuid == state.uuid and type(state.finished) == "boolean"
+                        and account.books[tostring(state.id)] == record and fileExists(record.path) then
+                    local sidecar = statusSidecar(record.path)
+                    if isFinished(sidecar) == state.finished then settled(record, state.finished, sidecar) end
+                end
+            end
+        elseif completed then
+            logger.dbg("CWASync: could not publish finished flags:", err)
+        else
+            run.cancelled = true
+        end
+        changes, snapshots = {}, {}
+    end
+    for _, book in ipairs(books) do
+        if not stillCurrent() then break end
+        local record = linkedRecord(account, book)
+        if record and (book.read_status == "finished" or book.read_status == "unread"
+                or book.read_status == "in_progress") then
+            local sidecar = statusSidecar(record.path)
+            local local_finished, remote = isFinished(sidecar), book.read_status == "finished"
+            if local_finished == remote or (record.finished == nil and remote) or local_finished == record.finished then
+                settled(record, remote, sidecar)
+            else
+                changes[#changes + 1] = { id = book.id, uuid = book.uuid, finished = local_finished, expected = remote }
+                snapshots[book.id] = record
+                if #changes == 100 then push() end
+            end
+        end
+        yieldToInput(run)
+    end
+    if stillCurrent() then push() end
+    if dirty then save(plugin.settings) end
+    return updated
+end
+
+function Library.syncStatus(plugin, force)
+    if plugin.closed or status_run or running or not NetworkMgr:isConnected() then return end
+    local account, _, config = accountFor(plugin.settings)
+    if not account or not next(account.books) then return end
+    local now = UIManager:getTime()
+    if not force and last_status_attempt and now - last_status_attempt < time.s(60) then return end
+    last_status_attempt = now
+    status_run = { last_yield = time.now(), status_revision = status_revision }
+    Trapper:wrap(function()
+        local ok, updated = xpcall(function()
+            local completed, body = runTransfer(status_run, function() return Client.fetch(config) end)
+            local books = completed and body and Client.decodeFeed(body)
+            if books and not plugin.closed then return reconcileFinished(plugin, config, account, books, status_run) end
+        end, debug.traceback)
+        status_run = nil
+        if not ok then
+            logger.warn("CWASync: could not sync finished flags:", updated)
+        elseif updated then
+            refreshFileManager()
+        end
+    end)
+end
+
+local status_plugin, status_task
+function Library.watchStatus(plugin)
+    status_plugin = plugin
+    if status_task then return end
+    status_task = function()
+        if not status_plugin or not NetworkMgr:isConnected() then return end
+        if status_run or running then
+            UIManager:scheduleIn(2, status_task)
+        else
+            Library.syncStatus(status_plugin, true)
+        end
+    end
+    local BookList = require("ui/widget/booklist")
+    local setProperty = BookList.setBookInfoCacheProperty
+    function BookList.setBookInfoCacheProperty(file, key, value)
+        setProperty(file, key, value)
+        if key == "status" and status_plugin and not status_plugin.closed
+                and Library.isManaged(status_plugin, file) then
+            UIManager:unschedule(status_task)
+            UIManager:scheduleIn(1, status_task)
+        end
+    end
+end
+
+function Library.stopWatchingStatus(plugin)
+    if status_plugin == plugin then status_plugin = nil end
+end
+
 local function hashDirectory(checksum)
     return DocSettings.getSidecarStorage("hash") .. "/" .. checksum:sub(1, 2) .. "/" .. checksum .. ".sdr"
 end
@@ -202,7 +378,10 @@ local function promote(plugin, account, book, path, staged, download, prior_chec
     if replacement and not copyHashSidecar(prior_checksum or (account.books[tostring(book.id)] or {}).checksum, checksum) then
         return nil, "unable to preserve the hash sidecar"
     end
-    local record = { path = path, uuid = book.uuid, checksum = checksum, size = download.size, downloaded_at = os.time() }
+    local old = account.books[tostring(book.id)]
+    local record = { path = path, uuid = book.uuid, checksum = checksum, size = download.size,
+        downloaded_at = os.time() }
+    if old and old.uuid == book.uuid then record.finished = old.finished end
     account.pending = { id = tostring(book.id), staged = staged, record = record, replacement = replacement }
     save(plugin.settings)
     local ok, err = os.rename(staged, path)
@@ -281,6 +460,18 @@ local function desiredCollections(settings, books, account, run)
     return wanted
 end
 
+function Library.refreshBookCollections(plugin, book)
+    local account, key = accountFor(plugin.settings)
+    local record = linkedRecord(account, book)
+    if not record then return end
+    Trapper:wrap(function()
+        local run = { last_yield = time.now() }
+        Collections.sync(key, desiredCollections(plugin.settings, { book }, account, run), function()
+            yieldToInput(run)
+        end, record.path)
+    end)
+end
+
 local function runSync(plugin, config, run, summary, requested)
     local settings = plugin.settings
     local account_key = md5(config.server .. "\n" .. config.username)
@@ -355,9 +546,11 @@ local function runSync(plugin, config, run, summary, requested)
                 return _("Could not create the CWA download folder.")
             end
             local staged = staging .. temp_name
+            run.staged, run.expected = staged, format.size
             local finished, download, err = runTransfer(run, function()
                 return Client.download(config, format, staged)
             end)
+            run.staged, run.expected = nil, nil
             if not finished then
                 run.cancelled = true
                 break
@@ -384,6 +577,9 @@ local function runSync(plugin, config, run, summary, requested)
         end
     end
     run.finalizing = true
+    if not run.cancelled and not status_run then
+        summary.status_changed = reconcileFinished(plugin, config, account, requested and queue or books, run)
+    end
     Collections.sync(account_key, desiredCollections(settings, books, account, run), function()
         yieldToInput(run)
     end)
@@ -426,15 +622,18 @@ local function progressText(run)
 end
 
 function Library.localPath(plugin, book)
-    local settings = plugin.settings
-    local server = Client.serverAddress(settings.server)
-    if not server or not settings.username or not settings.password then return end
-    local account_key = md5(server .. "\n" .. settings.username)
-    local account = (settings.library_accounts or {})[account_key]
-    local record = account and account.books[tostring(book.id)]
-    if record and record.uuid == book.uuid and not record.removed and fileExists(record.path) then
-        return record.path
+    local record = linkedRecord(accountFor(plugin.settings), book)
+    return record and record.path
+end
+
+function Library.downloadProgress(book)
+    local run = running
+    if not run or not run.requested or run.requested.uuid ~= book.uuid then return end
+    local bytes = run.staged and lfs.attributes(run.staged, "size")
+    if bytes and type(run.expected) == "number" and run.expected > 0 then
+        return true, math.min(99, math.floor(bytes * 100 / run.expected))
     end
+    return true
 end
 
 function Library.sync(plugin, interactive, requested, callback)
@@ -469,7 +668,7 @@ function Library.sync(plugin, interactive, requested, callback)
         directory = settings.library_directory or DEFAULT_DIRECTORY,
     }
     if not requested then last_attempt = now end
-    local run = { last_yield = time.now() }
+    local run = { last_yield = time.now(), status_revision = status_revision, requested = requested }
     running = run
     if requested then
         notify(T(_("Downloading %1 in the background."), requested.title))
@@ -487,7 +686,7 @@ function Library.sync(plugin, interactive, requested, callback)
             message = _("Could not finish syncing the CWA library.")
         end
         local function done()
-            if summary.new + summary.updated + summary.removed > 0 then refreshFileManager() end
+            if summary.new + summary.updated + summary.removed > 0 or summary.status_changed then refreshFileManager() end
             if requested then
                 if run.cancelled then
                     notify(_("Download cancelled."))

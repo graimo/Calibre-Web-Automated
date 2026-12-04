@@ -4,10 +4,15 @@
 # See CONTRIBUTORS for full list of authors.
 
 from datetime import datetime, timezone, timedelta
+from importlib import import_module
 from types import SimpleNamespace
 
 import pytest
+from flask import Flask, g, request
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
 
+from cps import calibre_db, db, ub
 from cps.library_feed import group_checksums, iso_utc, serialize_book
 from cps.owner_library import diff_owner_ids
 
@@ -42,6 +47,85 @@ def _ctx(**overrides):
 
 def _url(book_id, fmt):
     return f"/opds/download/{book_id}/{fmt.lower()}/"
+
+
+@pytest.fixture
+def catalog_api(monkeypatch):
+    protocol = import_module("cps.progress_syncing.protocols.kosync")
+    app_engine = create_engine("sqlite://")
+    books_engine = create_engine("sqlite://")
+    ub.Base.metadata.create_all(app_engine)
+    db.Books.__table__.create(books_engine)
+    with Session(app_engine) as state, Session(books_engine) as books:
+        books.execute(db.Books.__table__.insert(), [
+            {"id": 7, "uuid": "uuid-7", "title": "Shared"},
+            {"id": 9, "uuid": "uuid-9", "title": "Private"},
+        ])
+        books.commit()
+        user_one = ub.User(id=1, name="owner", email="owner@example.test", password="unused")
+        user_two = ub.User(id=2, name="reader", email="reader@example.test", password="unused")
+        state.add_all([user_one, user_two, ub.Shelf(id=12, name="Da leggere", user_id=1),
+                       ub.Shelf(id=13, name="Favorites", user_id=2)])
+        state.commit()
+        app = Flask(__name__)
+        app.register_blueprint(protocol.kosync)
+        monkeypatch.setattr(ub, "session", state, raising=False)
+        monkeypatch.setattr(calibre_db, "session", books)
+        monkeypatch.setattr(calibre_db, "ensure_session", lambda: None)
+        monkeypatch.setattr(calibre_db, "common_filters", lambda _archived=False: db.Books.id.in_(
+            [7, 9] if g.flask_httpauth_user.id == 1 else [7]
+        ))
+        monkeypatch.setattr(protocol, "_require_kosync_enabled", lambda: None)
+        monkeypatch.setattr(protocol, "authenticate_user", lambda: state.get(
+            ub.User, request.headers.get("X-Test-Account", type=int)
+        ) if "X-Test-Account" in request.headers else None)
+        yield app.test_client(), state, protocol
+    books_engine.dispose()
+    app_engine.dispose()
+
+
+def test_finished_status_is_private_and_separate_from_position(catalog_api):
+    client, state, protocol = catalog_api
+    path = "/kosync/library/finished"
+    owner, recipient = {"X-Test-Account": "1"}, {"X-Test-Account": "2"}
+    finish = {"id": 7, "uuid": "uuid-7", "expected": False, "finished": True}
+    assert client.put(path, json={"books": [finish]}).status_code == 401
+    assert client.put(path, headers=owner, json={"books": [finish, finish]}).status_code == 400
+    assert client.put(path, headers=recipient, json={"books": [
+        dict(finish, id=9, uuid="uuid-9"), dict(finish, uuid="old-uuid"),
+    ]}).json["books"] == []
+    assert client.put(path, headers=owner, json={"books": [finish]}).json["books"][0]["finished"] is True
+    assert client.put(path, headers=recipient, json={"books": [
+        dict(finish, expected=True, finished=False),
+    ]}).json["books"][0]["finished"] is False
+    assert client.put(path, headers=owner, json={"books": [
+        dict(finish, expected=False, finished=False),
+    ]}).json["books"][0]["finished"] is True
+    user = state.get(ub.User, 1)
+    protocol.update_book_read_status(user, 7, 42, managed=True)
+    assert state.query(ub.ReadBook).one().read_status == ub.ReadBook.STATUS_FINISHED
+    assert client.put(path, headers=owner, json={"books": [
+        dict(finish, expected=True, finished=False),
+    ]}).json["books"][0]["finished"] is False
+    protocol.update_book_read_status(user, 7, 99, managed=True)
+    assert state.query(ub.ReadBook).one().read_status == ub.ReadBook.STATUS_IN_PROGRESS
+
+
+def test_shelf_edits_are_private_idempotent_and_bound_to_the_book(catalog_api):
+    client, state, _ = catalog_api
+    owner, recipient = {"X-Test-Account": "1"}, {"X-Test-Account": "2"}
+    path = "/kosync/library/7/shelves"
+    add = {"id": 12, "uuid": "uuid-7", "included": True}
+    assert client.get("/kosync/library/9/shelves", headers=recipient).status_code == 404
+    assert client.put(path, headers=recipient, json=add).status_code == 403
+    assert client.put(path, headers=owner, json=dict(add, uuid="old-uuid")).status_code == 404
+    for _ in range(2):
+        response = client.put(path, headers=owner, json=add)
+        assert response.json["shelves"] == [{"id": 12, "name": "Da leggere", "included": True, "editable": True}]
+    assert state.query(ub.BookShelf).count() == 1
+    response = client.put(path, headers=owner, json=dict(add, included=False))
+    assert response.json["shelves"][0]["included"] is False
+    assert state.query(ub.BookShelf).count() == 0
 
 
 class TestIsoUtc:

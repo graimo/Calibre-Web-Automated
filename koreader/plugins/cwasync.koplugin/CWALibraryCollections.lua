@@ -49,13 +49,13 @@ function Collections.hasManualEntry(path)
     return false
 end
 
-function Collections.sync(account, wanted, yield_to_input)
+function Collections.sync(account, wanted, yield_to_input, only_path)
     local updated = {}
     for name, settings in pairs(ReadCollection.coll_settings) do
         local coll = ReadCollection.coll[name]
         local wanted_files = wanted[name] or {}
         for file, owner in pairs(settings.cwasync_entries or {}) do
-            if owner == account then
+            if owner == account and (not only_path or only_path == file) then
                 local item = coll[file]
                 if not item or owned[item] ~= account then
                     settings.cwasync_entries[file] = nil

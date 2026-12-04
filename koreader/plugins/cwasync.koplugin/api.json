@@ -21,7 +21,8 @@
                 "progress",
                 "percentage",
                 "device",
-                "device_id"
+                "device_id",
+                "status_managed"
             ],
             "expected_status" : [200, 202, 401]
         },

@@ -212,3 +212,81 @@ def catalog_details(book_id):
         "languages": [language.lang_code for language in book.languages],
         "publisher": book.publishers[0].name if book.publishers else "",
     }
+
+
+def _visible_book_uuids(ids):
+    from . import calibre_db, db
+
+    calibre_db.ensure_session()
+    return dict(calibre_db.session.query(db.Books.id, db.Books.uuid)
+                .filter(calibre_db.common_filters(), db.Books.id.in_(ids)).all())
+
+
+def sync_finished(user, changes):
+    """Apply confirmed changes to the user's finished flags, independently of position."""
+    from . import ub
+
+    if (not isinstance(changes, list) or not 0 < len(changes) <= 100
+            or any(not isinstance(v, dict) or type(v.get("id")) is not int
+                   or not 0 < v["id"] < 2**63 or not isinstance(v.get("uuid"), str)
+                   or not 0 < len(v["uuid"]) <= 128 or type(v.get("finished")) is not bool
+                   or type(v.get("expected")) is not bool for v in changes)):
+        raise ValueError("Invalid finished flags")
+    ids = {v["id"] for v in changes}
+    if len(ids) != len(changes):
+        raise ValueError("Duplicate book IDs")
+    visible = _visible_book_uuids(ids)
+    records = {row.book_id: row for row in ub.session.query(ub.ReadBook)
+               .filter(ub.ReadBook.user_id == user.id, ub.ReadBook.book_id.in_(visible))}
+    results = []
+    for change in changes:
+        book_id = change["id"]
+        if visible.get(book_id) != change["uuid"]:
+            continue
+        record = records.get(book_id)
+        finished = record is not None and record.read_status == ub.ReadBook.STATUS_FINISHED
+        if finished == change["expected"] and finished != change["finished"]:
+            finished = change["finished"]
+            if record is None:
+                record = ub.ReadBook(user_id=user.id, book_id=book_id)
+                ub.session.add(record)
+            record.read_status = ub.ReadBook.STATUS_FINISHED if finished else ub.ReadBook.STATUS_UNREAD
+        results.append({"id": book_id, "uuid": change["uuid"], "finished": finished})
+    ub.session.commit()
+    return results
+
+
+def catalog_shelves(user, book_id, uuid=None, change=None):
+    """List and edit membership on shelves owned and editable by this account."""
+    from sqlalchemy import func
+    from . import ub
+
+    book_uuid = _visible_book_uuids([book_id]).get(book_id)
+    if book_uuid is None or (uuid is not None and book_uuid != uuid):
+        return None
+    shelves = ub.session.query(ub.Shelf).filter(ub.Shelf.user_id == user.id)
+    memberships = ub.session.query(ub.BookShelf).filter(ub.BookShelf.book_id == book_id)
+    if change is not None:
+        shelf_id, included = change
+        shelf = shelves.filter(ub.Shelf.id == shelf_id).first()
+        if shelf is None or (shelf.is_public and not user.role_edit_shelfs()):
+            raise PermissionError("Shelf is unavailable")
+        links = memberships.filter(ub.BookShelf.shelf == shelf_id)
+        link = links.first()
+        if included and link is None:
+            order = ub.session.query(func.max(ub.BookShelf.order)).filter(ub.BookShelf.shelf == shelf_id).scalar()
+            shelf.books.append(ub.BookShelf(shelf=shelf_id, book_id=book_id, order=(order or 0) + 1))
+        elif not included and link is not None:
+            links.delete(synchronize_session=False)
+        shelf.last_modified = datetime.now(timezone.utc)
+        ub.session.commit()
+    assigned = {row.shelf for row in memberships}
+    return {
+        "version": 1,
+        "uuid": book_uuid,
+        "shelves": [
+            {"id": shelf.id, "name": shelf.name, "included": shelf.id in assigned,
+             "editable": not shelf.is_public or user.role_edit_shelfs()}
+            for shelf in shelves.order_by(ub.Shelf.name)
+        ],
+    }

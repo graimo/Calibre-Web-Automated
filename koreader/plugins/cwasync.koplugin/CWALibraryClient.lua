@@ -132,6 +132,15 @@ function Client.catalogDetails(config, book_id)
     return requestJson(config, "/kosync/library/" .. tostring(book_id), 128 * 1024)
 end
 
+function Client.syncFinished(config, books)
+    return requestJson(config, "/kosync/library/finished", 128 * 1024, Json.encode{ books = books })
+end
+
+function Client.catalogShelves(config, book_id, change)
+    return requestJson(config, "/kosync/library/" .. book_id .. "/shelves", 128 * 1024,
+        change and Json.encode(change))
+end
+
 function Client.searchZLibrary(config, query, page)
     local path = "/kosync/catalog/zlibrary?covers=1&q=" .. url.escape(query) .. "&page=" .. page
     return requestJson(config, path, 512 * 1024)

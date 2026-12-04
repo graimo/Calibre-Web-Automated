@@ -17,7 +17,8 @@ local TextViewer = require("ui/widget/textviewer")
 local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
 local md5 = require("ffi/sha2").md5
-local T = require("ffi/util").template
+local ffiutil = require("ffi/util")
+local T = ffiutil.template
 local util = require("util")
 local _ = require("gettext")
 
@@ -88,6 +89,10 @@ local function menu(title, rows, options)
         if item.callback then item.callback() end
         return true
     end
+    options.onMenuHold = function(_, item)
+        if item.hold then item.hold() end
+        return true
+    end
     local view = Menu:new(options)
     UIManager:show(view)
     return view
@@ -117,7 +122,81 @@ local function openBook(plugin, path)
     end
 end
 
-local function showBook(plugin, book, details, downloaded)
+local function editShelves(plugin, book, changed, previous, change)
+    local config, key = configuration(plugin)
+    if not config or not NetworkMgr:isConnected() then
+        notify(_("Connect to Wi-Fi to edit CWA shelves."))
+        return
+    end
+    background(function() return Client.catalogShelves(config, book.id, change) end, function(result, _error, status)
+        local _config, current_key = configuration(plugin)
+        if plugin.closed or current_key ~= key then return end
+        if type(result) ~= "table" or result.uuid ~= book.uuid or type(result.shelves) ~= "table" then
+            notify(status == 404 and _("This book or the shelf service is unavailable.")
+                or _("Could not update CWA shelves."))
+            return
+        end
+        local rows, names, view = {}, {}
+        for _, shelf in ipairs(result.shelves) do
+            if type(shelf.name) == "string" then
+                if shelf.included then names[#names + 1] = shelf.name end
+                rows[#rows + 1] = {
+                    text = shelf.name,
+                    mandatory = shelf.included and "✓" or nil,
+                    dim = not shelf.editable,
+                    callback = function()
+                        if shelf.editable then
+                            editShelves(plugin, book, changed, view, {
+                                id = shelf.id, uuid = book.uuid, included = not shelf.included,
+                            })
+                        end
+                    end,
+                }
+            end
+        end
+        book.shelves = names
+        storage:flush()
+        if change then
+            Library.refreshBookCollections(plugin, book)
+            if changed then changed() end
+        end
+        if #rows == 0 then rows[1] = { text = _("Create a shelf in CWA to add books to it.") } end
+        if previous and not UIManager:isWidgetShown(previous) then return end
+        if previous then UIManager:close(previous) end
+        view = menu(_("CWA shelves"), rows)
+    end)
+end
+
+local function editFinished(plugin, book, changed)
+    local config, key = configuration(plugin)
+    if not config or not NetworkMgr:isConnected() then
+        notify(_("Connect to Wi-Fi to edit CWA reading status."))
+        return
+    end
+    local was_finished = book.read_status == "finished"
+    background(function()
+        return Client.syncFinished(config, {{
+            id = book.id, uuid = book.uuid, finished = not was_finished, expected = was_finished,
+        }})
+    end, function(result, _error, status)
+        local _config, current_key = configuration(plugin)
+        if plugin.closed or current_key ~= key then return end
+        local state = type(result) == "table" and type(result.books) == "table" and result.books[1]
+        if type(state) ~= "table" or state.uuid ~= book.uuid or type(state.finished) ~= "boolean" then
+            notify(status == 404 and _("This book or the reading status service is unavailable.")
+                or _("Could not update CWA reading status."))
+            return
+        end
+        book.read_status = state.finished and "finished" or "unread"
+        storage:flush()
+        local saved = Library.setFinishedLocal(plugin, book, state.finished)
+        if changed then changed() end
+        notify(not saved and _("Saved in CWA. Could not update the Kindle book yet.")
+            or (state.finished and _("Marked as read in CWA.") or _("Marked as unread in CWA.")))
+    end)
+end
+
+local function showBook(plugin, book, details, changed)
     local path = Library.localPath(plugin, book)
     local edition = format(book)
     local body = {}
@@ -136,6 +215,7 @@ local function showBook(plugin, book, details, downloaded)
     if text(book.shared_by) ~= "" then
         body[#body + 1] = T(_("Shared by: %1"), book.shared_by)
     end
+    if book.read_status == "finished" then body[#body + 1] = _("Read") end
     body[#body + 1] = path and _("On this Kindle") or _("Not downloaded")
     if details and text(details.description) ~= "" then
         body[#body + 1] = "\n" .. details.description
@@ -153,9 +233,17 @@ local function showBook(plugin, book, details, downloaded)
             callback = function()
                 UIManager:close(viewer)
                 Library.sync(plugin, true, book, function()
-                    if not plugin.closed and downloaded then downloaded() end
+                    if not plugin.closed and changed then changed() end
                 end)
             end,
+        }
+    end
+    if NetworkMgr:isConnected() then
+        buttons[2] = {
+            { text = book.read_status == "finished" and _("Mark as unread") or _("Mark as read"),
+                callback = function() UIManager:close(viewer); editFinished(plugin, book, changed) end },
+            { text = _("CWA shelves"),
+                callback = function() UIManager:close(viewer); editShelves(plugin, book, changed) end },
         }
     end
     viewer = TextViewer:new{
@@ -168,12 +256,12 @@ local function showBook(plugin, book, details, downloaded)
     UIManager:show(viewer)
 end
 
-local function detailsFor(plugin, catalog, book, downloaded)
+local function detailsFor(plugin, catalog, book, changed)
     catalog.details = catalog.details or {}
     local previous = catalog.details[book.uuid]
     local config = configuration(plugin)
     if previous or not config or not NetworkMgr:isConnected() then
-        showBook(plugin, book, previous, downloaded)
+        showBook(plugin, book, previous, changed)
         return
     end
     background(function() return Client.catalogDetails(config, book.id) end, function(details)
@@ -185,7 +273,7 @@ local function detailsFor(plugin, catalog, book, downloaded)
         else
             details = nil
         end
-        showBook(plugin, book, details, downloaded)
+        showBook(plugin, book, details, changed)
     end)
 end
 
@@ -383,14 +471,18 @@ function Catalog.searchZLibrary(plugin)
     searchPrompt(_("Search Z-Library"), "", function(value) searchZ(plugin, value, 1) end)
 end
 
-local function list(plugin, catalog, query, previous, section)
+local function list(plugin, catalog, query, previous, section, search)
     if plugin.closed then return end
     local view
     local rows = {
         {
-            text = _("Search my library"),
+            text = search and _("New search") or _("Search this catalog"),
             callback = function()
-                searchPrompt(_("Search my library"), query, function(value) list(plugin, catalog, value, view, section) end)
+                if search then
+                    Catalog.searchLibrary(plugin, query, view)
+                else
+                    searchPrompt(_("Search this catalog"), query, function(value) list(plugin, catalog, value, view, section) end)
+                end
             end,
         },
         {
@@ -417,43 +509,157 @@ local function list(plugin, catalog, query, previous, section)
     if not section then
         rows[#rows + 1] = { text = _("Search Z-Library"), callback = function() Catalog.searchZLibrary(plugin) end }
     end
+    if search then
+        rows = { rows[1] }
+        if search.cached then rows[#rows + 1] = { text = _("Showing the last saved CWA catalog."), dim = true } end
+    end
     local first_book = #rows + 1
+    local matched = {}
     local needle = fold(query)
     local books = catalog.books or {}
+    local linked_paths = {}
     for index = 1, #books do
         local book = books[index]
         local title, author = text(book.title), authors(book)
         local shelves = type(book.shelves) == "table" and table.concat(book.shelves, " ") or ""
         if (not section or section.includes(book)) and (needle == ""
                 or fold(table.concat({ title, author, text(book.series), shelves }, "\n")):find(needle, 1, true)) then
-            local downloaded = Library.localPath(plugin, book) ~= nil
+            local path = Library.localPath(plugin, book)
+            if search and path then linked_paths[ffiutil.realpath(path) or path] = true end
             local label = title .. (author ~= "" and "\n" .. author or "")
             if section and section.name == Collections.shared and text(book.shared_by) ~= "" then
                 label = label .. "\n" .. T(_("Shared by: %1"), book.shared_by)
             end
-            local row = {
-                text = label,
-                dim = not downloaded,
-                mandatory = downloaded and _("Downloaded") or _("Not downloaded"),
-                mandatory_dim = not downloaded,
-            }
-            row.callback = function()
+            local row = { text = label }
+            local function update()
+                local active, percent = Library.downloadProgress(book)
+                local downloaded = Library.localPath(plugin, book) ~= nil
+                local availability = downloaded and _("On Kindle") or _("Not downloaded")
+                if active then
+                    availability = percent and T(_("Downloading %1%"), percent) or _("Downloading…")
+                end
+                local description = book.read_status == "finished" and label .. "\n" .. _("Read") or label
+                local changed = row.text ~= description or row.dim == downloaded or row.mandatory ~= availability
+                row.text, row.dim, row.mandatory, row.mandatory_dim = description, not downloaded, availability, not downloaded
+                if changed and view and UIManager:isWidgetShown(view) then view:updateItems(nil, true) end
+                return active
+            end
+            local function details()
                 detailsFor(plugin, catalog, book, function()
-                    row.dim = false
-                    row.mandatory = _("Downloaded")
-                    row.mandatory_dim = false
-                    if UIManager:isWidgetShown(view) then view:updateItems() end
+                    if view and UIManager:isWidgetShown(view) then update() end
                 end)
             end
-            rows[#rows + 1] = row
+            row.hold = details
+            row.callback = details
+            if search then
+                row.callback = function()
+                    local path = Library.localPath(plugin, book)
+                    if path then return openBook(plugin, path) end
+                    if Library.downloadProgress(book) then return end
+                    local edition = format(book)
+                    if not edition or type(edition.url) ~= "string" or edition.url == "" then return details() end
+                    if not NetworkMgr:isConnected() then
+                        return notify(_("Connect to Wi-Fi to download this book."))
+                    end
+                    Library.sync(plugin, true, book, update)
+                    local function poll()
+                        if not plugin.closed and UIManager:isWidgetShown(view) and update() then
+                            UIManager:scheduleIn(1, poll)
+                        end
+                    end
+                    UIManager:scheduleIn(0.4, poll)
+                    update()
+                end
+            end
+            update()
+            matched[#matched + 1] = row
         end
     end
+    if search then
+        for _index, entry in ipairs(search.files) do
+            if not linked_paths[ffiutil.realpath(entry.path) or entry.path] then
+                matched[#matched + 1] = {
+                    text = entry.author ~= "" and entry.title .. "\n" .. entry.author or entry.title,
+                    mandatory = _("On Kindle"),
+                    callback = function() openBook(plugin, entry.path) end,
+                }
+            end
+        end
+        table.sort(matched, function(a, b) return fold(a.text) < fold(b.text) end)
+    end
+    for _, row in ipairs(matched) do rows[#rows + 1] = row end
     if #rows < first_book then
         rows[first_book] = { text = query ~= "" and _("No matching books.") or _("No books in this view.") }
     end
     if previous then UIManager:close(previous) end
-    local title = section and section.title or _("CWA catalog")
+    local title = search and _("My library") or (section and section.title or _("CWA catalog"))
     view = menu(query ~= "" and (title .. " · " .. query) or title, rows)
+end
+
+local function saveCatalog(cache_key, books)
+    local old = storage:readSetting(cache_key) or {}
+    local catalog = { books = books, details = {} }
+    for _, book in ipairs(books) do
+        local detail = old.details and old.details[book.uuid]
+        if detail and detail.modified == text(book.last_modified) then catalog.details[book.uuid] = detail end
+    end
+    storage:saveSetting(cache_key, catalog)
+    storage:flush()
+    return catalog
+end
+
+local function searchFiles(plugin, home, query)
+    local searcher = plugin.ui.filesearcher
+    if not searcher or not searcher.getList then return {} end
+    local class = require("apps/filemanager/filesearcher")
+    -- KOReader's scanner already handles document types and its hidden-file rules.
+    -- This runs in a subprocess, so its query does not replace native search state.
+    class.search_path = home
+    class.search_string = "*"
+    local needle = fold(query)
+    local files = {}
+    searcher.getList({
+        ui = searcher.ui,
+        include_subfolders = true,
+        isFileMatch = function(_, name, path, _, is_file)
+            if not is_file then return false end
+            local props = searcher.ui.bookinfo:getDocProps(path, nil, true)
+            local title = text(props and props.title)
+            local author = text(props and props.authors):gsub("\n", ", ")
+            if fold(table.concat({ name, title, author, text(props and props.series) }, "\n")):find(needle, 1, true) then
+                files[#files + 1] = { path = path, title = title ~= "" and title or name, author = author }
+            end
+            return false -- the only result needed is the list assembled above
+        end,
+    })
+    return files
+end
+
+function Catalog.searchLibrary(plugin, query, previous)
+    searchPrompt(_("Search my library"), query or "", function(value)
+        if value == "" then return end
+        local config, key = configuration(plugin)
+        local online = config and NetworkMgr:isConnected()
+        local home = require("apps/filemanager/filemanagerutil").getHomeFolder():gsub("/+$", "")
+        if home == "" then home = "/" end
+        background(function()
+            local files = searchFiles(plugin, home, value)
+            local body = online and Client.fetch(config)
+            return { files = files, body = body }
+        end, function(result)
+            local _config, current_key = configuration(plugin)
+            if plugin.closed or current_key ~= key or (previous and not UIManager:isWidgetShown(previous)) then return end
+            local books = type(result) == "table" and result.body and Client.decodeFeed(result.body)
+            local cached = key and storage:readSetting(key)
+            local catalog = books and saveCatalog(key, books) or cached or {}
+            if type(result) ~= "table" then notify(_("Could not search the Kindle.")) end
+            if online and not books and not cached then notify(_("Could not reach the CWA catalog.")) end
+            list(plugin, catalog, value, previous, nil, {
+                files = type(result) == "table" and result.files or {},
+                cached = cached ~= nil and not books,
+            })
+        end)
+    end)
 end
 
 function Catalog.refresh(plugin, previous, query, section, on_refreshed)
@@ -477,14 +683,7 @@ function Catalog.refresh(plugin, previous, query, section, on_refreshed)
             end
             return
         end
-        local old = storage:readSetting(cache_key) or {}
-        local catalog = { books = books, details = {} }
-        for _, book in ipairs(books) do
-            local detail = old.details and old.details[book.uuid]
-            if detail and detail.modified == text(book.last_modified) then catalog.details[book.uuid] = detail end
-        end
-        storage:saveSetting(cache_key, catalog)
-        storage:flush()
+        local catalog = saveCatalog(cache_key, books)
         if not previous or UIManager:isWidgetShown(previous) then
             if on_refreshed then
                 on_refreshed()
@@ -575,6 +774,9 @@ function Catalog.installSearch(plugin)
         dialog = ButtonDialog:new{
             title = _("Search"),
             buttons = {
+                {{ text = _("Search my library"), callback = function()
+                    choose(function() Catalog.searchLibrary(plugin) end)
+                end }},
                 {{ text = _("Search files"), callback = function()
                     choose(searchFiles)
                 end }},
