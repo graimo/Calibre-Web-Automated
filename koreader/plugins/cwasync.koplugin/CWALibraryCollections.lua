@@ -49,7 +49,7 @@ function Collections.hasManualEntry(path)
     return false
 end
 
-function Collections.sync(account, wanted)
+function Collections.sync(account, wanted, yield_to_input)
     local updated = {}
     for name, settings in pairs(ReadCollection.coll_settings) do
         local coll = ReadCollection.coll[name]
@@ -88,6 +88,7 @@ function Collections.sync(account, wanted)
                     end
                 end
             end
+            yield_to_input()
         end
     end
     if next(updated) then ReadCollection:write(updated) end

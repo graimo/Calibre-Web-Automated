@@ -21,6 +21,7 @@ local Library = {}
 local DEFAULT_DIRECTORY = "/mnt/us/documents/CWA"
 local DEFAULT_TBR_SHELF = "Da leggere"
 local AUTO_INTERVAL = time.s(20 * 60)
+local UI_WORK_SLICE = time.ms(25)
 local STAGING_NAME = "/.cwasync-downloads"
 
 -- Keep the attempt interval across Reader and File Manager instance changes.
@@ -33,6 +34,33 @@ end
 
 local function show(text)
     UIManager:show(InfoMessage:new{ text = text })
+end
+
+local function notify(text)
+    Notification:notify(text, Notification.SOURCE_ALWAYS_SHOW)
+end
+
+local function yieldToInput(run)
+    if time.now() - run.last_yield < UI_WORK_SLICE then return end
+    -- A positive delay lets KOReader poll input before resuming local work.
+    UIManager:scheduleIn(0.01, coroutine.resume, coroutine.running())
+    coroutine.yield()
+    run.last_yield = time.now()
+end
+
+local function runTransfer(run, task)
+    -- A table gives Trapper a cancellation callback without putting a widget on screen.
+    local completed, result, detail, status, code = Trapper:dismissableRunInSubprocess(task, run)
+    run.dismiss_callback = nil
+    run.last_yield = time.now()
+    return completed, result, detail, status, code
+end
+
+local function cancelSync()
+    local run = running
+    if not run or run.cancelled or run.finalizing then return end
+    run.cancelled = true
+    if run.dismiss_callback then run.dismiss_callback() end
 end
 
 local function refreshFileManager()
@@ -54,13 +82,14 @@ local function epubFormat(book)
     end
 end
 
-local function isPreviousChecksum(format, checksum)
-    if not checksum or type(format.checksum) ~= "string" or checksum == format.checksum:lower()
-            or type(format.previous_checksums) ~= "table" then return false end
+local function checksumToReplace(format, path)
+    if type(format.checksum) ~= "string" or type(format.previous_checksums) ~= "table"
+            or not format.previous_checksums[1] then return end
+    local checksum = Client.checksum(path)
+    if not checksum or checksum == format.checksum:lower() then return end
     for _, previous in ipairs(format.previous_checksums) do
-        if type(previous) == "string" and checksum == previous:lower() then return true end
+        if type(previous) == "string" and checksum == previous:lower() then return checksum end
     end
-    return false
 end
 
 local function newPath(directory, book)
@@ -221,8 +250,10 @@ local function removeBooks(settings, account, available, candidates)
     return removed, errors
 end
 
-local function desiredCollections(settings, books, account)
+local function desiredCollections(settings, books, account, run)
     local wanted = {}
+    local tbr_shelf = settings.library_tbr_shelf or DEFAULT_TBR_SHELF
+    local all_shelves = settings.library_all_shelves
     local function add(name, path)
         wanted[name] = wanted[name] or {}
         wanted[name][path] = true
@@ -233,18 +264,19 @@ local function desiredCollections(settings, books, account)
             if type(book.shared_by) == "string" then add(Collections.shared, record.path) end
             for _, shelf in ipairs(type(book.shelves) == "table" and book.shelves or {}) do
                 if type(shelf) == "string" and shelf ~= "" then
-                    if shelf == (settings.library_tbr_shelf or DEFAULT_TBR_SHELF) then
+                    if shelf == tbr_shelf then
                         add(Collections.to_be_read, record.path)
                     end
-                    if settings.library_all_shelves then add(Collections.shelfName(shelf), record.path) end
+                    if all_shelves then add(Collections.shelfName(shelf), record.path) end
                 end
             end
         end
+        yieldToInput(run)
     end
     return wanted
 end
 
-local function runSync(plugin, config, interactive, summary)
+local function runSync(plugin, config, run, summary)
     local settings = plugin.settings
     local account_key = md5(config.server .. "\n" .. config.username)
     settings.library_accounts = settings.library_accounts or {}
@@ -258,12 +290,11 @@ local function runSync(plugin, config, interactive, summary)
         directories[record.path:match("^(.+)/[^/]+$")] = true
     end
     for directory in pairs(directories) do cleanStaging(directory) end
-    local quiet = {} -- Trapper uses an undisplayed widget in the background.
-    local completed, body, err, status, code = Trapper:dismissableRunInSubprocess(function()
+    local completed, body, err, status, code = runTransfer(run, function()
         return Client.fetch(config)
-    end, interactive and _("Checking the CWA library… Tap to cancel.") or quiet)
+    end)
     if not completed then
-        summary.cancelled = true
+        run.cancelled = true
         return
     end
     if not body then
@@ -285,7 +316,11 @@ local function runSync(plugin, config, interactive, summary)
     local available = {}
     for _, book in ipairs(books) do available[tostring(book.id)] = true end
 
+    run.book_count = #books
     for index, book in ipairs(books) do
+        yieldToInput(run)
+        if run.cancelled then break end
+        run.book_index = index
         local format = epubFormat(book)
         local record = account.books[tostring(book.id)]
         if record and (record.uuid ~= book.uuid or (record.removed and lfs.symlinkattributes(record.path, "mode"))) then
@@ -293,21 +328,22 @@ local function runSync(plugin, config, interactive, summary)
         end
         local path = record and record.path
         local mode = path and lfs.symlinkattributes(path, "mode")
-        local prior_checksum = mode == "file" and Client.checksum(path) or nil
-        local replace = format and isPreviousChecksum(format, prior_checksum) and not activeReader(path)
-        if format and (mode == nil or replace) then
+        local prior_checksum
+        if format and mode == "file" and not activeReader(path) then
+            prior_checksum = checksumToReplace(format, path)
+        end
+        if format and (mode == nil or prior_checksum) then
             path = path or newPath(config.directory, book)
             local staging = path:match("^(.+)/[^/]+$") .. STAGING_NAME
             if not util.makePath(staging) or lfs.symlinkattributes(staging, "mode") ~= "directory" then
                 return _("Could not create the CWA download folder.")
             end
             local staged = staging .. temp_name
-            local progress = interactive and T(_("CWA library: book %1 of %2. Tap to cancel."), index, #books) or quiet
-            local finished, downloaded, result = Trapper:dismissableRunInSubprocess(function()
+            local finished, downloaded, result = runTransfer(run, function()
                 return Client.download(config, format, staged)
-            end, progress)
+            end)
             if not finished then
-                summary.cancelled = true
+                run.cancelled = true
                 break
             end
             if downloaded then
@@ -317,7 +353,7 @@ local function runSync(plugin, config, interactive, summary)
                 downloaded, result = promote(plugin, account, book, path, staged, format, prior_checksum, record ~= nil, result)
             end
             if downloaded then
-                if replace then summary.updated = summary.updated + 1 else summary.new = summary.new + 1 end
+                if prior_checksum then summary.updated = summary.updated + 1 else summary.new = summary.new + 1 end
             end
             if not downloaded or result then
                 summary.errors = summary.errors + 1
@@ -330,8 +366,11 @@ local function runSync(plugin, config, interactive, summary)
             logger.warn("CWASync: missing EPUB format for book", book.id)
         end
     end
-    Collections.sync(account_key, desiredCollections(settings, books, account))
-    if summary.cancelled or account.pending or settings.library_removal == "never" then return end
+    run.finalizing = true
+    Collections.sync(account_key, desiredCollections(settings, books, account, run), function()
+        yieldToInput(run)
+    end)
+    if run.cancelled or account.pending or settings.library_removal == "never" then return end
     local candidates = removalCandidates(account, available)
     if not next(candidates) then return end
     if settings.library_removal == "automatic" then
@@ -363,14 +402,24 @@ local function runSync(plugin, config, interactive, summary)
     end
 end
 
+local function progressText(run)
+    if run.finalizing then return _("Updating CWA collections…") end
+    if run.book_index then return T(_("CWA library: book %1 of %2"), run.book_index, run.book_count) end
+    return _("Checking the CWA library…")
+end
+
 function Library.sync(plugin, interactive)
     if plugin.closed then return end
     local settings = plugin.settings
     local now = UIManager:getTime()
     if not interactive and (not settings.library_auto_sync or not NetworkMgr:isConnected()
             or (last_attempt and now - last_attempt < AUTO_INTERVAL)) then return end
-    if running or confirming then
-        if interactive then show(_("A CWA library sync is already in progress.")) end
+    if running then
+        if interactive then notify(progressText(running)) end
+        return
+    end
+    if confirming then
+        if interactive then notify(_("A CWA library sync is waiting for your confirmation.")) end
         return
     end
     local server = Client.serverAddress(settings.server)
@@ -391,13 +440,15 @@ function Library.sync(plugin, interactive)
         directory = settings.library_directory or DEFAULT_DIRECTORY,
     }
     last_attempt = now
-    running = true
+    local run = { last_yield = time.now() }
+    running = run
+    if interactive then notify(_("Syncing the CWA library in the background.")) end
     Trapper:wrap(function()
         local summary = { new = 0, updated = 0, removed = 0, errors = 0 }
         local ok, message, ask = xpcall(function()
-            return runSync(plugin, config, interactive, summary)
+            return runSync(plugin, config, run, summary)
         end, debug.traceback)
-        running = false
+        running = nil
         if not ok then
             logger.warn("CWASync: library synchronization failed:", message)
             message = _("Could not finish syncing the CWA library.")
@@ -407,11 +458,11 @@ function Library.sync(plugin, interactive)
             if interactive then
                 local totals = T(_("CWA library: %1 new, %2 updated, %3 removed, %4 errors."),
                     summary.new, summary.updated, summary.removed, summary.errors + (message and 1 or 0))
-                if summary.cancelled then totals = _("Library sync cancelled.") .. "\n\n" .. totals end
+                if run.cancelled then totals = _("Library sync cancelled.") .. "\n\n" .. totals end
                 if message then totals = message .. "\n\n" .. totals end
-                show(totals)
+                notify(totals)
             elseif summary.new + summary.updated > 0 then
-                Notification:notify(T(_("CWA library: %1 new, %2 updated."), summary.new, summary.updated), Notification.SOURCE_ALWAYS_SHOW)
+                notify(T(_("CWA library: %1 new, %2 updated."), summary.new, summary.updated))
             end
         end
         if ask then ask(done) else done() end
@@ -452,7 +503,15 @@ function Library.menu(plugin)
     return {
         text = _("CWA Library"),
         sub_item_table = {
-            { text = _("Sync library now"), callback = function() Library.sync(plugin, true) end },
+            {
+                text_func = function() return running and progressText(running) or _("Sync library now") end,
+                callback = function() Library.sync(plugin, true) end,
+            },
+            {
+                text = _("Cancel library sync"),
+                enabled_func = function() return running and not running.cancelled and not running.finalizing end,
+                callback = cancelSync,
+            },
             {
                 text = _("Sync library automatically"),
                 checked_func = function() return settings.library_auto_sync end,
