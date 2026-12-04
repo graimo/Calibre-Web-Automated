@@ -132,7 +132,9 @@ def share_book_owners(book_id):
             final_ids = current_owner_ids + selected_ids
         # De-duplicate and keep only real, non-anonymous users.
         final_ids = [uid for uid in dict.fromkeys(final_ids) if uid in valid_ids]
-        owner_library.set_book_owners(book, final_ids, col)
+        owner_library.set_book_owners(book, final_ids, col,
+                                      granted_by=int(current_user.id),
+                                      source=ub.OwnerGrant.SOURCE_SHARE)
         flash(_("Sharing updated for '%(title)s'", title=book.title), category="success")
         return redirect(url_for("web.show_book", book_id=book_id))
 
@@ -853,7 +855,11 @@ def _merge_book_owners(to_book, from_book):
             return
         owners = owner_library.get_book_owner_ids(from_book, col)
         if owners:
-            owner_library.add_book_owners(to_book, owners, col, commit=False)
+            # Carry each owner's original provenance over first, so the merged book
+            # keeps "shared by" / "owned since" instead of looking newly granted.
+            owner_library.copy_grants(from_book.id, to_book.id)
+            owner_library.add_book_owners(to_book, owners, col, commit=False,
+                                          source=ub.OwnerGrant.SOURCE_MERGE)
     except Exception as e:
         log.error("Could not merge owners from book %s into %s: %s",
                   getattr(from_book, 'id', '?'), getattr(to_book, 'id', '?'), e)
@@ -1389,6 +1395,11 @@ def delete_whole_book(book_id, book):
     ub.session.query(ub.ArchivedBook).filter(ub.ArchivedBook.book_id == book_id).delete()
     ub.delete_download(book_id)
     ub.session_commit()
+    try:
+        from . import owner_library
+        owner_library.delete_book_grants(book_id)
+    except Exception as e:
+        log.debug("Could not delete owner grants for book %s: %s", book_id, e)
 
     # check if only this book links to:
     # author, language, series, tags, custom columns

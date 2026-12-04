@@ -43,7 +43,7 @@ from typing import Dict, Optional, Any, Tuple
 from ...services import SyncToken as SyncToken, hardcover
 from ...kobo import push_reading_state_to_hardcover
 
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request, jsonify, g
 from flask_babel import gettext as _
 from werkzeug.security import check_password_hash
 from sqlalchemy import func, desc
@@ -790,6 +790,59 @@ def update_progress():
         log.error(f"update_progress: Unexpected error: {str(e)}")
         ub.session.rollback()
         return handle_sync_error(KOSyncError(ERROR_INTERNAL, "Internal server error"))
+
+
+################################################################################
+# Library listing (CWA extension, used by the cwasync plugin)
+################################################################################
+
+MAX_LIBRARY_FORMATS = 5
+
+
+@kosync.route("/kosync/library", methods=["GET"])
+def get_library():
+    """
+    List the authenticated user's library for on-device mirroring.
+
+    Same visibility rules as the web UI (owner isolation incl. books shared with
+    the user, tag/language restrictions, archived books excluded). Query param
+    ``formats`` (comma separated, default ``epub``) selects which formats to list.
+
+    Returns:
+        200: {"version", "generated_at", "user", "count", "books": [...]}
+        401: Unauthorized
+    """
+    blocked = _require_kosync_enabled()
+    if blocked:
+        return blocked
+
+    user = authenticate_user()
+    if not user:
+        return create_sync_response({
+            "error": ERROR_UNAUTHORIZED_USER,
+            "message": "Unauthorized"
+        }, 401)
+
+    # Make the authenticated user the request's current user so the shared
+    # visibility filter (common_filters) applies to them, exactly as in the UI.
+    g.flask_httpauth_user = user
+
+    requested = request.args.get("formats", "epub")
+    formats = [f.strip().upper() for f in requested.split(",") if f.strip()][:MAX_LIBRARY_FORMATS]
+    if not formats or not all(f.isalnum() for f in formats):
+        return create_sync_response({
+            "error": ERROR_INVALID_FIELDS,
+            "message": "Invalid formats"
+        }, 400)
+
+    from ... import library_feed
+    download_url = None if user.role_download() else (lambda _book_id, _fmt: None)
+    try:
+        payload = library_feed.build_library_payload(user, formats, download_url=download_url)
+    except Exception as e:
+        log.error(f"get_library: Unexpected error: {str(e)}")
+        return handle_sync_error(KOSyncError(ERROR_INTERNAL, "Internal server error"))
+    return create_sync_response(payload)
 
 
 ################################################################################

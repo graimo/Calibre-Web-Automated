@@ -695,6 +695,33 @@ class NewBookProcessor:
                 print(f"[ingest-processor] INFO: Set owner (user id={owner_user_id}) for book id={book_id}.", flush=True)
         except Exception as e:
             print(f"[ingest-processor] WARN: Could not set #owner for book id={book_id}: {e}", flush=True)
+            return
+        self._record_ingest_grant(book_id, owner_user_id)
+
+    def _record_ingest_grant(self, book_id: int, owner_user_id: int) -> None:
+        """Record ownership provenance (app.db owner_grant) for an ingested book.
+
+        Best-effort: the table is created by the web app at startup; if it isn't
+        there yet, the web app's startup backfill fills the gap later."""
+        try:
+            from datetime import datetime, timezone
+            # Same naive-UTC text format SQLAlchemy uses for DateTime on SQLite.
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
+            with sqlite3.connect(get_app_db_path(), timeout=30) as con:
+                exists = con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_grant'"
+                ).fetchone()
+                if not exists:
+                    return
+                con.execute(
+                    "INSERT OR IGNORE INTO owner_grant "
+                    "(book_id, user_id, granted_by_user_id, source, created_at) "
+                    "VALUES (?, ?, NULL, 'ingest', ?)",
+                    (int(book_id), int(owner_user_id), now),
+                )
+                con.commit()
+        except Exception as e:
+            print(f"[ingest-processor] WARN: Could not record owner grant for book id={book_id}: {e}", flush=True)
 
     def _register_title_sort_function(self, connection: sqlite3.Connection) -> bool:
         """Register title_sort SQL function on a raw SQLite connection."""

@@ -755,6 +755,32 @@ class KoboSyncedBooks(Base):
     book_id = Column(Integer)
 
 
+class OwnerGrant(Base):
+    """Provenance of a user's ownership of a book (#owner): who granted it, how, when.
+
+    The #owner custom column stays the source of truth for visibility; this table
+    only records history so clients can show "shared with me by X" and order a
+    user's library by the date each book became theirs.
+    """
+    __tablename__ = 'owner_grant'
+
+    SOURCE_INGEST = "ingest"
+    SOURCE_SHARE = "share"
+    SOURCE_MERGE = "merge"
+    SOURCE_BACKFILL = "backfill"
+
+    id = Column(Integer, primary_key=True)
+    book_id = Column(Integer, nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey('user.id', ondelete="CASCADE"), nullable=False, index=True)
+    granted_by_user_id = Column(Integer, ForeignKey('user.id', ondelete="SET NULL"), nullable=True)
+    source = Column(String(16), nullable=False, default=SOURCE_SHARE)
+    created_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        UniqueConstraint('book_id', 'user_id', name='unique_owner_grant_book_user'),
+    )
+
+
 def is_opds_shelf_exposed_for_user(user_id, shelf_id, _session=None):
     s = _session if _session else session
     return s.query(OpdsShelfExposure).filter_by(user_id=user_id, shelf_id=shelf_id).first() is not None
@@ -1023,6 +1049,8 @@ def add_missing_tables(engine, _session):
         OpdsMagicShelfExposure.__table__.create(bind=engine, checkfirst=True)
     if not engine.dialect.has_table(engine.connect(), "hidden_magic_shelf_templates"):
         HiddenMagicShelfTemplate.__table__.create(bind=engine, checkfirst=True)
+    if not engine.dialect.has_table(engine.connect(), "owner_grant"):
+        OwnerGrant.__table__.create(bind=engine, checkfirst=True)
 
 
 def _migrate_book_share_provenance(engine):

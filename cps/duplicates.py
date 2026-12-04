@@ -1859,11 +1859,15 @@ def _inherit_owners(book_to_keep, books_to_delete):
         col = owner_library.get_owner_column()
         if col is None:
             return
+        from . import ub
         inherited = []
         for book in books_to_delete:
             inherited.extend(owner_library.get_book_owner_ids(book, col))
+            # Keep each owner's original "shared by" / "owned since".
+            owner_library.copy_grants(book.id, book_to_keep.id)
         if inherited:
-            owner_library.add_book_owners(book_to_keep, inherited, col, commit=True)
+            owner_library.add_book_owners(book_to_keep, inherited, col, commit=True,
+                                          source=ub.OwnerGrant.SOURCE_MERGE)
     except Exception as e:
         log.error("[cwa-duplicates] Could not carry owners over to kept book %s: %s",
                   getattr(book_to_keep, 'id', '?'), e)

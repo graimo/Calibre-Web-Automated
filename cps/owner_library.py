@@ -123,11 +123,20 @@ def get_book_owner_ids(book, col=None):
     return owners
 
 
-def set_book_owners(book, owner_ids, col=None, commit=True):
+def diff_owner_ids(before, after):
+    """Return (added, removed) owner-id sets between two owner lists."""
+    before_set = {int(x) for x in before}
+    after_set = {int(x) for x in after}
+    return after_set - before_set, before_set - after_set
+
+
+def set_book_owners(book, owner_ids, col=None, commit=True, granted_by=None, source=None):
     """Replace ``book``'s ``#owner`` list with exactly ``owner_ids`` (list of ints).
 
     Returns True if anything changed. Reuses the same value-diffing helper the
-    edit-book UI uses for multi-value custom columns.
+    edit-book UI uses for multi-value custom columns. Ownership provenance
+    (``owner_grant``) is recorded for added owners and revoked for removed ones;
+    ``granted_by`` is the acting user id and ``source`` how it happened.
     """
     from . import calibre_db, db
     from . import editbooks  # lazy: editbooks imports many things
@@ -142,6 +151,7 @@ def set_book_owners(book, owner_ids, col=None, commit=True):
         if s and s not in seen:
             seen.add(s)
             wanted.append(s)
+    before = get_book_owner_ids(book, col)
     changed = editbooks.modify_database_object(
         wanted,
         getattr(book, _owner_attr(col.id)),
@@ -155,17 +165,21 @@ def set_book_owners(book, owner_ids, col=None, commit=True):
         except Exception:
             pass
         calibre_db.session.commit()
+    if changed:
+        added, removed = diff_owner_ids(before, [int(x) for x in wanted if x.isdigit()])
+        record_grants(book.id, added, granted_by=granted_by, source=source)
+        revoke_grants(book.id, removed)
     return changed
 
 
-def add_book_owners(book, new_owner_ids, col=None, commit=True):
+def add_book_owners(book, new_owner_ids, col=None, commit=True, granted_by=None, source=None):
     """Add owner ids to a book without removing existing owners."""
     col = col or get_owner_column()
     if col is None or book is None:
         return False
     current = get_book_owner_ids(book, col)
     merged = current + [int(x) for x in new_owner_ids if str(x).strip()]
-    return set_book_owners(book, merged, col, commit)
+    return set_book_owners(book, merged, col, commit, granted_by=granted_by, source=source)
 
 
 def remove_book_owner(book, owner_id, col=None, commit=True):
@@ -179,6 +193,171 @@ def remove_book_owner(book, owner_id, col=None, commit=True):
         return False, current
     set_book_owners(book, remaining, col, commit)
     return True, remaining
+
+
+# --------------------------------------------------------------------------- #
+# Ownership provenance (app.db ``owner_grant``)
+# --------------------------------------------------------------------------- #
+# Best-effort history: #owner stays the only source of truth for visibility, so a
+# failure here can never hide or expose a book; it only affects "shared by" and
+# the "owned since" ordering shown to sync clients.
+def record_grants(book_id, user_ids, granted_by=None, source=None, created_at=None):
+    """Record that ``user_ids`` became owners of ``book_id``. Idempotent."""
+    from . import ub
+    user_ids = {int(u) for u in (user_ids or [])}
+    if not user_ids or ub.session is None:
+        return
+    source = source or ub.OwnerGrant.SOURCE_SHARE
+    try:
+        existing = {row[0] for row in ub.session.query(ub.OwnerGrant.user_id).filter(
+            ub.OwnerGrant.book_id == int(book_id),
+            ub.OwnerGrant.user_id.in_(list(user_ids)))}
+        for uid in user_ids - existing:
+            # Owning a book through your own action (ingest, adding yourself) is
+            # not "shared with you", so no granting user is recorded.
+            by = int(granted_by) if granted_by is not None and int(granted_by) != uid else None
+            grant = ub.OwnerGrant(book_id=int(book_id), user_id=uid,
+                                  granted_by_user_id=by, source=source)
+            if created_at is not None:
+                grant.created_at = created_at
+            ub.session.add(grant)
+        ub.session.commit()
+    except Exception as error:
+        ub.session.rollback()
+        log.warning("Could not record owner grants for book %s: %s", book_id, error)
+
+
+def revoke_grants(book_id, user_ids):
+    """Forget provenance for owners removed from ``book_id``."""
+    from . import ub
+    user_ids = [int(u) for u in (user_ids or [])]
+    if not user_ids or ub.session is None:
+        return
+    try:
+        ub.session.query(ub.OwnerGrant).filter(
+            ub.OwnerGrant.book_id == int(book_id),
+            ub.OwnerGrant.user_id.in_(user_ids)).delete(synchronize_session=False)
+        ub.session.commit()
+    except Exception as error:
+        ub.session.rollback()
+        log.warning("Could not revoke owner grants for book %s: %s", book_id, error)
+
+
+def copy_grants(from_book_id, to_book_id):
+    """Carry provenance from a merged-away book over to the surviving book.
+
+    Only adds rows missing on the target, so owners keep their original "shared by"
+    and "owned since" instead of looking freshly granted by whoever merged.
+    """
+    from . import ub
+    if ub.session is None:
+        return
+    try:
+        source_rows = ub.session.query(ub.OwnerGrant).filter(
+            ub.OwnerGrant.book_id == int(from_book_id)).all()
+        have = {row[0] for row in ub.session.query(ub.OwnerGrant.user_id).filter(
+            ub.OwnerGrant.book_id == int(to_book_id))}
+        for grant in source_rows:
+            if grant.user_id in have:
+                continue
+            ub.session.add(ub.OwnerGrant(
+                book_id=int(to_book_id), user_id=grant.user_id,
+                granted_by_user_id=grant.granted_by_user_id,
+                source=grant.source, created_at=grant.created_at))
+            have.add(grant.user_id)
+        ub.session.commit()
+    except Exception as error:
+        ub.session.rollback()
+        log.warning("Could not copy owner grants %s -> %s: %s", from_book_id, to_book_id, error)
+
+
+def delete_book_grants(book_id):
+    """Forget all provenance for a deleted book."""
+    from . import ub
+    if ub.session is None:
+        return
+    try:
+        ub.session.query(ub.OwnerGrant).filter(
+            ub.OwnerGrant.book_id == int(book_id)).delete(synchronize_session=False)
+        ub.session.commit()
+    except Exception as error:
+        ub.session.rollback()
+        log.warning("Could not delete owner grants for book %s: %s", book_id, error)
+
+
+def _delete_user_grants(user_id):
+    """Forget all provenance for a deleted user (received and given)."""
+    from . import ub
+    if ub.session is None:
+        return
+    try:
+        ub.session.query(ub.OwnerGrant).filter(
+            ub.OwnerGrant.user_id == int(user_id)).delete(synchronize_session=False)
+        ub.session.query(ub.OwnerGrant).filter(
+            ub.OwnerGrant.granted_by_user_id == int(user_id)).update(
+            {ub.OwnerGrant.granted_by_user_id: None}, synchronize_session=False)
+        ub.session.commit()
+    except Exception as error:
+        ub.session.rollback()
+        log.warning("Could not clean owner grants for user %s: %s", user_id, error)
+
+
+def _parse_calibre_timestamp(value):
+    from datetime import datetime, timezone
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    try:
+        parsed = datetime.fromisoformat(str(value).strip())
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def backfill_grants():
+    """Create provenance rows for existing #owner links that have none.
+
+    Covers owners assigned before provenance existed (or set directly in the DB).
+    Uses the book's library timestamp as the best available "owned since". Returns
+    the number of rows created. Idempotent and best-effort.
+    """
+    from sqlalchemy import text
+    from . import calibre_db, ub
+    col = get_owner_column()
+    if col is None or ub.session is None or calibre_db.session is None:
+        return 0
+    try:
+        col_id = int(col.id)
+        rows = calibre_db.session.execute(text(
+            f"SELECT l.book, v.value, b.timestamp FROM books_custom_column_{col_id}_link l "
+            f"JOIN custom_column_{col_id} v ON v.id = l.value "
+            f"JOIN books b ON b.id = l.book")).fetchall()
+        existing = {(r[0], r[1]) for r in ub.session.query(
+            ub.OwnerGrant.book_id, ub.OwnerGrant.user_id)}
+        valid_users = {r[0] for r in ub.session.query(ub.User.id)}
+        created = 0
+        for book_id, value, timestamp in rows:
+            try:
+                uid = int(str(value).strip())
+            except (TypeError, ValueError):
+                continue
+            if uid not in valid_users or (book_id, uid) in existing:
+                continue
+            grant = ub.OwnerGrant(book_id=book_id, user_id=uid, granted_by_user_id=None,
+                                  source=ub.OwnerGrant.SOURCE_BACKFILL)
+            owned_since = _parse_calibre_timestamp(timestamp)
+            if owned_since is not None:
+                grant.created_at = owned_since
+            ub.session.add(grant)
+            existing.add((book_id, uid))
+            created += 1
+        if created:
+            ub.session.commit()
+            log.info("Backfilled %d owner grant(s)", created)
+        return created
+    except Exception as error:
+        ub.session.rollback()
+        log.warning("Owner grant backfill failed: %s", error)
+        return 0
 
 
 def purge_user_from_all_books(user_id):
@@ -199,6 +378,7 @@ def purge_user_from_all_books(user_id):
             value_cls.value == str(user_id)
         ).first()
         if value_row is None:
+            _delete_user_grants(user_id)
             return 0
         books = list(getattr(value_row, "books", []) or [])
         for book in books:
@@ -208,6 +388,7 @@ def purge_user_from_all_books(user_id):
         # Drop the now-orphaned value row so it doesn't linger.
         calibre_db.session.delete(value_row)
         calibre_db.session.commit()
+        _delete_user_grants(user_id)
         return len(books)
     except Exception as error:
         calibre_db.session.rollback()
@@ -407,3 +588,5 @@ def reconcile_at_startup(config):
                 log.warning("Owner isolation is enabled but could not be applied at startup: %s", message)
     except Exception as error:  # pragma: no cover - best effort
         log.debug("owner isolation reconcile_at_startup failed: %s", error)
+    # 3) Provenance rows for owners assigned before owner_grant existed.
+    backfill_grants()

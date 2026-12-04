@@ -1,0 +1,134 @@
+# Calibre-Web Automated – fork of Calibre-Web
+# Copyright (C) 2024-2026 Calibre-Web Automated contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+# See CONTRIBUTORS for full list of authors.
+
+from datetime import datetime, timezone, timedelta
+from types import SimpleNamespace
+
+import pytest
+
+from cps.library_feed import group_checksums, iso_utc, serialize_book
+from cps.owner_library import diff_owner_ids
+
+
+pytestmark = pytest.mark.unit
+
+
+def _book(**overrides):
+    base = dict(
+        id=7,
+        uuid="uuid-7",
+        title="Il nome della rosa",
+        authors=[SimpleNamespace(name="Eco| Umberto")],
+        series=[SimpleNamespace(name="Gialli")],
+        series_index="2.0",
+        data=[
+            SimpleNamespace(format="epub", uncompressed_size=1234),
+            SimpleNamespace(format="PDF", uncompressed_size=999),
+        ],
+        timestamp=datetime(2024, 1, 2, 3, 4, 5),
+        last_modified=datetime(2025, 6, 7, 8, 9, 10, tzinfo=timezone.utc),
+    )
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+def _ctx(**overrides):
+    base = {"checksums": {}, "grants": {}, "user_names": {}, "shelves": {}, "read": {}}
+    base.update(overrides)
+    return base
+
+
+def _url(book_id, fmt):
+    return f"/opds/download/{book_id}/{fmt.lower()}/"
+
+
+class TestIsoUtc:
+    def test_naive_is_treated_as_utc(self):
+        assert iso_utc(datetime(2024, 1, 2, 3, 4, 5)) == "2024-01-02T03:04:05Z"
+
+    def test_aware_is_converted_to_utc(self):
+        cet = timezone(timedelta(hours=1))
+        assert iso_utc(datetime(2024, 1, 2, 4, 4, 5, tzinfo=cet)) == "2024-01-02T03:04:05Z"
+
+    def test_string_input(self):
+        assert iso_utc("2024-01-02 03:04:05") == "2024-01-02T03:04:05Z"
+
+    def test_invalid_and_none(self):
+        assert iso_utc(None) is None
+        assert iso_utc("not a date") is None
+        assert iso_utc(42) is None
+
+
+class TestGroupChecksums:
+    def test_latest_and_previous_newest_first(self):
+        rows = [(1, "epub", "c3"), (1, "EPUB", "c2"), (1, "epub", "c1"), (2, "epub", "x1")]
+        grouped = group_checksums(rows)
+        assert grouped[(1, "EPUB")] == {"latest": "c3", "previous": ["c2", "c1"]}
+        assert grouped[(2, "EPUB")] == {"latest": "x1", "previous": []}
+
+    def test_duplicates_are_ignored_and_previous_is_capped(self):
+        rows = [(1, "EPUB", "c9"), (1, "EPUB", "c9")] + [(1, "EPUB", f"c{i}") for i in range(8, 0, -1)]
+        grouped = group_checksums(rows, max_previous=3)
+        assert grouped[(1, "EPUB")] == {"latest": "c9", "previous": ["c8", "c7", "c6"]}
+
+
+class TestSerializeBook:
+    def test_only_requested_formats_with_checksums_and_url(self):
+        ctx = _ctx(checksums={(7, "EPUB"): {"latest": "abc", "previous": ["old"]}})
+        entry = serialize_book(_book(), ("EPUB",), ctx, _url)
+        assert entry["formats"] == [{
+            "format": "EPUB",
+            "size": 1234,
+            "url": "/opds/download/7/epub/",
+            "checksum": "abc",
+            "previous_checksums": ["old"],
+        }]
+
+    def test_shared_by_and_owned_since_from_grant(self):
+        grant = SimpleNamespace(granted_by_user_id=4, created_at=datetime(2026, 3, 1, 12, 0, 0))
+        ctx = _ctx(grants={7: grant}, user_names={4: "elena"})
+        entry = serialize_book(_book(), ("EPUB",), ctx, _url)
+        assert entry["shared_by"] == "elena"
+        assert entry["owned_since"] == "2026-03-01T12:00:00Z"
+
+    def test_without_grant_falls_back_to_library_timestamp(self):
+        entry = serialize_book(_book(), ("EPUB",), _ctx(), _url)
+        assert entry["shared_by"] is None
+        assert entry["owned_since"] == "2024-01-02T03:04:05Z"
+
+    def test_self_owned_grant_has_no_shared_by(self):
+        grant = SimpleNamespace(granted_by_user_id=None, created_at=datetime(2026, 3, 1))
+        entry = serialize_book(_book(), ("EPUB",), _ctx(grants={7: grant}), _url)
+        assert entry["shared_by"] is None
+
+    def test_metadata_shelves_and_read_status(self):
+        ctx = _ctx(shelves={7: ["Zeta", "Da leggere"]}, read={7: 2})
+        entry = serialize_book(_book(), ("EPUB",), ctx, _url)
+        assert entry["authors"] == ["Eco, Umberto"]
+        assert entry["series"] == "Gialli"
+        assert entry["series_index"] == 2.0
+        assert entry["shelves"] == ["Da leggere", "Zeta"]
+        assert entry["read_status"] == "in_progress"
+        assert entry["last_modified"] == "2025-06-07T08:09:10Z"
+
+    def test_book_without_series_or_status(self):
+        entry = serialize_book(_book(series=[]), ("EPUB",), _ctx(), _url)
+        assert entry["series"] is None
+        assert entry["series_index"] is None
+        assert entry["read_status"] == "unread"
+
+    def test_download_url_can_be_omitted(self):
+        entry = serialize_book(_book(), ("EPUB",), _ctx(), lambda _b, _f: None)
+        assert entry["formats"][0]["url"] is None
+
+
+class TestDiffOwnerIds:
+    def test_added_and_removed(self):
+        added, removed = diff_owner_ids([3, 4], ["4", 5])
+        assert added == {5}
+        assert removed == {3}
+
+    def test_no_change(self):
+        assert diff_owner_ids([3], [3]) == (set(), set())
