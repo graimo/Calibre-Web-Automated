@@ -3,11 +3,14 @@
 
 from pathlib import Path
 import re
+import unicodedata
 
 from sqlalchemy import case, func, or_
 
-from . import config, db, library_feed, notebook_semantic, reader_epub, reading_activity, ub, zlibrary_catalog
+from . import config, db, library_feed, logger, notebook_semantic, reader_epub, reading_activity, ub, zlibrary_catalog
 from .constants import ZLIBRARY_PENDING_IDENTIFIER
+
+log = logger.create()
 
 
 def words(value):
@@ -194,39 +197,54 @@ class ReaderTools:
             dict(kind="passage", book_id=book.id, uuid=book.uuid, title=book.title, **p) for p in passages
         ]
 
-    def notes(self, query):
-        rows = self.session.query(ub.ReadingNotebookEntry).filter_by(user_id=self.user.id)
+    def notes(self, query="", limit=5):
+        entry = ub.ReadingNotebookEntry
+        rows = self.session.query(entry).filter_by(user_id=self.user.id)
         if self.payload.get("selection") or self.payload.get("book_id"):
             # A notebook entry has no authoritative mapping to a Calibre spine boundary.
             # Keep notes out of spoiler-limited discussions, unless this turn is about notes.
             if self.payload.get("scope") != "notes" and "notes" not in (self.payload.get("sources") or []):
-                return []
-        exact = (
-            rows.filter(ub.ReadingNotebookEntry.search_text.contains(query.casefold(), autoescape=True))
-            .limit(5)
-            .all()
-        )
-        provider = notebook_semantic.configuration()
-        ranked, state = (
-            notebook_semantic.search(rows, self.user.id, provider, query, wait_for_index=True)
-            if provider
-            else ([], None)
-        )
-        if state and not exact:
-            raise ValueError("Note search unavailable")
-        return [
+                return [], {"status": "select_highlights_source"}
+        created = func.coalesce(func.nullif(entry.annotation["datetime"].as_string(), ""), entry.modified_at)
+        newest = rows.order_by(created.desc(), entry.id.desc())
+        if not query:
+            found = newest.limit(limit).all()
+            outcome = {"mode": "recent", "status": "found" if found else "empty_notebook"}
+        else:
+            if not rows.with_entities(entry.id).first():
+                return [], {"status": "empty_notebook"}
+            term = unicodedata.normalize("NFKC", query).casefold()
+            found = newest.filter(entry.search_text.contains(term, autoescape=True)).limit(limit).all()
+            provider = notebook_semantic.configuration()
+            mode, state = "words", None
+            if provider and len(found) < limit:
+                try:
+                    ranked, state = notebook_semantic.search(rows, self.user.id, provider, query, wait_for_index=True)
+                except (ValueError, OSError, OverflowError) as error:
+                    # Initial indexing calls the provider before search() can return a status.
+                    log.warning("Reading assistant note index unavailable (%s)", type(error).__name__)
+                    ranked, state = [], "unavailable"
+                if not state:
+                    mode = "words_and_concepts"
+                    found = list({r.id: r for r in [*found, *ranked]}.values())[:limit]
+            outcome = {"mode": mode, "status": "found" if found else "no_match"}
+            if state:
+                outcome["semantic_search"] = state
+        cards = [
             dict(
                 kind="note",
                 title=row.title,
                 document=row.document,
                 key=row.annotation_key,
                 page=row.annotation["page"],
+                date=row.annotation.get("datetime") or row.modified_at,
                 chapter=row.annotation["chapter"][:160],
                 text=row.annotation["text"][:1000],
                 note=row.annotation["note"][:500],
             )
-            for row in list({r.id: r for r in [*exact, *ranked]}.values())[:5]
+            for row in found
         ]
+        return cards, outcome
 
     def activity(self, period="month"):
         report = reading_activity.activity(self.user.id, period, 1, 1, session=self.session)

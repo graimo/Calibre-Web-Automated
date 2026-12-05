@@ -10,7 +10,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import scoped_session, sessionmaker, Session
 
 from cps import calibre_db, constants, db, notebook_semantic, reader_tools, ub
-from .test_reading_notebook import app_data, device
+from .test_reading_notebook import annotation, app_data, device, put
 
 pytestmark = pytest.mark.unit
 
@@ -301,6 +301,76 @@ def test_auto_discovers_missing_book_and_followup_can_focus_on_highlights(librar
     assert external == ["Moonrise"]
 
 
+def test_recent_highlights_use_reader_dates_and_work_without_embeddings(library, monkeypatch):
+    client, _, _ = library
+    lookups = []
+
+    def infer(_, packet, timeout):
+        if not packet["lookups"]:
+            return {"tool": "notes", "arguments": {"limit": 2}}
+        lookups.append(packet["lookups"][-1])
+        return {"tool": "answer", "arguments": {"text": "Ecco [1] e [2]." if packet["evidence"] else "Nessuna."}}
+
+    monkeypatch.setattr(notebook_semantic, "gateway_request", infer)
+    monkeypatch.setattr(notebook_semantic, "search", lambda *a, **kw: pytest.fail("Unexpected semantic search"))
+    assert put(client, [annotation(text="Private to the other reader")], user=2).status_code == 200
+    payload = {"question": "Quali sono le mie ultime due sottolineature?", "sources": ["notes"]}
+    assert turn(client, "1", payload)["sources"] == []
+    assert lookups[-1]["status"] == "empty_notebook"
+    assert put(client, [
+        annotation(text="Second", datetime="2026-12-02 08:00:00"),
+        annotation("c" * 32, text="First", datetime="2026-12-03 08:00:00"),
+        annotation("d" * 32, text="Old, edited today", datetime="2026-11-01 08:00:00",
+                   datetime_updated="2026-12-04 08:00:00"),
+    ]).status_code == 200
+    sources = turn(client, "2", payload)["sources"]
+    assert [(s["text"], s["date"]) for s in sources] == [
+        ("First", "2026-12-03 08:00:00"), ("Second", "2026-12-02 08:00:00")]
+    assert lookups[-1]["status"] == "found" and lookups[-1]["mode"] == "recent"
+
+
+def test_note_lookup_preserves_matches_when_semantic_indexing_fails(library, monkeypatch):
+    client, _, _ = library
+    assert put(client, [annotation(text="Il faro")]).status_code == 200
+    lookups = []
+
+    def infer(_, packet, timeout):
+        if not packet["lookups"]:
+            return {"tool": "notes", "arguments": {"query": packet["question"]}}
+        lookups.append(packet["lookups"][-1])
+        return {"tool": "answer", "arguments": {"text": "Ecco [1]." if packet["evidence"] else "Nessun risultato."}}
+
+    def fail_index(*args, **kwargs):
+        raise ValueError("Embedding unavailable")
+
+    monkeypatch.setattr(notebook_semantic, "gateway_request", infer)
+    monkeypatch.setattr(notebook_semantic, "search", fail_index)
+    assert turn(client, "1", {"question": "faro"})["sources"][0]["text"] == "Il faro"
+    assert lookups[-1]["status"] == "found" and lookups[-1]["mode"] == "words"
+    assert turn(client, "2", {"question": "montagna"})["sources"] == []
+    assert lookups[-1]["status"] == "no_match" and lookups[-1]["semantic_search"] == "unavailable"
+
+
+def test_bedrock_highlights_focus_reads_notes_before_offering_answer(monkeypatch):
+    from cps import reader_bedrock
+
+    def converse(client, model, system, prompt, max_tokens, toolConfig):
+        specs = {s["toolSpec"]["name"]: s["toolSpec"] for s in toolConfig["tools"]}
+        if not json.loads(prompt)["lookups"]:
+            assert set(specs) == {"notes"}
+            assert "query" not in specs["notes"]["inputSchema"]["json"]["required"]
+            return [{"toolUse": {"name": "notes", "input": {"limit": 3}}}]
+        assert "answer" in specs
+        return [{"toolUse": {"name": "answer", "input": {"text": "No annotations synced yet."}}}]
+
+    monkeypatch.setattr(reader_bedrock, "_chat", converse)
+    packet = dict(question="Le mie ultime tre sottolineature?", focus={"sources": ["notes"], "tools": ["notes"]},
+                  lookups=[], history=[], evidence=[], external=False, finish=False)
+    assert reader_bedrock._step(None, "test", packet) == {"tool": "notes", "arguments": {"limit": 3}}
+    packet["lookups"].append(dict(tool="notes", status="empty_notebook", numbers=[]))
+    assert reader_bedrock._step(None, "test", packet)["tool"] == "answer"
+
+
 def test_focused_discovery_can_propose_new_titles_without_forwarding_private_evidence(library, monkeypatch):
     from cps import zlibrary_catalog
 
@@ -325,9 +395,9 @@ def test_focused_discovery_can_propose_new_titles_without_forwarding_private_evi
         queries.append(query)
         return {"books": [{"title": "Moonrise"}]}
 
-    monkeypatch.setattr(reader_tools.ReaderTools, "notes", lambda self, query: [
+    monkeypatch.setattr(reader_tools.ReaderTools, "notes", lambda self, query: ([
         {"kind": "note", "title": "Private notebook", "text": "private phrase"}
-    ])
+    ], {"status": "found"}))
     monkeypatch.setattr(zlibrary_catalog, "search", search)
     monkeypatch.setattr(notebook_semantic, "gateway_request", infer)
     answer = turn(client, "1", {"question": "Suggest another sea novel", "sources": ["external", "notes"]})

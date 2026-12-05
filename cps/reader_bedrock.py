@@ -111,7 +111,8 @@ _DESCRIPTIONS = {
     "similar": "Find related books by subjects, author or series of a visible book.",
     "book": "Look up bibliographic details for a visible book.",
     "passages": "Read selected text or matching passages inside the reader’s allowed section boundary.",
-    "notes": "Find relevant private highlights and notes by concept or words.",
+    "notes": "Read this reader’s synced highlights and notes. For latest, recent or a general list, omit query "
+             "and set limit to the requested count (default 5, max 10). Supply query only for a topic or excerpt.",
     "activity": "Look up the reader’s synced reading statistics.",
     "external": "Search Z-Library using a short bibliographic term, optional format and language (English name).",
 }
@@ -119,11 +120,11 @@ _REQUIRED = {
     "answer": ["text"],
     "similar": ["book_id"],
     "book": ["book_id"],
-    "notes": ["query"],
     "external": ["query"],
 }
 _FIELDS = {
     "book_id": {"type": "integer", "minimum": 1},
+    "limit": {"type": "integer", "minimum": 1, "maximum": 10},
     "status": {"type": "string", "enum": ["unread", "in_progress", "finished"]},
     "period": {"type": "string", "enum": ["month", "year", "all"]},
 }
@@ -135,6 +136,9 @@ _READER_PROMPT = (
     "use relevant reading history and suggest up to three titles with reasons. Prefer the CWA catalog and use "
     "external when available if more titles are needed. Only send bibliographic terms to external search. "
     "Choose one tool per step. Use answer for the final reply, citing the supplied evidence numbers. "
+    "Use notes before answering questions about the reader’s highlights. For recent highlights call notes with "
+    "no search terms. Distinguish an empty synced notebook, no matching passages, and unavailable semantic search "
+    "using the lookup status. Do not infer a permission or sync failure from a missing match. "
     "Distinguish owned and external titles. Keep the reply readable on an e-reader."
 )
 
@@ -182,10 +186,10 @@ def _step(client, model, packet):
         allowed.discard("external")
     if packet["finish"]:
         allowed.clear()
-    specs = [
-        _tool_spec("answer", ["text"]),
-        *[_tool_spec(name, TOOLS[name]) for name in sorted(allowed)],
-    ]
+    specs = [_tool_spec(name, TOOLS[name]) for name in sorted(allowed)]
+    needs_note_lookup = allowed == {"notes"} and focus.get("sources") == ["notes"] and not packet["lookups"]
+    if not needs_note_lookup:
+        specs.insert(0, _tool_spec("answer", ["text"]))
     content = json.dumps(packet, ensure_ascii=False)
     if len(content) > 85000:
         raise ValueError("Reader request is too large")
@@ -200,7 +204,7 @@ def _step(client, model, packet):
     for block in blocks:
         call = block.get("toolUse", {})
         name = call.get("name")
-        if (name == "answer" or name in allowed) and isinstance(
+        if (name in allowed or (name == "answer" and not needs_note_lookup)) and isinstance(
             call.get("input"), dict
         ):
             return {"tool": name, "arguments": call["input"]}

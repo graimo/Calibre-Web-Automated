@@ -23,7 +23,7 @@ TOOLS = {
     "similar": {"book_id"},
     "book": {"book_id"},
     "passages": {"query"},
-    "notes": {"query"},
+    "notes": {"query", "limit"},
     "activity": {"period"},
     "external": {"query", "format", "language"},
 }
@@ -126,11 +126,15 @@ def _invoke(tools, name, args, allowed, bibliography, lookups, local_first):
     ):
         raise ValueError("Unknown operation")
     for key, value in args.items():
+        if name == "notes" and key == "limit":
+            if type(value) is not int or not 1 <= value <= 10:
+                raise ValueError("Invalid note limit")
+            continue
+        if name == "notes" and key == "query" and value == "":
+            continue
         if not (_positive(value) if key == "book_id" else _text(value, 200)):
             raise ValueError("Invalid argument")
-    if (name in ("similar", "book") and "book_id" not in args) or (
-        name in ("external", "notes") and "query" not in args
-    ):
+    if (name in ("similar", "book") and "book_id" not in args) or (name == "external" and "query" not in args):
         raise ValueError("Missing argument")
     if args.get("period", "month") not in ("month", "year", "all") or args.get("status", "unread") not in (
         "finished",
@@ -138,6 +142,9 @@ def _invoke(tools, name, args, allowed, bibliography, lookups, local_first):
         "unread",
     ):
         raise ValueError("Invalid filter")
+    if name == "notes":
+        hits, outcome = tools.notes(**args)
+        return hits, dict(tool=name, **outcome)
     if name == "external":
         term = _catalog_query(tools.payload, args["query"], bibliography)
         # A new title suggested after a broad catalog search may already be owned.
@@ -233,10 +240,10 @@ def converse(tools, history, include_transcript=False):
                     indexes.append(cards.index(card) + 1)
             result["numbers"] = indexes
             packet["lookups"].append(result)
-        except (ValueError, OSError, zlibrary_catalog.CatalogError):
-            packet["lookups"].append(
-                dict(tool=name if isinstance(name, str) and name in TOOLS else "unknown", unavailable=True)
-            )
+        except (ValueError, OSError, zlibrary_catalog.CatalogError) as error:
+            tool = name if isinstance(name, str) and name in TOOLS else "unknown"
+            log.warning("Reading assistant tool %s failed (%s)", tool, type(error).__name__)
+            packet["lookups"].append(dict(tool=tool, unavailable=True))
     raise ValueError("Assistant exceeded lookup limit")
 
 
