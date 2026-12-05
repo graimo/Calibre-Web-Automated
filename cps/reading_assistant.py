@@ -23,7 +23,7 @@ TOOLS = {
     "library": {"query", "concept", "status", "language", "format", "shelf", "shared_by"},
     "similar": {"book_id"},
     "book": {"book_id"},
-    "passages": {"query"},
+    "passages": {"query", "book_id"},
     "notes": {"query", "limit", "mode", "title", "author", "chapter", "favorite", "start_date", "end_date"},
     "activity": {"period"},
     "external": {"query", "format", "language"},

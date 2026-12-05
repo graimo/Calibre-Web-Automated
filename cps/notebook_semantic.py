@@ -241,19 +241,20 @@ def search(query, user_id, provider, phrase, wait_for_index=False):
     if not provider:
         return [], "unavailable"
     model_key = _digest("\n".join(provider))
-    rows = _indexed(query).all()
-    if not rows:
+    if query.with_entities(ub.ReadingNotebookEntry.id).first() is None:
         return [], None
+    rows = _indexed(query).yield_per(_batch_size)
     if any(not _is_current(cached, model_key, _digest(_passage(entry))) for entry, cached in rows):
         if not wait_for_index:
             return [], _schedule(user_id, provider, model_key)
         query.session.rollback()
         _index(user_id, provider, model_key)
-        rows = _indexed(query).all()
     try:
         needle, = _embed(provider, [phrase], timeout=15)
         ranked = []
         for entry, cached in rows:
+            if not _is_current(cached, model_key, _digest(_passage(entry))):
+                continue
             vector = array("f")
             vector.frombytes(cached.vector)
             if len(vector) != len(needle):

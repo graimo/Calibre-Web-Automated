@@ -398,6 +398,15 @@ def export():
 def assistant_settings():
     if not current_user.role_admin():
         abort(403)
+    from . import reader_epub_index
+    if request.method == "POST" and request.form.get("action") == "save_epub_index":
+        mib = request.form.get("cache_mib", type=int)
+        if mib is None or not 0 <= mib <= reader_epub_index.MAX_MIB:
+            abort(400)
+        reader_epub_index.save(request.form.get("index_epubs") == "on", mib)
+        flash(_("EPUB search settings saved."), "success")
+        return redirect(url_for(".assistant_settings"), code=303)
+    index_enabled, cache_mib = reader_epub_index.settings()
     saved = notebook_semantic.selected_chat_model()
     service = None
     tested = None
@@ -428,7 +437,8 @@ def assistant_settings():
             error = _("Bedrock could not answer using this model. Check the API key, model access and region, or choose a model that supports tool use.")
     return render_title_template("reading_assistant_settings.html", title=_("Reading assistant settings"),
                                  page="cwa-settings", service=service, saved=saved, choice=choice,
-                                 error=error, tested=tested)
+                                 error=error, tested=tested, index_enabled=index_enabled, cache_mib=cache_mib,
+                                 max_cache_mib=reader_epub_index.MAX_MIB, index_status=reader_epub_index.status())
 
 
 @notebook.route("/reading-assistant", methods=["GET", "POST"])

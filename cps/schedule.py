@@ -63,6 +63,8 @@ def register_scheduled_tasks(reconnect=True):
         timezone_info = datetime.datetime.now(datetime.timezone.utc).astimezone().tzinfo
         scheduler.schedule_tasks(tasks=get_scheduled_tasks(reconnect), trigger=CronTrigger(hour=start,
                                                    timezone=timezone_info))
+        from .reader_epub_index import schedule_scan
+        scheduler.schedule(func=schedule_scan, trigger=IntervalTrigger(minutes=15), name="Index EPUB text")
         _schedule_duplicate_scan(scheduler, timezone_info)
         end_time = calclulate_end_time(start, duration)
         scheduler.schedule(func=end_scheduled_tasks, trigger=CronTrigger(hour=end_time.hour, minute=end_time.minute,
@@ -78,6 +80,8 @@ def register_scheduled_tasks(reconnect=True):
 
 
 def register_startup_tasks():
+    from .reader_epub_index import schedule_scan
+    schedule_scan()
     scheduler = BackgroundScheduler()
 
     if scheduler:

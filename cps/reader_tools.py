@@ -2,13 +2,12 @@
 """The reading agent's entire tool surface. Every lookup runs as the requesting CWA reader."""
 
 from datetime import date
-from pathlib import Path
 import re
 import unicodedata
 
 from sqlalchemy import case, func, or_
 
-from . import config, db, library_feed, logger, notebook_semantic, reader_epub, reading_activity, ub, zlibrary_catalog
+from . import config, db, library_feed, logger, notebook_semantic, reader_epub, reader_epub_index, reading_activity, ub, zlibrary_catalog
 from .constants import ZLIBRARY_PENDING_IDENTIFIER
 
 log = logger.create()
@@ -186,43 +185,48 @@ class ReaderTools:
             card["synopsis"] = markup.get_text(" ", strip=True)[:800]
         return [card]
 
-    def _epub(self):
-        book = self._book(self.payload.get("book_id", 0))
-        if not book or book.uuid != self.payload.get("uuid") or not self.user.role_download():
+    def _epub(self, book_id=None):
+        bound = self.payload.get("book_id")
+        if not self.user.role_download() or (bound and book_id and bound != book_id):
+            raise reader_epub.Unavailable("Book text is unavailable")
+        book = self._book(bound or book_id or 0)
+        if not book or (bound and book.uuid != self.payload.get("uuid")):
             raise reader_epub.Unavailable("Book text is unavailable")
         data = next((d for d in book.data if d.format == "EPUB"), None)
-        if not data or not data.name or Path(data.name).name != data.name:
+        if not data:
             raise reader_epub.Unavailable("EPUB is unavailable")
-        root = Path(config.config_calibre_dir).resolve()
-        relative = Path(book.path) / (data.name + ".epub")
-        path = root / relative
-        if relative.is_absolute() or ".." in relative.parts or path.resolve() != path:
-            raise reader_epub.Unavailable("Invalid book location")
-        return book, path
+        return book, reader_epub.local_path(config.config_calibre_dir, book.path, data.name)
 
     def sections(self):
         book, path = self._epub()
-        stamp = edition_stamp(path)
+        stamp = reader_epub.edition_stamp(path)
         result = reader_epub.read(path)
-        if edition_stamp(path) != stamp:
+        if reader_epub.edition_stamp(path) != stamp:
             raise reader_epub.Unavailable("Edition changed")
         return stamp, result
 
-    def passages(self, query=""):
+    def passages(self, query="", book_id=None):
         if self.payload.get("selection"):
             return [dict(kind="selection", title="Selected passage", text=self.payload["selection"])]
-        if not self.payload.get("through"):
+        through = self.payload.get("through")
+        if not through:
+            if self.payload.get("book_id") or not book_id:
+                return []  # The book details view has no consent to read passages.
+            read = self.session.query(ub.ReadBook.read_status).filter_by(user_id=self.user.id, book_id=book_id).scalar()
+            if read != ub.ReadBook.STATUS_FINISHED:
+                return []
+        book, path = self._epub(book_id)
+        stamp = reader_epub.edition_stamp(path)
+        if through and stamp != self.payload["edition"]:
             return []
-        book, path = self._epub()
-        # Replacing an EPUB can reorder the spine even when the Calibre UUID stays the same.
-        if edition_stamp(path) != self.payload["edition"]:
+        # The final section of a finished title is available in a general library discussion.
+        passages = reader_epub_index.search(path, book.uuid, stamp, through, query) if query else None
+        if passages is None:
+            boundary = through or len(reader_epub.read(path))
+            passages = reader_epub.read(path, boundary, words(query))
+        if reader_epub.edition_stamp(path) != stamp:
             return []
-        passages = reader_epub.read(path, self.payload["through"], words(query))
-        if edition_stamp(path) != self.payload["edition"]:
-            return []
-        return [
-            dict(kind="passage", book_id=book.id, uuid=book.uuid, title=book.title, **p) for p in passages
-        ]
+        return [dict(kind="passage", book_id=book.id, uuid=book.uuid, title=book.title, **p) for p in passages]
 
     def notes(self, query="", limit=5, mode="hybrid", title="", author="", chapter="", favorite=None,
               start_date="", end_date=""):
@@ -332,10 +336,3 @@ class ReaderTools:
             )
             for b in result["books"][:5]
         ]
-
-
-def edition_stamp(path):
-    from hashlib import sha256
-
-    stat = path.stat()
-    return sha256(f"{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()[:32]

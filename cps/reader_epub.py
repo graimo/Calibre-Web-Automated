@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Bounded, read-only extraction from the spine of a local EPUB selected by the reader."""
 
+from hashlib import sha256
 from itertools import groupby
 from pathlib import Path
 from posixpath import dirname, join, normpath
@@ -12,6 +13,21 @@ from lxml import etree
 
 class Unavailable(ValueError):
     pass
+
+
+def local_path(root, book_dir, name):
+    if not name or Path(name).name != name:
+        raise Unavailable("Invalid EPUB location")
+    relative = Path(book_dir) / (name + ".epub")
+    path = Path(root).resolve() / relative
+    if relative.is_absolute() or ".." in relative.parts or path.resolve() != path:
+        raise Unavailable("Invalid EPUB location")
+    return path
+
+
+def edition_stamp(path):
+    stat = path.stat()
+    return sha256(f"{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()[:32]
 
 
 def _member(base, href):
@@ -119,21 +135,56 @@ def read(path, through=None, terms=()):
             if not 1 <= through <= len(sections):
                 raise Unavailable("Unknown EPUB section")
             matches = []
-            numbered = enumerate(sections[:through], 1)
-            for filename, group in groupby(numbered, key=lambda pair: pair[1][0]):
-                pieces, positions = _text_positions(_xml(archive, filename, budget))
-                for i, (_, title, start, stop) in group:
-                    begin = positions.get(start, -1)
-                    end = positions.get(stop, -1) if stop is not None else len(pieces)
-                    if begin < 0 or end < begin:
-                        raise Unavailable("Cannot verify chapter boundary")
-                    for paragraph in "".join(pieces[begin:end]).splitlines():
-                        text = " ".join(paragraph.split())[:1400]
-                        if text:
-                            score = sum(word in text.casefold() for word in terms)
-                            matches.append((score, i, title, text))
-                    matches.sort(key=lambda row: (row[0], row[1]), reverse=True)
-                    del matches[5:]
+            for i, title, section_text in _section_texts(archive, budget, sections[:through]):
+                for paragraph in section_text.splitlines():
+                    text = " ".join(paragraph.split())[:1400]
+                    if text:
+                        score = sum(word in text.casefold() for word in terms)
+                        matches.append((score, i, title, text))
+                matches.sort(key=lambda row: (row[0], row[1]), reverse=True)
+                del matches[5:]
             return [dict(section=i, chapter=title, text=text) for _, i, title, text in matches]
     except (OSError, BadZipFile, KeyError, RuntimeError, etree.XMLSyntaxError, ValueError) as exc:
         raise Unavailable("EPUB sections unavailable") from exc
+
+
+def _section_texts(archive, budget, sections):
+    numbered = enumerate(sections, 1)
+    for filename, group in groupby(numbered, key=lambda pair: pair[1][0]):
+        pieces, positions = _text_positions(_xml(archive, filename, budget))
+        for offset, (i, (_, title, start, stop)) in enumerate(group):
+            begin = positions.get(start, -1)
+            end = positions.get(stop, -1) if stop is not None else len(pieces)
+            if begin < 0 or end < begin:
+                raise Unavailable("Cannot verify chapter boundary")
+            # Front matter before the first TOC anchor belongs to the first section.
+            yield i, title, "".join(pieces[begin if offset else 0:end])
+
+
+def passages_for_index(path):
+    """Stream bounded chunks in reading order, preserving section boundaries and long paragraphs."""
+    try:
+        if path.stat().st_size > 128 * 1024 * 1024:
+            raise Unavailable("EPUB exceeds reading limit")
+        with ZipFile(path) as archive:
+            budget = [128 * 1024 * 1024]
+            sections = _spine(archive, budget)
+            if not sections or len(sections) > 1500:
+                raise Unavailable("Invalid EPUB spine")
+            for section, title, text in _section_texts(archive, budget, sections):
+                text = " ".join(text.split())
+                start = 0
+                while start < len(text):
+                    end = min(start + 2200, len(text))
+                    if end < len(text):
+                        space = text.rfind(" ", start + 1400, end + 1)
+                        if space >= 0:
+                            end = space
+                    yield section, title, text[start:end]
+                    if end == len(text):
+                        break
+                    # Keep sentence context across neighboring chunks without crossing a section.
+                    overlap = text.find(" ", end - 320, end)
+                    start = overlap + 1 if overlap >= 0 else end
+    except (OSError, BadZipFile, KeyError, RuntimeError, etree.XMLSyntaxError, ValueError) as exc:
+        raise Unavailable("EPUB cannot be indexed") from exc

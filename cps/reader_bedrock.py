@@ -119,7 +119,7 @@ _DESCRIPTIONS = {
                "similarity of title, authors, tags and synopsis. Combine with shelf, status, shared_by, format and language.",
     "similar": "Find related books by subjects, author or series of a visible book.",
     "book": "Look up bibliographic details for a visible book.",
-    "passages": "Read selected text or matching passages inside the reader’s allowed section boundary.",
+    "passages": "Search the text by meaning using query, within the selected book and confirmed section. In general library chat, provide a catalog book_id of a finished title. For unfinished books ask the reader to open Discuss and select the last section read.",
     "notes": "Read this reader’s synced highlights and notes. For latest, recent or a general list, omit query "
              "and set limit to the requested count (default 5, max 10). For a topic use mode concept or hybrid, "
              "for an exact excerpt use words. Filter the candidates by title, author, chapter, favorite or dates.",

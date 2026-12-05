@@ -914,6 +914,13 @@ class ReadingAssistantSettings(Base):
     chat_model = Column(String(2048), nullable=False)
 
 
+class ReaderEpubIndexSettings(Base):
+    __tablename__ = "reader_epub_index_settings"
+    id = Column(Integer, primary_key=True)
+    enabled = Column(Boolean, nullable=False)
+    cache_mib = Column(Integer, nullable=False)
+
+
 class ReadingAssistantQuota(Base):
     __tablename__ = "reading_assistant_quota"
     user_id = Column(Integer, ForeignKey("user.id", ondelete="CASCADE"), primary_key=True)

@@ -35,4 +35,18 @@
   {% endif %}
   {% if tested %}<p class="alert alert-success" role="status">{{ _('Bedrock responded using %(model)s.', model=tested) }}</p>{% endif %}
 {% endif %}
+<h2>{{ _('Search inside EPUBs') }}</h2>
+<form method="post">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <div class="checkbox"><label><input type="checkbox" name="index_epubs" {% if index_enabled %}checked{% endif %}> {{ _('Index the full text of every EPUB') }}</label></div>
+  <p class="help-block">{{ _('CWA sends book passages to the configured embedding provider and saves their vectors on the server. Bedrock charges for this processing. New and updated books are checked every 15 minutes.') }}</p>
+  <div class="form-group">
+    <label for="cache-mib">{{ _('Maximum RAM for cached EPUB vectors (MiB)') }}</label>
+    <input type="number" class="form-control" id="cache-mib" name="cache_mib" min="0" max="{{ max_cache_mib }}" step="1" required value="{{ cache_mib }}" aria-describedby="cache-help">
+    <p class="help-block" id="cache-help">{{ _('Books load from disk when searched. Use 0 for disk-only searches. Highlights stay searchable at every setting.') }}</p>
+  </div>
+  {% if index_enabled %}<p role="status">{% if index_status.state == 'scanning' %}{{ _('Indexing…') }}{% elif index_status.state == 'retry' %}{{ _('Indexing paused. CWA will retry automatically.') }}{% elif index_status.state == 'unconfigured' %}{{ _('Waiting for the library or the embedding provider.') }}{% endif %}
+    {{ _('Last scan: %(ready)s ready, %(errors)s unreadable. Cached vectors: %(mib)s MiB.', ready=index_status.ready, errors=index_status.errors, mib=index_status.cached_mib) }}</p>{% endif %}
+  <button type="submit" class="btn btn-primary" name="action" value="save_epub_index">{{ _('Save EPUB search settings') }}</button>
+</form>
 {% endblock %}
