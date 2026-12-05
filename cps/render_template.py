@@ -13,7 +13,7 @@ from werkzeug.local import LocalProxy
 from .cw_login import current_user
 from sqlalchemy.sql.expression import or_
 
-from . import config, constants, logger, ub
+from . import config, constants, db, logger, ub
 from .ub import User
 
 # CWA specific imports
@@ -278,6 +278,32 @@ def translations_missing_notification() -> None:
         return
 
 # Returns the template for rendering and includes the instance name
+def _book_sharers(template, context):
+    if template not in {"index.html", "search.html", "shelf.html", "author.html", "detail.html"}:
+        return {}
+    if not current_user.is_authenticated or current_user.is_anonymous:
+        return {}
+
+    books = [context.get("entry")]
+    for key in ("entries", "random"):
+        rows = context.get(key)
+        if isinstance(rows, (list, tuple)):
+            books.extend(getattr(row, "Books", row) for row in rows)
+    book_ids = list({book.id for book in books if isinstance(book, db.Books)})
+    if not book_ids:
+        return {}
+
+    grant = ub.OwnerGrant
+    sharers = {}
+    for start in range(0, len(book_ids), 500):
+        rows = (ub.session.query(grant.book_id, User.name)
+                .join(User, User.id == grant.granted_by_user_id)
+                .filter(grant.user_id == current_user.id, User.id != current_user.id,
+                        grant.book_id.in_(book_ids[start:start + 500])))
+        sharers.update(rows)
+    return sharers
+
+
 def render_title_template(*args, **kwargs):
     sidebar, simple = get_sidebar_config(kwargs)
     try:
@@ -371,10 +397,16 @@ def render_title_template(*args, **kwargs):
     except Exception as e:
         log.debug("[cwa-duplicates] Failed to build duplicate notification context: %s", str(e))
     try:
+        book_sharers = _book_sharers(args[0], kwargs)
+    except Exception as error:
+        log.debug("Could not load book sharing labels: %s", error)
+        book_sharers = {}
+    try:
         return render_template(instance=config.config_calibre_web_title, sidebar=sidebar, simple=simple,
                        accept=config.config_upload_formats.split(','),
                        magic_shelf_routes=magic_shelf_routes,
                        duplicate_notification=duplicate_notification,
+                       book_sharers=book_sharers,
                        *args, **kwargs)
     except PermissionError:
         log.error("No permission to access {} file.".format(args[0]))

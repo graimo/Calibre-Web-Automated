@@ -31,7 +31,7 @@ end
 local CWASync = WidgetContainer:extend{
     name = "cwasync",
     title = _("Login to CWA Server"),
-    version = "1.17.4",  -- Plugin version
+    version = "1.17.5",  -- Plugin version
 
     push_timestamp = nil,
     pull_timestamp = nil,

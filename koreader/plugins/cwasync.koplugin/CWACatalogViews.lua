@@ -11,6 +11,7 @@ local UIManager = require("ui/uimanager")
 local ffiutil = require("ffi/util")
 local lfs = require("libs/libkoreader-lfs")
 local _ = require("gettext")
+local T = ffiutil.template
 
 local Views = {}
 
@@ -77,33 +78,58 @@ end
 
 local function decorate(item)
     local row = item.entry
-    if not row or not row.cwa_remote or item.cwa_badge then return end
-    item.cwa_badge = TextWidget:new{
-        text = row.mandatory, face = Font:getFace("smallinfofont", 11),
-        max_width = math.max(1, math.floor(item.width * 0.7)), bold = true,
-        fgcolor = Blitbuffer.COLOR_BLACK,
-    }
+    if not row or not (row.cwa_remote or row.cwa_shared_by) or item.cwa_badge or item.cwa_sender then return end
+    local function label(text, ink)
+        return TextWidget:new{ text = text, face = Font:getFace("smallinfofont", 11),
+            truncate_with_ellipsis = true, bold = true, fgcolor = ink }
+    end
+    if row.cwa_remote then item.cwa_badge = label(row.mandatory, Blitbuffer.COLOR_BLACK) end
+    if row.cwa_shared_by then item.cwa_sender = label(row.cwa_shared_by, Blitbuffer.COLOR_WHITE) end
     local paint, free = item.paintTo, item.free
     item.paintTo = function(self, bb, x, y)
         paint(self, bb, x, y)
         local frame = self._cover_frame or (self[1] and self[1][1] and self[1][1][1])
         local cover = frame and frame.dimen
-        local label = self.cwa_badge
-        if not (cover and cover.x and cover.y and cover.w and cover.h and label) then return end
-        -- The remote badge sits inside the cover, above the native bottom markers.
-        if not row.finished then bb:lightenRect(cover.x, cover.y, cover.w, cover.h, 0.16) end
-        local size = label:getSize()
+        if not (cover and cover.x and cover.y and cover.w and cover.h) then return end
         local pad = Screen:scaleBySize(3)
-        if size.w + 2 * pad > cover.w or size.h * 3 > cover.h then return end
-        local left = cover.x + math.floor((cover.w - size.w) / 2)
-        local top = cover.y + math.floor(cover.h * 0.68)
-        bb:paintRect(left - pad, top - pad, size.w + 2 * pad, size.h + 2 * pad, Blitbuffer.COLOR_WHITE)
-        label:paintTo(bb, left, top)
+        local max_width = cover.w - 4 * pad
+        if max_width < 1 then return end
+        local function badge(widget, corner, background)
+            if widget.max_width ~= max_width then widget:setMaxWidth(max_width) end
+            local size = widget:getSize()
+            if size.h * 3 > cover.h then return end
+            local left = corner and (cover.x + cover.w - size.w - 2 * pad)
+                or (cover.x + math.floor((cover.w - size.w) / 2))
+            local top = cover.y + (corner and 2 * pad or math.floor(cover.h * 0.68))
+            bb:paintRect(left - pad, top - pad, size.w + 2 * pad, size.h + 2 * pad, background)
+            widget:paintTo(bb, left, top)
+        end
+        if self.cwa_badge then
+            if not row.finished then bb:lightenRect(cover.x, cover.y, cover.w, cover.h, 0.16) end
+            badge(self.cwa_badge, false, Blitbuffer.COLOR_WHITE)
+        end
+        if self.cwa_sender then badge(self.cwa_sender, true, Blitbuffer.COLOR_BLACK) end
     end
     item.free = function(self, ...)
         if self.cwa_badge then self.cwa_badge:free(); self.cwa_badge = nil end
+        if self.cwa_sender then self.cwa_sender:free(); self.cwa_sender = nil end
         return free(self, ...)
     end
+end
+
+local function listShareLabel(item, chooser)
+    if not item.cwa_shared_by or chooser.display_mode_type == "mosaic" then return end
+    local label = TextWidget:new{
+        text = T(_("Shared by %1"), item.cwa_shared_by), face = Font:getFace("smallinfofont", 14),
+        max_width = math.floor(Screen:getWidth() / 3), truncate_with_ellipsis = true,
+    }
+    local fitted, ellipsis = label:getFittedText()
+    label:free()
+    local byline = ellipsis and (fitted .. "…") or fitted
+    item.cwa_share_byline = byline
+    item.mandatory = item.mandatory and item.mandatory ~= ""
+        and T(_("%1 · %2"), byline, item.mandatory) or byline
+    item.file_mandatory = item.mandatory
 end
 
 local function remoteInfo(row, with_cover, covers)
@@ -283,6 +309,17 @@ function Views.install(plugin, callbacks, covers)
 
     local manager = package.loaded.bookinfomanager
     local BookList = require("ui/widget/booklist")
+    local book_rows = package.loaded["features/library/sui_book_rows"]
+    if book_rows then
+        wrap(book_rows, "build", function(original, item, dimen, options)
+            local byline = item.menu == fm.file_chooser and item.entry and item.entry.cwa_share_byline
+            if byline and options.settings.hide_file_info then
+                -- Keep the sender visible when file size and format are hidden.
+                options.settings.hide_file_info, options.fileinfo = false, byline
+            end
+            return original(item, dimen, options)
+        end, refs)
+    end
     if manager then
         wrap(manager, "getBookInfo", function(original, self, path, with_cover, ...)
             local row = remote[path]
@@ -349,11 +386,15 @@ function Views.install(plugin, callbacks, covers)
                     if row.remote then
                         row.cwa_remote = true
                         remote[row.path] = row
-                        files[#files + 1] = nativeRemote(row, collate, fm)
+                        local item = nativeRemote(row, collate, fm)
+                        listShareLabel(item, self)
+                        files[#files + 1] = item
                     else
                         local item = self:getListItem(nil, filename, row.path, attrs, collate)
                         if row.book then
                             local_books[row.path] = row
+                            item.cwa_shared_by = row.cwa_shared_by
+                            listShareLabel(item, self)
                             item.opened, item.percent_finished = row.reading.been_opened, row.reading.percent_finished
                             if row.series ~= "" and not item.doc_props then
                                 item.doc_props = { series = row.series, series_index = row.book.series_index }

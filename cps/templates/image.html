@@ -1,13 +1,25 @@
-{% macro book_cover(book, alt=None) -%}
+{% macro shared_badge(sharer) -%}
+    {%- if sharer -%}
+        <span class="cwa-shared-by" title="{{ _('Shared by %(user)s', user=sharer) }}">
+            <span class="glyphicon glyphicon-transfer" aria-hidden="true"></span>
+            <span class="sr-only">{{ _('Shared by %(user)s', user=sharer) }}</span>
+            <bdi class="cwa-shared-by-name" aria-hidden="true">{{ sharer }}</bdi>
+        </span>
+    {%- endif -%}
+{%- endmacro %}
+
+{% macro book_cover(book, alt=None, sharer=None) -%}
     {%- set image_title = book.title if book.title else book.name -%}
     {%- set image_alt = alt if alt else image_title -%}
     {% set srcset = book|get_cover_srcset %}
+    {% if sharer %}<span class="cwa-shared-cover">{% endif %}
     <img
         srcset="{{ srcset }}"
         src="{{ url_for('web.get_cover', book_id=book.id, resolution='og', c=book|last_modified) }}"
         alt="{{ image_alt }}"
         loading="lazy"
     />
+    {% if sharer %}{{ shared_badge(sharer) }}</span>{% endif %}
 {%- endmacro %}
 
 {% macro series(series, alt=None) -%}

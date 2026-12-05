@@ -95,6 +95,26 @@ def test_catalog_includes_empty_shelves_owned_by_the_signed_in_user(catalog_api)
     assert recipient["shelves"] == ["Favorites"]
 
 
+def test_book_cover_labels_use_only_the_recipients_sharing_history(catalog_api, monkeypatch):
+    _, state, _ = catalog_api
+    templates = import_module("cps.render_template")
+    visible = calibre_db.session.get(db.Books, 7)
+    own_book = calibre_db.session.get(db.Books, 9)
+    state.add_all([
+        ub.OwnerGrant(book_id=visible.id, user_id=2, granted_by_user_id=1),
+        ub.OwnerGrant(book_id=own_book.id, user_id=2),
+    ])
+    state.commit()
+    monkeypatch.setattr(templates, "current_user", state.get(ub.User, 2))
+    assert templates._book_sharers("index.html", {
+        "entries": [SimpleNamespace(Books=visible), SimpleNamespace(Books=own_book)],
+        "random": False,
+    }) == {visible.id: "owner"}
+    assert templates._book_sharers("detail.html", {"entry": visible}) == {visible.id: "owner"}
+    monkeypatch.setattr(templates, "current_user", state.get(ub.User, 1))
+    assert templates._book_sharers("detail.html", {"entry": visible}) == {}
+
+
 def test_browsing_lists_visible_books_in_other_formats_without_changing_epub_sync(catalog_api):
     client, _, _ = catalog_api
     books = calibre_db.session

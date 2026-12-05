@@ -523,6 +523,8 @@ When you return to the Library while connected, it refreshes a catalog that is a
 
 **CWA shelves** lists the shelves of the CWA account connected to CWASync. **To Be Read** shows titles with the **New** badge, using the reading state on the Kindle and in CWA. Library sync keeps the automatic entries in the KOReader **To Be Read** collection aligned with that status and preserves manual entries.
 
+Received books show the sender on their cover in CWA and in the SimpleUI mosaic. In the Kindle list, look for **Shared by** beside the book. On CWA’s sidebar, **Reading Notebook** collects your backed-up highlights and notes. To send existing annotations, choose **CWA Progress Sync → Reading Notebook → Back up existing highlights now** in KOReader. While reading, **Book passages** opens the current book’s highlights and notes and jumps to a selected passage.
+
 While reading a shared EPUB in KOReader, open **CWA Progress Sync → Shared highlights**. Choose **Share my highlights for this book** to publish your highlighted passages to your co-readers. **Show co-readers’ highlights** adds gray underlines and a small speech bubble to the page. **Browse shared passages** lists their authors and jumps to the selected passage. Sharing requires the same EPUB edition and can be turned off for each book. Personal notes stay private.
 
 To enable **Search Z-Library**, sign in to CWA as an administrator and open **Admin → CWA Settings → Z-Library account**. Enter the HTTPS address, email and password you use for Z-Library, then choose **Connect**. CWA saves the encrypted session. Signed-in CWA users share it for searches on the web and in KOReader. If it expires, return to the same page and sign in again.

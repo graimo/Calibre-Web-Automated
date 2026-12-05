@@ -1025,6 +1025,7 @@ local function catalogRows(plugin, state, getView)
             local display_filename = remote and title:gsub("[/\\%c]", " ")
             local row = {
                 title = title, author = author, series = series, book = book, remote = remote, is_file = true,
+                cwa_shared_by = shared:find("%S") and shared:gsub("%c", " ") or nil,
                 size = edition and edition.size or nil,
                 modified = modified,
                 finished = reading.status == "complete", reading = reading,
@@ -1039,6 +1040,10 @@ local function catalogRows(plugin, state, getView)
                 if active then badge = percent and T(_("Downloading %1%"), percent) or _("Downloading…") end
                 row.badge = badge
                 row.mandatory = badge
+                if row.cwa_share_byline then
+                    row.mandatory = T(_("%1 · %2"), row.cwa_share_byline, badge)
+                    row.file_mandatory = row.mandatory
+                end
                 if not state.native then
                     local label = row.finished and _("Read") or (not reading.been_opened and _("New"))
                     if label then row.mandatory = T(_("%1 · %2"), badge, label) end
