@@ -35,7 +35,9 @@ def _token_file():
 
 
 def bedrock_enabled():
-    return bool(_token_file() or (reader_bedrock.region() and reader_bedrock.default_model()))
+    return bool(_token_file() or (
+        reader_bedrock.has_api_key() and reader_bedrock.region() and reader_bedrock.default_model()
+    ))
 
 
 def selected_chat_model():

@@ -542,14 +542,12 @@ To search backed-up annotations on the Kindle, open **CWA Progress Sync → Read
 
 | Variable | Value |
 | --- | --- |
-| `AWS_ACCESS_KEY_ID` | Access key ID for the IAM identity dedicated to CWA |
-| `AWS_SECRET_ACCESS_KEY` | Secret key for that identity |
-| `AWS_SESSION_TOKEN` | Session token when using temporary AWS credentials |
+| `AWS_BEARER_TOKEN_BEDROCK` | The API key from the Amazon Bedrock console, copied in full as the value |
 | `CWA_AWS_REGION` | Bedrock region, for example `eu-central-1` |
 | `CWA_CHAT_MODEL` | Authorized Claude model or inference profile supporting tool use, for example `eu.anthropic.claude-sonnet-4-6` in Frankfurt |
 | `CWA_CHAT_MODELS` | Optional comma-separated list of additional permitted chat model or profile IDs |
 
-Permit `bedrock:InvokeModel` for the chosen chat model (or its inference profile and backing models) and `amazon.titan-embed-text-v2:0` for semantic highlight search. Supply credentials at runtime. Keep the CWA container isolated from private SynoAI networks, volumes and credentials. When migrating from the two-container setup, remove `CWA_INFERENCE_TOKEN_FILE` from CWA to select direct access. Existing installations with a service token continue to use their isolated inference service.
+If upgrading from the direct IAM setup, replace the assistant’s `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` variables with `AWS_BEARER_TOKEN_BEDROCK`. Enter only the key value, without a `Bearer ` prefix. The key needs `bedrock:InvokeModel` for the chosen chat model (or its inference profile and backing models) and `amazon.titan-embed-text-v2:0` for semantic highlight search. Keep the key in the container environment. Replace it when it expires. Keep the CWA container isolated from private SynoAI networks, volumes and credentials. When migrating from the two-container setup, remove `CWA_INFERENCE_TOKEN_FILE` from CWA to select direct access. Existing installations with a service token continue to use their isolated inference service.
 
 In **Admin → CWA Settings → Reading assistant settings**, select a model and press **Test connection**. The test sends a small synthetic tool request to Bedrock. **Save model** applies the selection to web and Kindle readers. **Use server default** follows `CWA_CHAT_MODEL`. To test your library, open **Reading assistant → My library** and ask for two unread books. On the Kindle enable **KOReader Sync (CWA Plugin)** on the server, then choose **Ask AI** in the SimpleUI magnifier while online. To check embeddings, search for a concept from a backed-up highlight in **Reading Notebook → By concept**.
 

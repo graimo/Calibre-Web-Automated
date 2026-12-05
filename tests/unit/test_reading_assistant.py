@@ -430,16 +430,70 @@ def test_cached_answers_and_followups_respect_revocation(library, monkeypatch):
 
 
 @pytest.fixture
-def direct_bedrock(monkeypatch):
+def bedrock_env(monkeypatch):
+    monkeypatch.delenv('CWA_INFERENCE_TOKEN_FILE', raising=False)
+    monkeypatch.setenv('CWA_AWS_REGION', 'eu-central-1')
+    monkeypatch.setenv('AWS_BEARER_TOKEN_BEDROCK', 'fixture-bedrock-api-key')
+    for name in ('AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('CWA_CHAT_MODEL', 'default-model')
+    monkeypatch.setenv('CWA_CHAT_MODELS', 'second-model, default-model')
+
+
+def test_direct_bedrock_sends_only_api_key(bedrock_env, monkeypatch, caplog):
+    import logging
+    from urllib.parse import urlsplit
+    from botocore.session import Session as SDKSession
+    from cps import reader_bedrock
+
+    def unexpected_iam_lookup(*args):
+        pytest.fail('Looked for ambient AWS credentials')
+
+    monkeypatch.setattr(SDKSession, '_create_credential_resolver', unexpected_iam_lookup)
+    monkeypatch.setenv('AWS_ENDPOINT_URL_BEDROCK_RUNTIME', 'https://override.invalid')
+    caplog.set_level(logging.DEBUG)
+
+    class RequestChecked(Exception):
+        pass
+
+    def inspect_request(request, **kwargs):
+        assert urlsplit(request.url).netloc == 'bedrock-runtime.eu-central-1.amazonaws.com'
+        assert request.headers['Authorization'] == b'Bearer fixture-bedrock-api-key'
+        assert 'X-Amz-Security-Token' not in request.headers
+        raise RequestChecked
+
+    client = reader_bedrock._client(5)
+    try:
+        client.meta.events.register('before-send.bedrock-runtime', inspect_request)
+        with pytest.raises(RequestChecked):
+            client.converse(modelId='default-model', messages=[{'role': 'user', 'content': [{'text': 'test'}]}])
+        with pytest.raises(RequestChecked):
+            client.invoke_model(modelId=reader_bedrock.TITAN, body=b'{}')
+    finally:
+        client.close()
+    assert 'fixture-bedrock-api-key' not in caplog.text
+
+
+def test_missing_bedrock_key_reports_setup_even_with_iam_keys(app_data, bedrock_env, monkeypatch):
+    from cps import reader_bedrock
+
+    monkeypatch.delenv('AWS_BEARER_TOKEN_BEDROCK')
+    monkeypatch.setenv('AWS_ACCESS_KEY_ID', 'fixture-access-id')
+    monkeypatch.setenv('AWS_SECRET_ACCESS_KEY', 'fixture-secret')
+    assert not notebook_semantic.bedrock_enabled()
+    with pytest.raises(ValueError, match='AWS_BEARER_TOKEN_BEDROCK'):
+        reader_bedrock._client(5)
+    client, state = app_data
+    state.get(ub.User, 1).role |= constants.ROLE_ADMIN
+    state.commit()
+    assert 'AWS_BEARER_TOKEN_BEDROCK' in client.get('/reading-assistant/settings', headers={'X-Test-User': '1'}).text
+
+
+@pytest.fixture
+def direct_bedrock(bedrock_env, monkeypatch):
     from botocore.stub import Stubber
     from cps import reader_bedrock
 
-    monkeypatch.delenv('CWA_INFERENCE_TOKEN_FILE', raising=False)
-    monkeypatch.setenv('CWA_AWS_REGION', 'eu-central-1')
-    monkeypatch.setenv('AWS_ACCESS_KEY_ID', 'test-id')
-    monkeypatch.setenv('AWS_SECRET_ACCESS_KEY', 'test-secret')
-    monkeypatch.setenv('CWA_CHAT_MODEL', 'default-model')
-    monkeypatch.setenv('CWA_CHAT_MODELS', 'second-model, default-model')
     client = reader_bedrock._client(5)
     assert client.meta.endpoint_url == 'https://bedrock-runtime.eu-central-1.amazonaws.com'
     monkeypatch.setattr(reader_bedrock, '_client', lambda timeout: client)
@@ -465,6 +519,7 @@ def test_direct_model_for_admin_and_kindle(library, direct_bedrock):
     page = client.get(path, headers=admin).text
     csrf_key = re.search(r'name="csrf_token" value="([^"]+)"', page)[1]
     assert page.count('value="second-model"') == 1
+    assert 'fixture-bedrock-api-key' not in page
     form = dict(csrf_token=csrf_key, model='second-model')
     expected = dict(modelId='second-model', messages=ANY, system=ANY, inferenceConfig=ANY, toolConfig=ANY)
     def reply(tool, arguments):

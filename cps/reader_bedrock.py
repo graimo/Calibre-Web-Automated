@@ -2,14 +2,18 @@
 """Direct Bedrock inference for the reading assistant. Reader data and tools stay in CWA."""
 
 import json
+import logging
 import os
 from contextlib import closing
 
-import boto3
 from botocore.config import Config
+from botocore.credentials import CredentialResolver
 from botocore.exceptions import BotoCoreError, ClientError
+from botocore.session import get_session
 
 TITAN = "amazon.titan-embed-text-v2:0"
+# SDK debug output includes prepared authorization headers and reader prompts.
+logging.getLogger("botocore").setLevel(logging.WARNING)
 
 
 def region():
@@ -25,6 +29,10 @@ def default_model():
     return os.getenv("CWA_CHAT_MODEL", "").strip()
 
 
+def has_api_key():
+    return bool(os.getenv("AWS_BEARER_TOKEN_BEDROCK", "").strip())
+
+
 def models():
     default = default_model()
     additional = os.getenv("CWA_CHAT_MODELS", "").split(",")
@@ -37,19 +45,16 @@ def models():
 
 
 def _client(timeout):
-    # Use the identity assigned to the CWA container, never an implicit host profile or metadata service.
-    key = os.getenv("AWS_ACCESS_KEY_ID")
-    secret = os.getenv("AWS_SECRET_ACCESS_KEY")
-    if not key or not secret:
-        raise ValueError("Missing CWA Bedrock credentials")
-    return boto3.session.Session().client(
+    if not has_api_key():
+        raise ValueError("Missing Bedrock API key (AWS_BEARER_TOKEN_BEDROCK)")
+    session = get_session()
+    # The SDK otherwise looks for IAM credentials (including instance metadata) even for bearer auth.
+    session.register_component("credential_provider", CredentialResolver([]))
+    return session.create_client(
         "bedrock-runtime",
         region_name=region(),
-        aws_access_key_id=key,
-        aws_secret_access_key=secret,
-        aws_session_token=os.getenv("AWS_SESSION_TOKEN") or None,
         config=Config(
-            signature_version="v4",
+            signature_version="bearer",
             connect_timeout=3,
             read_timeout=timeout,
             retries={"total_max_attempts": 2},

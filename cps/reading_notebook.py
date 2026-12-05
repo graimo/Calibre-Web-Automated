@@ -404,7 +404,7 @@ def assistant_settings():
     error = None
     choice = saved
     if not notebook_semantic.bedrock_enabled():
-        error = _("Set CWA_AWS_REGION and CWA_CHAT_MODEL in the CWA container environment to enable Bedrock.")
+        error = _("Set AWS_BEARER_TOKEN_BEDROCK (your Bedrock API key), CWA_AWS_REGION and CWA_CHAT_MODEL in the CWA container environment.")
     else:
         try:
             service = notebook_semantic.gateway_request("/models", {}, 4)
@@ -423,7 +423,7 @@ def assistant_settings():
             reply = notebook_semantic.gateway_request("/test", {"chat_model": choice or service["default"]}, 40)
             tested = reply["model"]
         except (OSError, ValueError, RequestException):
-            error = _("Bedrock did not complete the test. Check the AWS credentials, region, model permissions and network connection.")
+            error = _("Bedrock did not complete the test. Check that the Bedrock API key is valid, the model is authorized in the selected region and CWA can reach Bedrock.")
     return render_title_template("reading_assistant_settings.html", title=_("Reading assistant settings"),
                                  page="cwa-settings", service=service, saved=saved, choice=choice,
                                  error=error, tested=tested)
