@@ -120,16 +120,47 @@ def _catalog_query(payload, query, bibliography):
         author = book.get("authors") or book.get("author") or ""
         if term in (title.casefold(), author.casefold(), f"{title} {author}".casefold()):
             return query.strip()
-    # For a new recommendation let the model choose a title in a clean context. In particular,
-    # the proposed query from the main conversation is deliberately absent from this request.
+    if reader_recommendations.asks_for_books(payload["question"]):
+        return None  # Resolve new suggestions together, by title and author.
+    # Independently verify a new term without disclosing the proposed text. A
+    # different guess is not permission to search for a different book.
     packet = dict(question=payload["question"], focus={"catalog_query": True, "titles": bibliography[-16:]},
                   history=[], evidence=[], lookups=[], external=True, finish=False)
     reply = notebook_semantic.gateway_request("/reader/step", packet, 42)
     args = reply.get("arguments")
     term = args.get("query") if reply.get("tool") in ("external", "search_zlibrary") and isinstance(args, dict) else None
-    if not _text(term, 160) or len(term.split()) > 14 or not re.fullmatch(r"[\w\s.,'’&:!?()–—-]+", term):
-        raise ValueError("No bibliographic search term")
-    return term.strip()
+    if (_text(term, 160) and len(term.split()) <= 14 and re.fullmatch(r"[\w\s.,'’&:!?()–—-]+", term)
+            and term.casefold().split() == query.casefold().split()):
+        return term.strip()
+    return None
+
+
+def _search_zlibrary(tools, args, bibliography, lookups, local_first):
+    query = args["query"].strip()
+    if local_first:
+        # A previous library lookup may have been broad or filtered.
+        matches = tools.exact_title(query)
+        if not matches:
+            for book in bibliography:
+                author = book.get("authors") or book.get("author")
+                if author and f"{book['title']} {author}".casefold() == query.casefold():
+                    matches = [c for c in tools.exact_title(book["title"]) if c["authors"].casefold() == author.casefold()]
+                    if matches:
+                        break
+        if matches:
+            return matches, dict(tool="library", query=query, found_before_external=True, status="already_in_library")
+    term = _catalog_query(tools.payload, query, bibliography)
+    if term is None:
+        return [], dict(tool="search_zlibrary", status="needs_public_title",
+                        next_step="Provide title and author in answer.recommendations, or ask which title the reader means.")
+    filters = {k: args[k].lower() for k in ("language", "format") if k in args}
+    for previous in lookups:
+        if (previous.get("tool") == "search_zlibrary" and previous.get("query", "").casefold() == term.casefold()
+                and previous.get("language", "") == filters.get("language", "")
+                and previous.get("format", "epub") == filters.get("format", "epub")):
+            return [], dict(previous)
+    hits = tools.external(query=term, **filters)
+    return hits, dict(tool="search_zlibrary", query=term, status="found" if hits else "no_match", **filters)
 
 
 def _invoke(tools, name, args, allowed, bibliography, lookups, local_first, anchors):
@@ -179,17 +210,7 @@ def _invoke(tools, name, args, allowed, bibliography, lookups, local_first, anch
         hits, outcome = tools.notes(**args)
         return hits, dict(tool=name, **outcome)
     if name == "search_zlibrary":
-        term = _catalog_query(tools.payload, args["query"], bibliography)
-        # A new title suggested after a broad catalog search may already be owned.
-        # Surface that edition first; a subsequent lookup can still request alternatives.
-        checked = any(item.get("tool") == "library" and item.get("query", "").casefold() == term.casefold()
-                      and "numbers" in item for item in lookups)
-        if local_first and not checked:
-            matches = tools.exact_title(term)
-            if matches:
-                return matches, dict(tool="library", query=term, found_before_external=True)
-        hits = tools.external(**{**args, "query": term})
-        return hits, dict(tool=name, query=term, status="found" if hits else "no_match")
+        return _search_zlibrary(tools, args, bibliography, lookups, local_first)
     lookup = {"tool": name}
     if name == "library" and args.get("query"):
         lookup["query"] = args["query"]
@@ -217,7 +238,9 @@ def converse(tools, history, trace, renew, include_transcript=False):
     named_catalog = re.search(r"\bz[ -]?lib(?:rary)?\b", question)
     search_request = re.search(r"\b(?:cerc\w*|trov\w*|scaric\w*|search|find|look up|download)\b", question)
     negated = re.search(r"\b(?:non|senza|not|never|without|don't|avoid)\b", question)
-    catalog_requested = "external" in sources and (sources == {"external"} or bool(named_catalog and search_request and not negated))
+    suggesting = reader_recommendations.asks_for_books(question)
+    catalog_requested = ("external" in sources and not suggesting
+                         and (sources == {"external"} or bool(named_catalog and search_request and not negated)))
     local_first = not catalog_requested and "library" in sources and "external" in sources and "external" not in p
     focus = {"sources": sorted(sources), "library_first": local_first, "catalog_requested": catalog_requested}
     tables = reader_query.tables_for(sources, p)
@@ -270,6 +293,12 @@ def converse(tools, history, trace, renew, include_transcript=False):
     previous_titles += _bibliography(c for turn in history for c in turn.get("sources", []))
     packet = dict(question=p["question"], focus=focus, history=history, lookups=[])
     resolve_suggestions = "external" in sources and "external" not in p
+    own_library = re.search(r"\b(?:mia (?:libreria|biblioteca|collezione)|miei (?:libri|scaffali)|my (?:library|shelves|books))\b", question)
+    new_only = resolve_suggestions and suggesting and (
+        bool((named_catalog or (search_request and not own_library)) and not negated)
+        or bool(re.search(r"\b(?:che non (?:ho|possiedo)|not (?:in my library|already owned))\b", question)
+                and not re.search(r"\b(?:senza|without|never|avoid|non (?:cercare|usare))\b", question))
+    )
     if resolve_suggestions:
         focus["resolve_suggestions"] = True
     # A recommendation made on the final step still gets one synthesis with the verified editions.
@@ -297,16 +326,22 @@ def converse(tools, history, trace, renew, include_transcript=False):
                 return {"state": "unavailable_book"}
             answer = args["text"].strip()
             if (resolve_suggestions and "recommendation_results" not in focus and (
-                args.get("recommendations") or ("recommendations" not in args and not catalog_requested
+                args.get("recommendations") or new_only or ("recommendations" not in args and not catalog_requested
                     and reader_recommendations.needs_shortlist(question, answer, cards))
             )):
                 bibliography = previous_titles + _bibliography(cards)
                 books = reader_recommendations.shortlist(p["question"], args.get("recommendations"), bibliography,
                                                          private_context=bool(history or cards or packet["lookups"]))
-                if books:
-                    focus["recommendation_results"] = reader_recommendations.resolve(
-                        tools, books, cards, check_library="library" in sources, trace_ref=trace["ref"], extra_editions=extra_editions)
-                    continue
+                options = dict(check_library="library" in sources, trace_ref=trace["ref"],
+                               extra_editions=extra_editions, new_only=new_only)
+                results = reader_recommendations.resolve(tools, books, cards, **options)
+                if books and new_only and not results:
+                    # All suggestions were already owned. Give discovery one bounded
+                    # chance to fill the list with different verified works.
+                    alternatives = reader_recommendations.shortlist(p["question"], [], bibliography + books, private_context=True)
+                    results = reader_recommendations.resolve(tools, alternatives, cards, **options)
+                focus["recommendation_results"] = results
+                continue
             if (catalog_requested and not cards and "recommendation_results" not in focus and packet["lookups"]
                     and all(item.get("problem") for item in packet["lookups"])):
                 with force_locale(tools.user.locale or "en"):
@@ -363,7 +398,7 @@ def converse(tools, history, trace, renew, include_transcript=False):
                     indexes.append(cards.index(card) + 1)
                 else:
                     result["more"] = True
-            result["numbers"] = indexes
+            result.setdefault("numbers", indexes)
             packet["lookups"].append(result)
             log.info("Reading assistant ref=%s step=%d tool=%s status=%s sources=%d elapsed_ms=%d",
                      trace["ref"], step + 1, trace["tool"], result.get("status", "completed"),

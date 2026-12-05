@@ -167,8 +167,9 @@ _READER_PROMPT = (
     "For a request to quote more, read on, or show a wider passage, call expand_passage on the earlier cited passage. "
     "Quote the returned text faithfully, cite its number, and point to the full source if it exceeds the reply budget. "
     "For plot questions use only the supplied passages, or ask the reader to select a section. For recommendations "
-    "use relevant reading history and suggest up to three titles with reasons. Prefer the CWA catalog and use "
-    "search_zlibrary when the reader asks to search there or more titles are needed. "
+    "use relevant reading history and suggest up to three titles with reasons. Books already owned or discussed "
+    "can explain the reader's taste. When asked for new books, choose different works. "
+    "Use search_zlibrary for catalog lookups. "
     "This tool searches the live catalog. Report a connection or configuration problem only when a lookup returned one. "
     "An empty result means no matching editions. The reader selects an edition and confirms import into CWA. "
     "Only send bibliographic terms to external search. "
@@ -234,8 +235,9 @@ def _step(client, model, packet, max_tokens):
     if focus.get("catalog_query"):
         allowed = {"search_zlibrary"}
         prompt = (
-            "Choose one public bibliographic title, author or subject for external search. Use only the "
-            "question and supplied bibliographic records. Exclude personal details. Use answer if unsuitable."
+            "Identify the public title, author or subject the current question asks to look up. Use bibliographic "
+            "records only to resolve an explicit reference. Do not pick a different title as a fallback. "
+            "Exclude personal details. Use answer if the intended search is unclear."
         )
     if not packet["external"]:
         allowed.discard("search_zlibrary")
@@ -253,7 +255,9 @@ def _step(client, model, packet, max_tokens):
         discover = focus.get("resolve_suggestions") and "recommendation_results" not in focus
         if focus.get("catalog_shortlist"):
             prompt = ("Pick up to three relevant, real books using only the reader's question and the supplied "
-                      "bibliographic records. Fill recommendations with published titles and author names. "
+                      "bibliographic records. Those records describe earlier results and the reader's context. "
+                      "For a discovery request, use them to understand taste and propose other works. "
+                      "Fill recommendations with published titles and author names. "
                       "Use the reader's language for titles where available. Never include personal details.")
             specs = []
             allowed.clear()
@@ -261,13 +265,16 @@ def _step(client, model, packet, max_tokens):
         elif discover:
             prompt += (" When proposing a book to read, always use the answer tool and list every suggested title "
                        "and author in recommendations. CWA searches for these suggestions and checks each edition "
-                       "before delivering your reply. Use search_zlibrary directly for requested catalog searches. "
+                       "before delivering your reply. For a request for suggestions, use recommendations even if "
+                       "the reader mentions Z-Library. An already_in_library result means the reader has that work. "
+                       "Choose a different work when the reader asks for discoveries. "
                        "Do not ask the reader to search for the books. For other questions or when the reader "
                        "rules out external search use an empty list.")
         if "recommendation_results" in focus:
             prompt += (" Recommend only the books in focus.recommendation_results, give a brief reason for each, "
                        "and cite its verified edition numbers. Distinguish books already owned, unverified editions and "
-                       "temporary search problems. The reader can open the edition tiles. Never invent an import link.")
+                       "temporary search problems. If the list is empty, say no suggested edition was verified. "
+                       "The reader can open the edition tiles. Never invent an import link.")
         fields = ["text", "recommendations"] if discover else ["text"]
         answer = _tool_spec("answer", fields)
         answer["toolSpec"]["inputSchema"]["json"]["required"] = fields

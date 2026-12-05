@@ -51,14 +51,18 @@ def _matches(book, edition):
     return any(_key(book['title']) == _key(t) for t in titles) and set(_key(book['author']).split()).issubset(authors)
 
 
+def asks_for_books(question):
+    requests_books = (re.search(r"\b(?:consigli\w*|sugger\w*|propon\w*|propor\w*|raccomand\w*|recommend\w*|suggest\w*)\b", question, re.I)
+                      and re.search(r"\b(?:libr[io]|romanz[io]|lettur[ae]|book[s]?|novel[s]?|read)\b", question, re.I))
+    asks_what_to_read = re.search(r"\b(?:cosa|che libro) (?:posso |dovrei )?leggere\b|what should i read", question, re.I)
+    return bool(requests_books or asks_what_to_read)
+
+
 def needs_shortlist(question, answer, cards):
     # A prose-only model can skip structured output. Recover suggestions without forwarding
     # any part of its answer, including apparent titles, to the public catalog.
-    asks_for_books = (re.search(r"\b(?:consigli\w*|suggeri\w*|raccomand\w*|recommend\w*|suggest\w*)\b", question, re.I)
-                      and re.search(r"\b(?:libr[io]|romanz[io]|lettur[ae]|book[s]?|novel[s]?|read)\b", question, re.I))
-    asks_what_to_read = re.search(r"\b(?:cosa|che libro) (?:posso |dovrei )?leggere\b|what should i read", question, re.I)
     proposes_title = re.search(r"\b(?:ti consiglio|ti suggerisco|i recommend|i suggest)\b[^\n]{0,80}\*\*", answer, re.I)
-    if not (asks_for_books or asks_what_to_read or proposes_title):
+    if not (asks_for_books(question) or proposes_title):
         return False
     known = {_key(c['title']) for c in cards if c.get('kind') in ('book', 'external') and c.get('title')}
     has_reference = any(0 < int(i) <= len(cards) and cards[int(i) - 1].get('kind') in ('book', 'external')
@@ -68,20 +72,33 @@ def needs_shortlist(question, answer, cards):
 
 def shortlist(question, proposed, bibliography, private_context):
     books = _candidates(proposed)
+
+    def grounded(book):
+        return ((book['title'].casefold() in question.casefold() and book['author'].casefold() in question.casefold())
+                or any(book['title'].casefold() == item['title'].casefold()
+                       and book['author'].casefold() == (item.get('authors') or item.get('author') or '').casefold()
+                       for item in bibliography))
+
     # The main model may have seen notes, EPUB passages or private conversation history.
     # Only a clean context may invent public names to send to another service.
-    if books and (not private_context or all(
-        (b['title'].casefold() in question.casefold() and b['author'].casefold() in question.casefold())
-        or any(b['title'].casefold() == item['title'].casefold()
-               and b['author'].casefold() == (item.get('authors') or item.get('author') or '').casefold()
-               for item in bibliography) for b in books
-    )):
+    if books and (not private_context or all(grounded(b) for b in books)):
         return books
     packet = dict(question=question, focus=dict(catalog_shortlist=True, titles=bibliography[-16:]),
                   history=[], lookups=[], evidence=[], external=True, finish=False)
     reply = notebook_semantic.gateway_request('/reader/step', packet, 42)
     args = reply.get('arguments') or {}
-    return _candidates(args.get('recommendations')) if reply.get('tool') == 'answer' and isinstance(args, dict) else []
+    clean = _candidates(args.get('recommendations')) if reply.get('tool') == 'answer' and isinstance(args, dict) else []
+    verified = []
+    for book in books:
+        match = book if grounded(book) else next((item for item in clean if _matches(book, item)), None)
+        if match:
+            verified.append(match)
+    if books and not asks_for_books(question):
+        return verified
+    # For open-ended discovery the clean shortlist may supply fresh alternatives.
+    # A title present only as background must not replace a proposed book.
+    background = {_key(item['title']) for item in bibliography}
+    return _candidates(verified + [b for b in clean if _key(b['title']) not in background])
 
 
 def preferred_language(user):
@@ -111,13 +128,15 @@ def group_editions(user, catalog, works):
             for title, choices in groups.values()]
 
 
-def resolve(tools, books, cards, check_library, trace_ref, extra_editions):
+def resolve(tools, books, cards, check_library, trace_ref, extra_editions, new_only=False):
     """Keep one or two verified editions per work and distinguish misses from service failures."""
     results = []
     service_problem = None
     for book in books:
         local = tools.exact_title(book['title']) if check_library else []
         hits = [c for c in local if _matches(book, c)]
+        if hits and new_only:
+            continue
         outcome = 'In the CWA library.'
         if not hits:
             hits = [c for c in cards if c['kind'] == 'external' and _matches(book, c)]

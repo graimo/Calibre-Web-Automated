@@ -446,22 +446,25 @@ def test_focused_discovery_can_propose_new_titles_without_forwarding_private_evi
     queries = []
 
     def infer(_, packet, timeout):
-        if packet["focus"].get("catalog_query"):
+        if packet["focus"].get("catalog_shortlist"):
             assert packet["history"] == packet["evidence"] == packet["lookups"] == []
             assert "private phrase" not in json.dumps(packet)
-            return {"tool": "external", "arguments": {"query": "Moonrise"}}
+            return dict(tool="answer", arguments=dict(recommendations=[dict(title="Moonrise", author="A. Writer")]))
         assert packet["focus"]["tools"] == ["notes", "query_data", "search_zlibrary"]
         if not packet["lookups"]:
             return {"tool": "notes", "arguments": {"query": "the sea"}}
         if len(packet["lookups"]) == 1:
             assert packet["evidence"][0]["text"] == "private phrase"
             return {"tool": "external", "arguments": {"query": "private phrase"}}
-        assert packet["lookups"][-1]["query"] == "Moonrise"
+        assert packet["lookups"][-1]["status"] == "needs_public_title"
+        if not packet["finish"]:
+            return dict(tool="answer", arguments=dict(text="Try Moonrise.",
+                                                      recommendations=[dict(title="Moonrise", author="A. Writer")]))
         return {"tool": "answer", "arguments": {"text": "Try Moonrise [2]."}}
 
     def search(query, **kwargs):
         queries.append(query)
-        return {"books": [{"title": "Moonrise"}]}
+        return {"books": [{"title": "Moonrise", "author": "A. Writer"}]}
 
     monkeypatch.setattr(reader_tools.ReaderTools, "notes", lambda self, query: ([
         {"kind": "note", "title": "Private notebook", "text": "private phrase"}
@@ -469,15 +472,13 @@ def test_focused_discovery_can_propose_new_titles_without_forwarding_private_evi
     monkeypatch.setattr(zlibrary_catalog, "search", search)
     monkeypatch.setattr(notebook_semantic, "gateway_request", infer)
     answer = turn(client, "1", {"question": "Suggest another sea novel", "sources": ["external", "notes"]})
-    assert queries == ["Moonrise"] and answer["sources"][0]["title"] == "Moonrise"
+    assert queries == ["Moonrise A. Writer"] and answer["sources"][0]["title"] == "Moonrise"
 
 
 def test_new_recommendation_already_owned_is_found_before_external_search(library, monkeypatch):
     client, _, _ = library
 
     def infer(_, packet, timeout):
-        if packet["focus"].get("catalog_query"):
-            return {"tool": "external", "arguments": {"query": "Tides"}}
         if not packet["lookups"]:
             return {"tool": "library", "arguments": {"query": "sailing"}}
         if len(packet["lookups"]) == 1:
@@ -488,6 +489,122 @@ def test_new_recommendation_already_owned_is_found_before_external_search(librar
     monkeypatch.setattr(notebook_semantic, "gateway_request", infer)
     monkeypatch.setattr(reader_tools.ReaderTools, "external", lambda *args, **kwargs: pytest.fail("Unexpected external search"))
     assert turn(client, "1", {"question": "Recommend a sailing novel"})["sources"][0]["title"] == "Tides"
+
+
+def test_kindle_discovery_does_not_search_the_owned_context_book_on_retry(library, monkeypatch):
+    from cps import zlibrary_catalog
+    client, _, _ = library
+    owned = dict(title="Ocean", author="A. Writer")
+    suggestions = [dict(title=t, author="A. Writer") for t in ("Starfall", "Daybreak")]
+    searches = []
+
+    def infer(_, packet, __):
+        if packet["focus"].get("catalog_shortlist"):
+            assert [b["title"] for b in packet["focus"]["titles"]] == ["Ocean"]
+            return dict(tool="answer", arguments=dict(recommendations=[owned, *suggestions]))
+        calls = packet["lookups"]
+        if not calls:
+            return dict(tool="library", arguments=dict(query="Ocean"))
+        if len(calls) <= 2:
+            return dict(tool="search_zlibrary", arguments=dict(query="Ocean"))
+        assert [r["status"] for r in calls[1:]] == ["already_in_library"] * 2
+        assert [r["numbers"] for r in calls] == [[1]] * 3
+        if not packet["finish"]:
+            return dict(tool="answer", arguments=dict(text="Ho due proposte.", recommendations=[]))
+        checked = packet["focus"]["recommendation_results"]
+        assert [r["title"] for r in checked] == [b["title"] for b in suggestions]
+        return dict(tool="answer", arguments=dict(text="Starfall [2] e Daybreak [3]."))
+
+    def search(query, **kw):
+        searches.append(query)
+        return {"books": [owned, *suggestions]}
+
+    monkeypatch.setattr(notebook_semantic, "gateway_request", infer)
+    monkeypatch.setattr(zlibrary_catalog, "search", search)
+    result = turn(client, "1", dict(question="Cerca su Z-Library dei libri da propormi"))
+    assert result["state"] == "ready"
+    assert searches == ["Starfall A. Writer", "Daybreak A. Writer"]
+    assert result["catalog_groups"] == [dict(title="Starfall", numbers=[2]), dict(title="Daybreak", numbers=[3])]
+
+
+def test_external_lookup_cannot_substitute_an_unrelated_history_title(library, monkeypatch):
+    client, _, _ = library
+
+    def model(_, packet, __):
+        if packet["question"] == "Open Ocean":
+            if not packet["lookups"]:
+                return dict(tool="library", arguments=dict(query="Ocean"))
+            return dict(tool="answer", arguments=dict(text="Ocean [1]."))
+        if packet["focus"].get("catalog_query"):
+            assert packet["focus"]["titles"][0]["title"] == "Ocean"
+            return dict(tool="search_zlibrary", arguments=dict(query="Ocean"))
+        if not packet["lookups"]:
+            return dict(tool="search_zlibrary", arguments=dict(query="Northern Sky"))
+        assert packet["lookups"][0]["status"] == "needs_public_title"
+        return dict(tool="answer", arguments=dict(text="Quale titolo vuoi cercare?"))
+
+    monkeypatch.setattr(notebook_semantic, "gateway_request", model)
+    monkeypatch.setattr(reader_tools.ReaderTools, "external", lambda *a, **kw: pytest.fail("Unrelated search"))
+    assert turn(client, "1", dict(question="Open Ocean"))["state"] == "ready"
+    reply = turn(client, "2", dict(question="Cerca su Z-Library quel saggio di astronomia."))
+    assert reply["state"] == "ready" and reply["catalog_results"] == []
+
+
+def test_replaces_owned_only_suggestions_for_open_discovery(library, monkeypatch):
+    from cps import zlibrary_catalog
+    client, _, _ = library
+    author = db.Authors("A. Writer", "Writer, A.")
+    calibre_db.session.add(author)
+    calibre_db.session.flush()
+    calibre_db.session.execute(db.books_authors_link.insert().values(book=1, author=author.id))
+    calibre_db.session.commit()
+    own = dict(title="Ocean", author="A. Writer")
+    new = dict(title="Daybreak", author="B. Writer")
+    queries = []
+
+    def model(_, packet, __):
+        if packet["focus"].get("catalog_shortlist"):
+            assert packet["focus"]["titles"] == [own]
+            return dict(tool="answer", arguments=dict(recommendations=[own, new]))
+        if not packet["finish"]:
+            return dict(tool="answer", arguments=dict(text="Ocean.", recommendations=[own]))
+        assert [r["title"] for r in packet["focus"]["recommendation_results"]] == ["Daybreak"]
+        return dict(tool="answer", arguments=dict(text="Daybreak [1]."))
+
+    def search(query, **kwargs):
+        queries.append(query)
+        return {"books": [own, new]}
+
+    monkeypatch.setattr(notebook_semantic, "gateway_request", model)
+    monkeypatch.setattr(zlibrary_catalog, "search", search)
+    answer = turn(client, "2", dict(question="Cerca dei libri da propormi"))
+    assert answer["state"] == "ready" and answer["catalog_groups"] == [dict(title="Daybreak", numbers=[1])]
+    assert queries == ["Daybreak B. Writer"]
+
+
+def test_explicit_catalog_lookup_reuses_only_the_same_edition_filters(library, monkeypatch):
+    from cps import zlibrary_catalog
+    client, _, _ = library
+    languages = []
+
+    def model(_, packet, __):
+        calls = packet["lookups"]
+        if len(calls) < 3:
+            language = ("italian", "italian", "english")[len(calls)]
+            return dict(tool="search_zlibrary", arguments=dict(query="Ocean", language=language))
+        assert [r["numbers"] for r in calls] == [[1], [1], [2]]
+        return dict(tool="answer", arguments=dict(text="Ocean [1] [2]."))
+
+    def search(query, **options):
+        assert query == "Ocean"
+        language, = options["languages"]
+        languages.append(language)
+        return {"books": [dict(title="Ocean", language=language)]}
+
+    monkeypatch.setattr(notebook_semantic, "gateway_request", model)
+    monkeypatch.setattr(zlibrary_catalog, "search", search)
+    assert turn(client, "3", dict(question="Cerca le edizioni di Ocean su Z-Library"))["state"] == "ready"
+    assert languages == ["italian", "english"]
 
 
 def test_budget_and_input_validation(library, monkeypatch):
