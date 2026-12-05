@@ -25,22 +25,38 @@ local function restorePreviousHome(settings, store)
     return true
 end
 
-local function addShortcuts(store)
+local function placeShortcuts(migrate)
     local layout = require("infra/sui_layout")
     local updated = util.tableDeepCopy(layout.load())
-    if #updated.pages == 0 then updated.pages[1] = { id = 1, modules = {} } end
-    local target = updated.pages[1].modules
-    local position = #target + 1
+    local source, position, cover_page, cover_position
+    local next_id = 1
     for _, page in ipairs(updated.pages) do
+        next_id = math.max(next_id, (tonumber(page.id) or 0) + 1)
         for index, entry in ipairs(page.modules) do
             local id = layout.entryId(entry)
-            if id == ID then return false end
-            if id == "coverdeck" then target, position = page.modules, index + 1 end
+            if id == ID then source, position = page, index end
+            if id == "coverdeck" then cover_page, cover_position = page, index end
         end
     end
-    table.insert(target, position, ID)
-    store:setNoFlush(ENABLED, true)
-    store:saveSetting(LAYOUT, updated)
+
+    if migrate then
+        -- Only relocate the row at the old automatic insertion point.
+        if not source or source.hidden or #source.modules == 1 or source ~= (cover_page or updated.pages[1])
+                or position ~= (cover_position and cover_position + 1 or #source.modules) then
+            return false
+        end
+        table.remove(source.modules, position)
+    elseif source then
+        return false
+    end
+
+    local first = updated.pages[1]
+    if #updated.pages == 1 and not first.hidden and #first.modules == 0 then
+        first.modules[1] = ID
+    else
+        updated.pages[#updated.pages + 1] = { id = next_id, modules = { ID } }
+    end
+    layout.save(updated, nil, nil, nil, { silent = true })
     return true
 end
 
@@ -68,14 +84,14 @@ function Home.register(plugin)
     end
 
     local settings = plugin.settings
-    if settings.cwa_home_shortcuts_added and not settings.cwa_home_previous_layout then return end
+    if settings.cwa_home_shortcuts_paged and not settings.cwa_home_previous_layout then return end
     local store = require("infra/sui_store")
     local changed = restorePreviousHome(settings, store)
-    if not settings.cwa_home_shortcuts_added and Catalog.isConfigured(plugin) then
-        changed = addShortcuts(store) or changed
-        settings.cwa_home_shortcuts_added = true
+    if settings.cwa_home_shortcuts_added or Catalog.isConfigured(plugin) then
+        changed = placeShortcuts(settings.cwa_home_shortcuts_added) or changed
+        settings.cwa_home_shortcuts_added, settings.cwa_home_shortcuts_paged = true, true
     end
-    if changed or settings.cwa_home_shortcuts_added then
+    if changed or settings.cwa_home_shortcuts_paged then
         G_reader_settings:saveSetting("cwasync", settings)
         G_reader_settings:flush()
     end

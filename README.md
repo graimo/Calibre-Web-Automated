@@ -509,7 +509,7 @@ For books downloaded by CWA Sync, the read tag is synchronized between CWA and K
 
 Library sync automatically recognizes existing EPUBs using the current and previous CWA checksums. Matched files stay in place with their existing KOReader settings and can sync their read tag. Library sync only replaces or removes files it downloaded itself.
 
-CWASync keeps your SimpleUI 3.1.1 Home layout and adds a **CWA shortcuts** row with **CWA library** and **Z-Library**. If an earlier CWASync version replaced your layout, the saved layout is restored before the shortcuts are added. Use the SimpleUI Home layout editor to move or remove the row.
+CWASync keeps your SimpleUI 3.1.1 Home layout and puts **CWA shortcuts** on a separate Home page with **CWA library** and **Z-Library**. Swipe across the Home to reach it. If an earlier CWASync version replaced your layout, the saved layout is restored before the shortcuts are added. Use the SimpleUI Home layout editor to move or remove the row.
 
 After updating CWA and the plugin, open **CWA Progress Sync → Reading statistics** in KOReader. Enable **Sync reading statistics automatically** to import the existing KOReader history while connected and send new activity in the background. **Sync reading statistics now** also works as a one-time upload. In CWA, **My Reading** shows time and pages by day and book, sessions and reading streaks for your account. Interrupted uploads resume from the last confirmed batch, and importing the same KOReader history twice does not double the totals.
 
