@@ -3,6 +3,7 @@
 from contextlib import nullcontext
 from io import BytesIO
 import json
+import sqlite3
 from types import SimpleNamespace
 from zipfile import ZipFile
 
@@ -65,7 +66,7 @@ def test_search_uses_configured_origin_and_only_returns_epub_metadata(provider, 
     }]
 
 
-def test_search_passes_combined_filters_and_only_offers_epub_imports(provider, monkeypatch):
+def test_search_passes_combined_filters_and_only_offers_enabled_imports(provider, monkeypatch):
     app = Flask(__name__)
     app.secret_key = "filter-test"
 
@@ -80,6 +81,7 @@ def test_search_passes_combined_filters_and_only_offers_epub_imports(provider, m
         ], "pagination": {"total_items": 60}})
 
     monkeypatch.setattr(zlibrary_catalog.requests, "post", post)
+    monkeypatch.setattr(zlibrary_catalog, "_convertible_uploads", lambda: set())
     with app.app_context():
         result = zlibrary_catalog.search("Books", 2, import_user=7, languages=("italian", "french"),
                                          formats=("pdf", "epub"))
@@ -159,7 +161,7 @@ def test_import_result_is_user_bound_and_only_queues_a_complete_epub(provider, m
         output.write(stream.getvalue())
 
     monkeypatch.setattr(zlibrary_catalog.requests, "get", get_link)
-    monkeypatch.setattr(zlibrary_catalog, "_stream_epub", download)
+    monkeypatch.setattr(zlibrary_catalog, "_stream_book", download)
     with app.app_context():
         entries = zlibrary_catalog.search("book", import_user=reader.id)["books"]
         token = entries[0]["import_token"]
@@ -173,7 +175,8 @@ def test_import_result_is_user_bound_and_only_queues_a_complete_epub(provider, m
         assert not fetched
         assert zlibrary_catalog.import_epub(reader, token, start=False)["state"] == "missing"
         assert zlibrary_catalog.import_epub(reader, token, start=True)["state"] == "queued"
-        assert zlibrary_catalog.import_epub(reader, token, start=True)["state"] == "queued"
+        legacy = zlibrary_catalog._serializer().dumps([reader.id, "https://catalog.example.test", "42", book_hash])
+        assert zlibrary_catalog.import_epub(reader, legacy, start=True)["state"] == "queued"
         queued_book, = tmp_path.iterdir()
         assert zlibrary_catalog.IMPORT_FILENAME.fullmatch(queued_book.name)
         assert queued_book.read_bytes() == stream.getvalue()
@@ -189,10 +192,60 @@ def test_import_result_is_user_bound_and_only_queues_a_complete_epub(provider, m
         }
         assert len(fetched) == 1
         found = None
-        monkeypatch.setattr(zlibrary_catalog, "_stream_epub", lambda config, link, out: out.write(b"<html/>"))
+        monkeypatch.setattr(zlibrary_catalog, "_stream_book", lambda config, link, out: out.write(b"<html/>"))
         with pytest.raises(zlibrary_catalog.CatalogError, match="provider_invalid_epub"):
             zlibrary_catalog.import_epub(reader, token, start=True)
         assert list(tmp_path.iterdir()) == []
+
+
+def test_convertible_import_uses_source_format_and_waits_for_published_epub(provider, monkeypatch, tmp_path):
+    app = Flask(__name__)
+    app.secret_key = "import-test"
+    reader = SimpleNamespace(id=7)
+    settings_db = tmp_path / "cwa.db"
+    monkeypatch.setenv("CWA_DB_PATH", str(settings_db))
+    folder = tmp_path / "ingest"
+    folder.mkdir()
+    monkeypatch.setattr(library_control, "ensure_user_ingest_dir", lambda _: folder)
+    monkeypatch.setattr(zlibrary_catalog, "_import_slot", lambda _: nullcontext(True))
+    monkeypatch.setattr(zlibrary_catalog, "config", SimpleNamespace(config_upload_formats="epub,pdf,azw3,rtf"))
+    with sqlite3.connect(settings_db) as db:
+        db.execute("CREATE TABLE cwa_settings(auto_convert, auto_convert_target_format, auto_convert_ignored_formats, auto_ingest_ignored_formats)")
+        db.execute("INSERT INTO cwa_settings VALUES(1, 'epub', 'azw3', 'rtf')")
+    assert zlibrary_catalog._convertible_uploads() == {"pdf"}
+    found = None
+    monkeypatch.setattr(zlibrary_catalog, "_visible_import", lambda _: found)
+    monkeypatch.setattr(zlibrary_catalog, "_unfinished_import", lambda _: False)
+    monkeypatch.setattr(zlibrary_catalog, "_post_search", lambda *args: {"books": [
+        dict(id=42, hash="abc123", extension="pdf", title="Test"),
+        dict(id=43, hash="def123", extension="azw3", title="Test")]})
+    monkeypatch.setattr(zlibrary_catalog.requests, "get", lambda *a, **kw: RemoteResponse(200, {
+        "success": 1, "file": {"extension": "pdf", "downloadLink": "/edition"}}))
+    contents = b"%PDF-1.7\nfixture"
+    monkeypatch.setattr(zlibrary_catalog, "_stream_book", lambda _c, _l, output: output.write(contents))
+    with app.app_context():
+        pdf, ignored = zlibrary_catalog.search("Test", import_user=reader.id, formats=())["books"]
+        assert "import_token" not in ignored
+        token = pdf["import_token"]
+        assert zlibrary_catalog.import_epub(reader, token, start=True)["state"] == "queued"
+        source, = folder.iterdir()
+        assert source.suffix == ".pdf" and source.read_bytes() == contents
+        assert zlibrary_catalog.IMPORT_FILENAME.fullmatch(source.name)
+        assert zlibrary_catalog.import_epub(reader, token, start=False)["state"] == "queued"
+        source.unlink()
+        source.with_suffix(".pdf.cwa.failed.json").write_text('{"error":"conversion_failed"}')
+        with pytest.raises(zlibrary_catalog.CatalogError, match="conversion_failed"):
+            zlibrary_catalog.import_epub(reader, token, start=False)
+        contents = b"<html>provider sign-in page</html>"
+        with pytest.raises(zlibrary_catalog.CatalogError, match="provider_invalid_source"):
+            zlibrary_catalog.import_epub(reader, token, start=True)
+        assert not source.exists()
+        with sqlite3.connect(settings_db) as db:
+            db.execute("UPDATE cwa_settings SET auto_convert=0")
+        with pytest.raises(zlibrary_catalog.CatalogError, match="conversion_disabled"):
+            zlibrary_catalog.import_epub(reader, token, start=True)
+        found = SimpleNamespace(id=21, uuid="processed")
+        assert zlibrary_catalog.import_epub(reader, token, start=False)["uuid"] == "processed"
 
 
 def test_epub_redirect_drops_provider_credentials(monkeypatch):
@@ -218,7 +271,7 @@ def test_epub_redirect_drops_provider_credentials(monkeypatch):
             return FileResponse(302, "https://files.example.test/book") if len(calls) == 1 else FileResponse(200)
 
     monkeypatch.setattr(zlibrary_catalog.cw_advocate, "Session", ProviderSession)
-    zlibrary_catalog._stream_epub(("https://catalog.example.test", "42", "key"), "/redirect", BytesIO())
+    zlibrary_catalog._stream_book(("https://catalog.example.test", "42", "key"), "/redirect", BytesIO())
     assert calls == [
         ("https://catalog.example.test/redirect", {"remix_userid": "42", "remix_userkey": "key"}),
         ("https://files.example.test/book", None),

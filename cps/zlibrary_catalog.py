@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Optional server-side connector for Z-Library search and EPUB imports."""
+"""Optional server-side connector for Z-Library search and imports into CWA."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 from functools import lru_cache
 from hashlib import sha256
@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import sqlite3
 import tempfile
 from time import monotonic
 from urllib.parse import urljoin, urlsplit
@@ -48,6 +49,8 @@ LANGUAGE_KEY = re.compile(r"[a-z][a-z0-9_]{0,39}\Z")
 FORMAT_KEY = re.compile(r"[a-z0-9]{1,12}\Z")
 SEARCH_FORMATS = ("epub", "pdf", "mobi", "azw3", "azw", "fb2", "cbz", "djvu", "djv", "lit", "rtf", "txt")
 DEFAULT_FORMATS = ("epub",)
+# Source types verified before handing the file to the ingest converter.
+CONVERTIBLE_FORMATS = frozenset(("pdf", "mobi", "azw", "azw3", "rtf"))
 FALLBACK_LANGUAGES = {
     "arabic": "Arabic", "brazilian": "Brazilian Portuguese", "chinese": "Chinese", "dutch": "Dutch",
     "english": "English", "french": "French", "german": "German", "hindi": "Hindi", "italian": "Italian",
@@ -56,7 +59,7 @@ FALLBACK_LANGUAGES = {
     "ukrainian": "Ukrainian",
 }
 IMPORT_IDENTIFIER = "cwa-zlibrary"
-IMPORT_FILENAME = re.compile(r"cwa-zlibrary-([a-f0-9]{64})\.epub\Z")
+IMPORT_FILENAME = re.compile(r"cwa-zlibrary-([a-f0-9]{64})\.(" + "|".join(sorted(CONVERTIBLE_FORMATS | {"epub"})) + r")\Z")
 TOKEN_AGE = 24 * 60 * 60
 COVER_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}\Z")
 COVER_PATH = re.compile(r"/[a-zA-Z0-9/%_.-]+\.(?:jpe?g|png|webp|avif)\Z", re.IGNORECASE)
@@ -352,7 +355,7 @@ def _serializer():
     return URLSafeTimedSerializer(current_app.secret_key, salt="cwa-zlibrary-import-v1")
 
 
-def _safe_entry(row, include_covers, import_user, origin, formats):
+def _safe_entry(row, include_covers, import_user, origin, formats, import_formats):
     if not isinstance(row, dict):
         return None
     extension = _plain(row.get("extension"), 16).lower()
@@ -379,10 +382,10 @@ def _safe_entry(row, include_covers, import_user, origin, formats):
     }
     if include_covers:
         entry["cover"] = _cover_url(row.get("cover"))
-    if extension == "epub" and import_user is not None:
+    if extension in import_formats and import_user is not None:
         book_id, book_hash = str(row.get("id")), row.get("hash")
         if BOOK_ID.fullmatch(book_id) and isinstance(book_hash, str) and BOOK_HASH.fullmatch(book_hash):
-            entry["import_token"] = _serializer().dumps([import_user, origin, book_id, book_hash])
+            entry["import_token"] = _serializer().dumps([import_user, origin, book_id, book_hash, extension])
     return entry
 
 
@@ -404,8 +407,11 @@ def search(query, page=1, *, include_covers=False, import_user=None, languages=(
         books = [books]
     if not isinstance(books, list):
         raise CatalogError("provider_unavailable", 502, "invalid_books")
+    import_formats = {"epub"}
+    if import_user is not None and (not formats or CONVERTIBLE_FORMATS.intersection(formats)):
+        import_formats.update(_convertible_uploads())
     entries = [item for row in books[:PAGE_SIZE]
-               if (item := _safe_entry(row, include_covers, import_user, configuration[0], formats))]
+               if (item := _safe_entry(row, include_covers, import_user, configuration[0], formats, import_formats))]
     pagination = document.get("pagination")
     try:
         total = int(pagination["total_items"])
@@ -415,7 +421,7 @@ def search(query, page=1, *, include_covers=False, import_user=None, languages=(
             "more": page < MAX_PAGE and (total > page * PAGE_SIZE if total is not None else len(books) >= PAGE_SIZE)}
 
 
-def _download_link(configuration, book_id, book_hash):
+def _download_link(configuration, book_id, book_hash, extension):
     origin, user, key = configuration
     status, document = _provider_json(requests.get, f"{origin}/eapi/book/{book_id}/{book_hash}/file",
                                       cookies={"remix_userid": user, "remix_userkey": key})
@@ -425,7 +431,7 @@ def _download_link(configuration, book_id, book_hash):
     if isinstance(record, dict):
         if record.get("allowDownload") is False:
             raise CatalogError("provider_limit", 429)
-        if (str(record.get("extension", "epub")).lower() == "epub"
+        if (str(record.get("extension", extension)).lower() == extension
                 and isinstance(link := record.get("downloadLink"), str) and link):
             return link
     if status in (404, 410):
@@ -446,7 +452,7 @@ def _download_address(base, link):
     raise CatalogError("provider_unavailable", 502)
 
 
-def _stream_epub(configuration, link, output):
+def _stream_book(configuration, link, output):
     origin, user, key = configuration
     address = _download_address(origin + "/", link)
     origin_address = urlsplit(origin)
@@ -459,7 +465,7 @@ def _stream_epub(configuration, link, output):
                 cookies = {"remix_userid": user, "remix_userkey": key} if same_origin else None
                 session.cookies.clear()
                 with session.get(address.geturl(), cookies=cookies, stream=True, allow_redirects=False,
-                                 headers={"Accept": "application/epub+zip, application/octet-stream",
+                                 headers={"Accept": "*/*",
                                           "Accept-Encoding": "identity", "User-Agent": "Calibre-Web-Automated"},
                                  timeout=(4, 12)) as response:
                     if monotonic() > deadline:
@@ -502,6 +508,20 @@ def _validate_epub(file):
     raise CatalogError("provider_invalid_epub", 502)
 
 
+def _validate_source(file, extension):
+    if extension == "epub":
+        return _validate_epub(file)
+    file.seek(0)
+    header = file.read(80)
+    if extension == "pdf" and header.startswith(b"%PDF-"):
+        return
+    if extension == "rtf" and header.startswith(b"{\\rtf"):
+        return
+    if extension in ("azw", "mobi", "azw3") and header[60:68] == b"BOOKMOBI":
+        return
+    raise CatalogError("provider_invalid_source", 502)
+
+
 def _visible_import(identifier):
     from . import calibre_db, db
 
@@ -541,6 +561,23 @@ def _epub_upload_allowed():
     return bool({"", "epub"} & formats)
 
 
+def _convertible_uploads():
+    """Check the existing ingest policy without initializing or migrating its database."""
+    from cwa_db import CWA_DB
+    path = Path(CWA_DB.configured_database_path()).as_uri()
+    try:
+        with closing(sqlite3.connect(f"{path}?mode=ro", uri=True, timeout=1)) as database:
+            settings = database.execute("SELECT auto_convert, auto_convert_target_format, auto_convert_ignored_formats,"
+                                        " auto_ingest_ignored_formats FROM cwa_settings LIMIT 1").fetchone()
+    except sqlite3.Error:
+        return set()
+    if not settings or not settings[0] or settings[1].strip().lower() != "epub":
+        return set()
+    allowed = {s.strip().lower() for s in (getattr(config, "config_upload_formats", "") or "").split(",") if s.strip()}
+    ignored = {s.strip().lower().lstrip(".") for value in settings[2:] for s in (value or "").split(",")}
+    return (CONVERTIBLE_FORMATS & (allowed or CONVERTIBLE_FORMATS)) - ignored
+
+
 def import_block_reason(user):
     if not user.role_upload():
         return "upload_forbidden"
@@ -558,19 +595,26 @@ def _import_message(code):
         "provider_limit": _("The Z-Library download limit has been reached. Try again later."),
         "provider_book_unavailable": _("This edition is no longer available from Z-Library."),
         "provider_invalid_epub": _("Z-Library did not return a valid EPUB."),
+        "provider_invalid_source": _("The file does not match the format of the selected edition."),
+        "conversion_disabled": _("CWA is not configured to convert this format to EPUB."),
+        "conversion_failed": _("CWA could not convert this edition to EPUB. Try another edition."),
         "ingest_unavailable": _("CWA could not write to its import folder."),
-        "ingest_incomplete": _("CWA did not finish processing this EPUB."),
+        "ingest_incomplete": _("CWA did not finish processing this book."),
     }
-    return messages.get(code, _("Could not add this EPUB to CWA."))
+    return messages.get(code, _("Could not add this book to CWA."))
 
 
 def import_epub(user, token, *, start):
     from .library_control import ensure_user_ingest_dir
 
     try:
-        owner, origin, book_id, book_hash = _serializer().loads(token, max_age=TOKEN_AGE)
+        fields = _serializer().loads(token, max_age=TOKEN_AGE)
+        if len(fields) == 4:  # Existing tokens identify EPUB editions.
+            fields = [*fields, "epub"]
+        owner, origin, book_id, book_hash, extension = fields
         if (owner != user.id or not isinstance(book_id, str) or not BOOK_ID.fullmatch(book_id)
-                or not isinstance(book_hash, str) or not BOOK_HASH.fullmatch(book_hash)):
+                or not isinstance(book_hash, str) or not BOOK_HASH.fullmatch(book_hash)
+                or extension not in CONVERTIBLE_FORMATS | {"epub"}):
             raise ValueError
     except (BadData, ValueError, TypeError):
         raise CatalogError("invalid_result", 400) from None
@@ -587,7 +631,7 @@ def import_epub(user, token, *, start):
         folder = ensure_user_ingest_dir(user)
         if folder is None:
             raise CatalogError("ingest_unavailable", 503)
-        destination = Path(folder) / f"{IMPORT_IDENTIFIER}-{identifier}.epub"
+        destination = Path(folder) / f"{IMPORT_IDENTIFIER}-{identifier}.{extension}"
         with _import_slot(identifier) as acquired:
             if not acquired:
                 return {"version": 1, "state": "waiting"}
@@ -599,17 +643,27 @@ def import_epub(user, token, *, start):
                 return {"version": 1, "state": "ready", "processed": True, "id": book.id, "uuid": book.uuid}
             if _unfinished_import(identifier):
                 raise CatalogError("ingest_incomplete", 409)
+            failure = Path(str(destination) + ".cwa.failed.json")
+            if failure.is_file() and not start:
+                with failure.open("rb") as saved:
+                    marker = saved.read(128)
+                code = {b'{"error":"conversion_disabled"}': "conversion_disabled",
+                        b'{"error":"ingest_incomplete"}': "ingest_incomplete"}.get(marker, "conversion_failed")
+                raise CatalogError(code, 422)
             if not start:
                 return {"version": 1, "state": "missing"}
             if not _epub_upload_allowed():
                 raise CatalogError("epub_upload_disabled", 403)
-            link = _download_link(configuration, book_id, book_hash)
+            if extension != "epub" and extension not in _convertible_uploads():
+                raise CatalogError("conversion_disabled", 403)
+            link = _download_link(configuration, book_id, book_hash, extension)
             staged = tempfile.NamedTemporaryFile(dir=folder, suffix=".uploading", delete=False)
             try:
                 with staged:
-                    _stream_epub(configuration, link, staged)
+                    _stream_book(configuration, link, staged)
                     staged.flush()
-                    _validate_epub(staged)
+                    _validate_source(staged, extension)
+                failure.unlink(missing_ok=True)
                 os.replace(staged.name, destination)
             finally:
                 Path(staged.name).unlink(missing_ok=True)
@@ -654,8 +708,8 @@ def browse():
 def import_from_browser():
     wants_json = request.accept_mimetypes.best == "application/json"
     states = {
-        "queued": _("EPUB received. CWA is adding it to your library."),
-        "waiting": _("CWA is receiving this EPUB…"),
+        "queued": _("Book received. CWA is processing it for your library."),
+        "waiting": _("CWA is receiving this book…"),
         "missing": _("The import has not appeared in CWA yet."),
         "ready": _("Added to your CWA library."),
     }

@@ -574,7 +574,8 @@ class NewBookProcessor:
                 self.zlibrary_identifier = match[1]
         self.can_convert, self.input_format = self.can_convert_check()
         # Determine if the file is already in the desired target format using normalized extensions
-        self.is_target_format = bool(self.zlibrary_identifier) or self.input_format == self.target_format
+        self.is_target_format = self.input_format == self.target_format or (
+            bool(self.zlibrary_identifier) and self.input_format == "epub")
 
         # Calibre environment
         self.calibre_env = os.environ.copy()
@@ -1619,6 +1620,12 @@ def main(filepath=None):
         # Check if the user has chosen to exclude files of this type from the ingest process
         # Remove . (dot), check is against exclude whitout dot
         ext = Path(nbp.filename).suffix.replace('.', '')
+        converting_catalog_book = nbp.zlibrary_identifier and ext != "epub"
+        if converting_catalog_book and (not nbp.auto_convert_on or not nbp.can_convert or nbp.target_format != "epub"
+                or ext in nbp.ingest_ignored_formats or ext in nbp.convert_ignored_formats):
+            # The conversion settings can change after a reader queues the edition.
+            Path(f"{filepath}.cwa.failed.json").write_text('{"error":"conversion_disabled"}')
+            return 1
         if ext in nbp.ingest_ignored_formats:
             # Do NOT delete ignored temporary files; they may be renamed shortly (e.g. .uploading -> .epub)
             print(f"[ingest-processor] Skipping ignored/temporary file (no action taken): {nbp.filename}", flush=True)
@@ -1643,8 +1650,14 @@ def main(filepath=None):
                 else: # File is not in the convert ignore list and target is not kepub, so we start the regular conversion process
                     convert_successful, converted_filepath = nbp.convert_book()
 
+                if converting_catalog_book and not convert_successful:
+                    Path(f"{filepath}.cwa.failed.json").write_text('{"error":"conversion_failed"}')
+                    return 1
                 if convert_successful: # If previous conversion process was successful, remove tmp files and import into library
                     nbp.add_book_to_library(converted_filepath) # type: ignore
+                    if converting_catalog_book and nbp.last_added_book_id is None:
+                        Path(f"{filepath}.cwa.failed.json").write_text('{"error":"ingest_incomplete"}')
+                        return 1
 
                     # If the original format should be retained, also add it as an additional format
                     if nbp.input_format in nbp.convert_retained_formats and nbp.input_format not in nbp.ingest_ignored_formats:

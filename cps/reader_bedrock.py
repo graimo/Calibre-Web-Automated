@@ -132,7 +132,12 @@ _DESCRIPTIONS = {
              "for an exact excerpt use words. Filter the candidates by title, author, chapter, favorite or dates.",
     "activity": "Look up the reader’s synced reading statistics.",
     "search_zlibrary": "Search the live Z-Library catalog through the connection already configured in CWA. "
-                       "Use a title, author or subject, optional format and language (English name). "
+                       "Use bibliographic words in query. For a known work also supply its title verbatim from query "
+                       "and its author when known, so CWA can retry the title alone and check the edition. "
+                       "Pass format and language (English name) as separate filters. "
+                       "CWA widens these preferences on a miss. Set strict_format or strict_language only when the "
+                       "reader rules out alternatives. If a detailed query still misses, retry with the title alone. "
+                       "Tell the reader the actual language and format when showing an alternative. "
                        "Returns matching editions for the reader to select and import.",
 }
 _REQUIRED = {
@@ -144,6 +149,8 @@ _REQUIRED = {
     "search_zlibrary": ["query"],
 }
 _FIELDS = {
+    "strict_format": {"type": "boolean"},
+    "strict_language": {"type": "boolean"},
     "recommendations": {
         "type": "array", "maxItems": 3,
         "description": "Every book proposed for the reader to read, including unsolicited suggestions. Empty for other answers.",
@@ -266,7 +273,10 @@ def _step(client, model, packet, max_tokens):
             prompt += (" When proposing a book to read, always use the answer tool and list every suggested title "
                        "and author in recommendations. CWA searches for these suggestions and checks each edition "
                        "before delivering your reply. For a request for suggestions, use recommendations even if "
-                       "the reader mentions Z-Library. An already_in_library result means the reader has that work. "
+                       "the reader mentions Z-Library. Include the requested edition language (English name) and "
+                       "format in your answer tool arguments. Set strict_language or strict_format only if the "
+                       "reader rules out alternatives. Mention the actual language and format of an alternative. "
+                       "An already_in_library result means the reader has that work. "
                        "Choose a different work when the reader asks for discoveries. "
                        "Do not ask the reader to search for the books. For other questions or when the reader "
                        "rules out external search use an empty list.")
@@ -276,7 +286,8 @@ def _step(client, model, packet, max_tokens):
                        "temporary search problems. If the list is empty, say no suggested edition was verified. "
                        "The reader can open the edition tiles. Never invent an import link.")
         fields = ["text", "recommendations"] if discover else ["text"]
-        answer = _tool_spec("answer", fields)
+        edition_fields = ["language", "format", "strict_language", "strict_format"] if discover and not focus.get("catalog_shortlist") else []
+        answer = _tool_spec("answer", fields + edition_fields)
         answer["toolSpec"]["inputSchema"]["json"]["required"] = fields
         specs.insert(0, answer)
     prompt += (" Report catalog problems in everyday language. A failed search does not disable the tool. "

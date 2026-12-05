@@ -334,32 +334,68 @@ class ReaderTools:
             )
         ]
 
-    def external(self, query, language="", format="epub", *, limit=20):
+    def _catalog_page(self, query, language, fmt, import_user, preferred):
+        result = zlibrary_catalog.search(
+            query,
+            languages=(language,) if language else (),
+            formats=(fmt,) if fmt else (),
+            import_user=import_user,
+        )
+        books = result["books"]
+        # A popular work can have many pages in English before its first translated edition.
+        if result.get("more") and not language and preferred:
+            if zlibrary_catalog.LANGUAGE_KEY.fullmatch(preferred) and not any(
+                    (b.get("language") or "").casefold() == preferred for b in books):
+                try:
+                    translated = zlibrary_catalog.search(query, languages=(preferred,), formats=(fmt,) if fmt else (),
+                                                         import_user=import_user)
+                except zlibrary_catalog.CatalogError:
+                    pass  # The unfiltered page already succeeded.
+                else:
+                    books = [b for b in translated["books"] if b not in books] + books
+        return books
+
+    def external(self, query, language="", format="epub", *, limit=20, work=None,
+                 strict_language=False, strict_format=False):
         language, fmt = language.lower(), format.lower()
         if fmt not in zlibrary_catalog.SEARCH_FORMATS:
             raise ValueError("Unknown catalog format")
         if language and language not in dict(zlibrary_catalog.filter_options()["languages"]):
             raise ValueError("Unknown catalog language")
         blocked = zlibrary_catalog.import_block_reason(self.user)
-        result = zlibrary_catalog.search(
-            query,
-            languages=(language,) if language else (),
-            formats=(fmt,),
-            import_user=None if blocked else self.user.id,
-        )
-        books = result["books"]
-        # A popular work can have many pages in English before its first translated edition.
-        if result.get("more") and not language:
-            preferred = reader_recommendations.preferred_language(self.user)
-            if zlibrary_catalog.LANGUAGE_KEY.fullmatch(preferred) and not any(
-                    (b.get("language") or "").casefold() == preferred for b in books):
-                try:
-                    translated = zlibrary_catalog.search(query, languages=(preferred,), formats=(fmt,),
-                                                         import_user=None if blocked else self.user.id)
-                except zlibrary_catalog.CatalogError:
-                    pass  # The unfiltered page already succeeded.
-                else:
-                    books = [b for b in translated["books"] if b not in books] + books
+        import_user = None if blocked else self.user.id
+        preferred = reader_recommendations.preferred_language(self.user)
+        if work and not language and (self.user.default_language or "all").lower() != "all":
+            if preferred in dict(zlibrary_catalog.filter_options()["languages"]):
+                language = preferred
+        terms = list(dict.fromkeys((query, work["title"]))) if work else [query]
+        languages = (language, "") if language and not strict_language else (language,)
+        formats = (fmt,) if strict_format else (fmt, "")
+        previews = []
+        # Keep the language while trying convertible formats. For a known work
+        # try the title alone at each stage and verify the author in the results.
+        for lang in languages:
+            for extension in formats:
+                for term in terms:
+                    try:
+                        page = self._catalog_page(term, lang, extension, import_user, preferred)
+                    except zlibrary_catalog.CatalogError:
+                        if previews:
+                            return self._catalog_cards(previews[:limit], blocked)
+                        raise
+                    matches = [b for b in page if not work or reader_recommendations.matches(work, b)]
+                    if lang:
+                        matches = [b for b in matches if reader_recommendations.language_name(b.get("language")) == lang]
+                    if matches and (blocked or any(b.get("import_token") for b in matches)):
+                        matches.sort(key=lambda b: not b.get("import_token"))
+                        return self._catalog_cards(matches[:limit], blocked)
+                    for book in matches:
+                        if book not in previews:
+                            previews.append(book)
+        return self._catalog_cards(previews[:limit], blocked)
+
+    @staticmethod
+    def _catalog_cards(books, blocked):
         return [
             dict(
                 kind="external", import_block=blocked, description=(b.get("description") or "")[:1000],
@@ -369,5 +405,5 @@ class ReaderTools:
                     if k in b
                 },
             )
-            for b in books[:limit]
+            for b in books
         ]

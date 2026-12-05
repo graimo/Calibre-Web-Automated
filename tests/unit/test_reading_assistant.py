@@ -283,7 +283,9 @@ def test_legacy_external_opt_in_and_import_is_a_reader_action(library, monkeypat
     assert turn(client, "4", {"question": "Find Ocean"})["sources"][0]["kind"] == "book"
     assert turn(client, "5", {"question": "Find something", "external": True})["sources"] == []
     card = turn(client, "6", {"question": "Find Ocean", "external": True})["sources"][0]
-    assert queries == [("Ocean", 1, ("italian",), ("epub",))] and card["import_token"] == "reader-only"
+    assert queries == [("Ocean", 1, ("italian",), ("epub",)), ("Ocean", 1, ("italian",), ()),
+                       ("Ocean", 1, (), ("epub",))]
+    assert card["language"] == "English" and card["import_token"] == "reader-only"
 
 
 def test_catalog_edition_tiles_keep_uncited_editions_and_target_the_reader(library, monkeypatch):
@@ -715,6 +717,94 @@ def test_catalog_groups_preselect_reader_language_and_keep_other_editions(librar
     tools = reader_tools.ReaderTools(state, calibre_db, user, {})
     assert [r['import_token'] for r in tools.external('A novel')] == ['b', 'a']
     assert calls == [(), ('italian',)]
+
+
+@pytest.mark.parametrize("language,strict,expected", [
+    ("Italian", False, [("italian", "epub"), ("italian", "")]),
+    ("English", False, [("italian", "epub"), ("italian", ""), ("", "epub"), ("", "")]),
+    ("English", True, [("italian", "epub"), ("italian", "")]),
+])
+def test_kindle_agent_broadens_search_for_the_same_work(library, monkeypatch, language, strict, expected):
+    from cps import zlibrary_catalog
+    client, state, _ = library
+    state.get(ub.User, 1).role |= constants.ROLE_UPLOAD
+    state.commit()
+    calls = []
+    query = "North A. Writer 2001"
+
+    def search(term, *, languages, formats, import_user):
+        lang, fmt = next(iter(languages), ""), next(iter(formats), "")
+        assert import_user == 1
+        calls.append((term, lang, fmt))
+        rows = [dict(title="North", author="Different Author", format="EPUB", import_token="wrong")]
+        if term == "North" and not fmt and lang in (language.lower(), ""):
+            rows.append(dict(title="North", author="A. Writer", language=language, format="PDF", import_token="right"))
+        return {"books": rows}
+
+    def model(_, packet, __):
+        if not packet["lookups"]:
+            return dict(tool="search_zlibrary", arguments=dict(query=query, title="North", author="A. Writer",
+                        language="italian", format="epub", strict_language=strict))
+        assert "right" not in json.dumps(packet)
+        return dict(tool="answer", arguments=dict(text="North [1]." if packet["evidence"] else "Nessuna edizione."))
+
+    monkeypatch.setattr(zlibrary_catalog, "search", search)
+    monkeypatch.setattr(zlibrary_catalog, "filter_options", lambda: {"languages": [("italian", "Italian")]})
+    monkeypatch.setattr(notebook_semantic, "gateway_request", model)
+    result = turn(client, "4", dict(question="Cerca North A. Writer 2001 su Z-Library"))
+    assert result["state"] == "ready"
+    assert calls == [(term, lang, fmt) for lang, fmt in expected for term in (query, "North")]
+    assert [c["import_token"] for c in result["catalog_results"]] == ([] if strict else ["right"])
+
+
+def test_strict_format_and_service_errors_do_not_trigger_unfiltered_retries(library, monkeypatch):
+    from cps import zlibrary_catalog
+    _, state, _ = library
+    tools = reader_tools.ReaderTools(state, calibre_db, state.get(ub.User, 1), {})
+    calls = []
+
+    def search(query, **options):
+        calls.append(options["formats"])
+        if query == "offline":
+            raise zlibrary_catalog.CatalogError("provider_sign_in", 502)
+        return {"books": []}
+
+    monkeypatch.setattr(zlibrary_catalog, "search", search)
+    assert tools.external("unknown work", format="mobi", strict_format=True) == []
+    with pytest.raises(zlibrary_catalog.CatalogError):
+        tools.external("offline")
+    assert calls == [("mobi",), ("epub",)]
+
+
+def test_suggested_book_widens_format_but_respects_required_language(library, monkeypatch):
+    from cps import zlibrary_catalog
+    client, state, _ = library
+    state.get(ub.User, 1).role |= constants.ROLE_UPLOAD
+    state.commit()
+    work = dict(title="North", author="A. Writer")
+    calls = []
+
+    def search(query, *, languages, formats, import_user):
+        assert languages == ("italian",) and import_user == 1
+        calls.append((query, formats))
+        rows = [dict(**work, format="EPUB", language="English", import_token="en")]
+        if not formats:
+            rows.append(dict(**work, format="PDF", language="Italian", import_token="it"))
+        return dict(books=rows)
+
+    def infer(_, packet, __):
+        if not packet["finish"]:
+            return dict(tool="answer", arguments=dict(text="Una proposta.", recommendations=[work],
+                                                       language="it", strict_language=True))
+        assert packet["focus"]["recommendation_results"][0]["numbers"] == [1]
+        return dict(tool="answer", arguments=dict(text="North è disponibile in italiano, in PDF [1]."))
+
+    monkeypatch.setattr(zlibrary_catalog, "search", search)
+    monkeypatch.setattr(zlibrary_catalog, "filter_options", lambda: {"languages": [("italian", "Italian")]})
+    monkeypatch.setattr(notebook_semantic, "gateway_request", infer)
+    result = turn(client, "5", dict(question="Consigliami un libro solo in italiano."))
+    assert calls == [("North A. Writer", ("epub",)), ("North", ("epub",)), ("North A. Writer", ())]
+    assert [c["import_token"] for c in result["catalog_results"]] == ["it"]
 
 
 def test_cached_answers_and_followups_respect_revocation(library, monkeypatch):
@@ -1268,7 +1358,7 @@ def test_one_failed_suggestion_preserves_other_tiles_and_keeps_codes_out_of_mode
             return dict(tool='answer', arguments=dict(text='Three novels.', recommendations=books))
         results = packet['focus']['recommendation_results']
         assert results[0]['numbers'] == [] and 'Try again later' in results[0]['outcome']
-        assert results[1]['numbers'] == [1] and 'No matching EPUB' in results[2]['outcome']
+        assert results[1]['numbers'] == [1] and 'No matching edition' in results[2]['outcome']
         assert 'provider_unavailable' not in json.dumps(packet)
         return dict(tool='answer', arguments=dict(text='South [1].'))
 

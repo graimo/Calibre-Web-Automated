@@ -14,19 +14,17 @@ from tabulate import tabulate
 
 
 class CWA_DB:
+    @staticmethod
+    def configured_database_path():
+        path = os.path.abspath(os.path.expanduser(os.environ.get("CWA_DB_PATH", "/config")))
+        return path if path.lower().endswith(".db") else os.path.join(path, "cwa.db")
+
     def __init__(self, verbose=False):
         self.verbose = verbose
 
-        configured_path = os.environ.get("CWA_DB_PATH", "/config")
-        configured_path = os.path.abspath(os.path.expanduser(configured_path))
-        if configured_path.lower().endswith(".db"):
-            self.db_path = os.path.dirname(configured_path) or os.getcwd()
-            self.db_file = os.path.basename(configured_path)
-        else:
-            self.db_path = configured_path
-            self.db_file = "cwa.db"
+        self.database_path = self.configured_database_path()
+        self.db_path, self.db_file = os.path.split(self.database_path)
         os.makedirs(self.db_path, exist_ok=True)
-        self.database_path = os.path.join(self.db_path, self.db_file)
         self.con, self.cur = self.connect_to_db()  # type: ignore
 
         # Support both Docker and CI environments for schema path

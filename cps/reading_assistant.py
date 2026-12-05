@@ -32,7 +32,7 @@ TOOLS = {
     "expand_passage": {"reference", "direction"},
     "notes": {"query", "limit", "mode", "title", "author", "chapter", "favorite", "start_date", "end_date"},
     "activity": {"period"},
-    "search_zlibrary": {"query", "format", "language"},
+    "search_zlibrary": {"query", "title", "author", "format", "language", "strict_format", "strict_language"},
 }
 SOURCE_TOOLS = {
     "library": {"library", "book", "similar", "passages", "expand_passage", "activity"},
@@ -135,8 +135,32 @@ def _catalog_query(payload, query, bibliography):
     return None
 
 
+def _edition_filters(args):
+    filters = {}
+    for field in ("language", "format"):
+        if field in args:
+            value = args[field]
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("Invalid catalog filter")
+            value = value.strip().lower()
+            if field == "language":
+                value = reader_recommendations.language_name(value)
+                if value not in dict(zlibrary_catalog.filter_options()["languages"]):
+                    raise ValueError("Unknown catalog language")
+            elif value not in zlibrary_catalog.SEARCH_FORMATS:
+                raise ValueError("Unknown catalog format")
+            filters[field] = value
+        strict = args.get("strict_" + field, False)
+        if type(strict) is not bool or (strict and field not in filters):
+            raise ValueError("Invalid required catalog filter")
+        if strict:
+            filters["strict_" + field] = True
+    return filters
+
+
 def _search_zlibrary(tools, args, bibliography, lookups, local_first):
     query = args["query"].strip()
+    filters = _edition_filters(args)
     if local_first:
         # A previous library lookup may have been broad or filtered.
         matches = tools.exact_title(query)
@@ -147,20 +171,40 @@ def _search_zlibrary(tools, args, bibliography, lookups, local_first):
                     matches = [c for c in tools.exact_title(book["title"]) if c["authors"].casefold() == author.casefold()]
                     if matches:
                         break
+        matches = [c for c in matches if reader_recommendations.allowed_local_edition(c, filters)]
+        if args.get("title") and args.get("author"):
+            matches = [c for c in matches if reader_recommendations.matches(args, c)]
         if matches:
             return matches, dict(tool="library", query=query, found_before_external=True, status="already_in_library")
     term = _catalog_query(tools.payload, query, bibliography)
     if term is None:
         return [], dict(tool="search_zlibrary", status="needs_public_title",
                         next_step="Provide title and author in answer.recommendations, or ask which title the reader means.")
-    filters = {k: args[k].lower() for k in ("language", "format") if k in args}
+    work = None
+    if "title" in args:
+        # The shorter search must come from the already authorized public query.
+        title = args["title"].strip()
+        if not re.search(r"(?<!\w)" + re.escape(title) + r"(?!\w)", term, re.I):
+            raise ValueError("Title outside catalog query")
+        work = dict(title=title, author=args.get("author", "").strip())
+        if local_first:
+            owned = [c for c in tools.exact_title(title) if reader_recommendations.matches(work, c)
+                     and reader_recommendations.allowed_local_edition(c, filters)]
+            if owned:
+                return owned, dict(tool="library", query=title, found_before_external=True, status="already_in_library")
     for previous in lookups:
         if (previous.get("tool") == "search_zlibrary" and previous.get("query", "").casefold() == term.casefold()
+                and previous.get("work") == work
                 and previous.get("language", "") == filters.get("language", "")
-                and previous.get("format", "epub") == filters.get("format", "epub")):
+                and previous.get("format", "epub") == filters.get("format", "epub")
+                and previous.get("strict_language") == filters.get("strict_language")
+                and previous.get("strict_format") == filters.get("strict_format")):
             return [], dict(previous)
-    hits = tools.external(query=term, **filters)
-    return hits, dict(tool="search_zlibrary", query=term, status="found" if hits else "no_match", **filters)
+    hits = tools.external(query=term, work=work, **filters)
+    result = dict(tool="search_zlibrary", query=term, status="found" if hits else "no_match", **filters)
+    if work:
+        result["work"] = work
+    return hits, result
 
 
 def _invoke(tools, name, args, allowed, bibliography, lookups, local_first, anchors):
@@ -172,6 +216,10 @@ def _invoke(tools, name, args, allowed, bibliography, lookups, local_first, anch
     ):
         raise ValueError("Unknown operation")
     for key, value in args.items():
+        if name == "search_zlibrary" and key in ("strict_format", "strict_language"):
+            if type(value) is not bool:
+                raise ValueError("Invalid catalog filter")
+            continue
         if key == "favorite" and type(value) is bool:
             continue
         if key == "sql" and name == "query_data" and _text(value, 4000):
@@ -329,10 +377,16 @@ def converse(tools, history, trace, renew, include_transcript=False):
                 args.get("recommendations") or new_only or ("recommendations" not in args and not catalog_requested
                     and reader_recommendations.needs_shortlist(question, answer, cards))
             )):
+                try:
+                    filters = _edition_filters(args)
+                except ValueError:
+                    focus["edition_filter_feedback"] = ("Use a supported catalog format and the English name of the "
+                                                        "edition language. Only require a filter the reader insists on.")
+                    continue
                 bibliography = previous_titles + _bibliography(cards)
                 books = reader_recommendations.shortlist(p["question"], args.get("recommendations"), bibliography,
                                                          private_context=bool(history or cards or packet["lookups"]))
-                options = dict(check_library="library" in sources, trace_ref=trace["ref"],
+                options = dict(check_library="library" in sources, trace_ref=trace["ref"], filters=filters,
                                extra_editions=extra_editions, new_only=new_only)
                 results = reader_recommendations.resolve(tools, books, cards, **options)
                 if books and new_only and not results:

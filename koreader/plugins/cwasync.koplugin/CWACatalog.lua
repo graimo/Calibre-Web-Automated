@@ -468,13 +468,16 @@ local function importExternalBook(plugin, book, changed)
                 provider_limit = _("The Z-Library download limit has been reached. Try again later."),
                 provider_book_unavailable = _("This edition is no longer available from Z-Library."),
                 provider_invalid_epub = _("Z-Library did not return a valid EPUB."),
+                provider_invalid_source = _("The file does not match the format of the selected edition."),
+                conversion_disabled = _("CWA is not configured to convert this format to EPUB."),
+                conversion_failed = _("CWA could not convert this edition to EPUB. Try another edition."),
                 ingest_unavailable = _("CWA could not write to its import folder."),
-                ingest_incomplete = _("CWA did not finish processing this EPUB."),
+                ingest_incomplete = _("CWA did not finish processing this book."),
             }
             local message = messages[code]
             if status == 404 and not message then message = _("Update CWA on the server to import books from Z-Library.") end
             if status == 401 then message = _("CWA rejected the login.") end
-            notify(message or _("Could not add this EPUB to CWA."))
+            notify(message or _("Could not add this book to CWA."))
         end)
     end
     check(true)
@@ -493,7 +496,7 @@ local function externalAction(plugin, book, results, changed)
         return _("Download"), function() importExternalBook(plugin, book, changed) end
     end
     if text(book.format) ~= "" and text(book.format):upper() ~= "EPUB" then
-        return _("Preview"), nil, _("CWA imports EPUB editions.")
+        return _("Preview"), nil, _("This edition is available for preview only.")
     end
     local reason
     if results.import_block == "epub_upload_disabled" then

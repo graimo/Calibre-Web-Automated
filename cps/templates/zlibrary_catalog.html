@@ -98,8 +98,7 @@
                 {% endif %}
                 <button type="submit" class="btn btn-primary" {% if not book.import_token %}disabled aria-describedby="zlc-import-{{ loop.index }}"{% endif %}>{{ _('Download into CWA') }}</button>
                 <p id="zlc-import-{{ loop.index }}" class="zlc-import-status" role="status">
-                  {% if book.format != 'EPUB' %}{{ _('CWA imports EPUB editions.') }}
-                  {% elif not book.import_token %}{{ import_block or _('Z-Library did not provide a download reference for this edition.') }}
+                  {% if not book.import_token %}{{ import_block or _('This edition is available for preview only.') }}
                   {% endif %}
                 </p>
               </form>

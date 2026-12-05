@@ -43,7 +43,7 @@ def _candidates(items):
     return result
 
 
-def _matches(book, edition):
+def matches(book, edition):
     # Some catalogs append a subtitle or list the family name first.
     title = edition.get('title', '')
     titles = (title, re.split(r'\s*:\s*|\s+[-–—]\s+', title, maxsplit=1)[0])
@@ -90,7 +90,7 @@ def shortlist(question, proposed, bibliography, private_context):
     clean = _candidates(args.get('recommendations')) if reply.get('tool') == 'answer' and isinstance(args, dict) else []
     verified = []
     for book in books:
-        match = book if grounded(book) else next((item for item in clean if _matches(book, item)), None)
+        match = book if grounded(book) else next((item for item in clean if matches(book, item)), None)
         if match:
             verified.append(match)
     if books and not asks_for_books(question):
@@ -109,50 +109,59 @@ def preferred_language(user):
     return (english.languages.get(code) or isoLanguages.get_language_names(english).get(code) or code).casefold()
 
 
-def _edition_rank(user, card):
-    language = (card.get('language') or '').casefold()
+def language_name(value):
+    language = (value or '').casefold()
     if len(language) in (2, 3):
         english = Locale('en')
         language = (english.languages.get(language) or isoLanguages.get_language_names(english).get(language) or language).casefold()
-    return (not card.get('import_token'), language != preferred_language(user),
+    return language
+
+
+def allowed_local_edition(card, filters):
+    if filters.get("strict_language") and filters["language"] not in map(language_name, card.get("languages", ())):
+        return False
+    return not filters.get("strict_format") or filters["format"] in {fmt.lower() for fmt in card.get("formats", ())}
+
+
+def _edition_rank(user, card):
+    return (not card.get('import_token'), language_name(card.get('language')) != preferred_language(user),
             (card.get('format') or '').lower() not in zlibrary_catalog.DEFAULT_FORMATS)
 
 
 def group_editions(user, catalog, works):
     groups = {}
     for card in catalog:
-        work = next((w for w in works if _matches(w, card)), card)
+        work = next((w for w in works if matches(w, card)), card)
         key = (_key(work['title']), _key(work.get('author') or ''))
         groups.setdefault(key, (work['title'], []))[1].append(card)
     return [dict(title=title, numbers=[c['number'] for c in sorted(choices, key=lambda c: _edition_rank(user, c))])
             for title, choices in groups.values()]
 
 
-def resolve(tools, books, cards, check_library, trace_ref, extra_editions, new_only=False):
+def resolve(tools, books, cards, check_library, trace_ref, extra_editions, new_only=False, filters=None):
     """Keep one or two verified editions per work and distinguish misses from service failures."""
     results = []
+    filters = filters or {}
     service_problem = None
     for book in books:
         local = tools.exact_title(book['title']) if check_library else []
-        hits = [c for c in local if _matches(book, c)]
+        hits = [c for c in local if matches(book, c)]
         if hits and new_only:
             continue
+        hits = [c for c in hits if allowed_local_edition(c, filters)]
         outcome = 'In the CWA library.'
         if not hits:
-            hits = [c for c in cards if c['kind'] == 'external' and _matches(book, c)]
+            hits = [c for c in cards if c['kind'] == 'external' and matches(book, c) and not filters]
             problem = service_problem
             if not hits and not problem:
                 try:
-                    for query in (book['title'] + ' ' + book['author'], book['title']):
-                        hits = [c for c in tools.external(query, limit=20) if _matches(book, c)]
-                        if hits:
-                            break
+                    hits = tools.external(book['title'] + ' ' + book['author'], work=book, **filters)
                 except zlibrary_catalog.CatalogError as error:
                     problem = catalog_problem(error)
                     zlibrary_catalog.log_search_failure(error, trace_ref)
                     if error.code in CATALOG_PROBLEMS:
                         service_problem = problem
-            outcome = 'Matching Z-Library editions.' if hits else problem or 'No matching EPUB edition found.'
+            outcome = 'Matching Z-Library editions.' if hits else problem or 'No matching edition found.'
             hits.sort(key=lambda c: _edition_rank(tools.user, c))
             extra_editions.extend(hits[2:])
         numbers = []

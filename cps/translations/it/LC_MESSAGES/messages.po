@@ -7899,3 +7899,27 @@ msgstr "Indicizzazione in pausa. CWA riproverà automaticamente."
 
 msgid "System"
 msgstr "Sistema"
+
+msgid "Book received. CWA is processing it for your library."
+msgstr "Libro ricevuto. CWA lo sta preparando per la tua libreria."
+
+msgid "This edition is available for preview only."
+msgstr "Questa edizione è disponibile solo in anteprima."
+
+msgid "The file does not match the format of the selected edition."
+msgstr "Il file ricevuto ha un formato diverso da quello dell’edizione scelta."
+
+msgid "CWA is not configured to convert this format to EPUB."
+msgstr "La conversione di questo formato in EPUB è disattivata in CWA."
+
+msgid "CWA could not convert this edition to EPUB. Try another edition."
+msgstr "CWA non è riuscito a convertire questa edizione in EPUB. Prova con un’altra edizione."
+
+msgid "CWA did not finish processing this book."
+msgstr "CWA non ha completato l’elaborazione del libro."
+
+msgid "Could not add this book to CWA."
+msgstr "Impossibile aggiungere il libro a CWA."
+
+msgid "CWA is receiving this book…"
+msgstr "CWA sta ricevendo il libro…"
