@@ -1016,10 +1016,11 @@ class NewBookProcessor:
             if text:
                 add_command = ["calibredb", "add", str(staged_path), f"--library-path={self.library_dir}"]
                 if self.zlibrary_identifier:
-                    from cps.zlibrary_catalog import IMPORT_IDENTIFIER
+                    from cps.constants import ZLIBRARY_PENDING_IDENTIFIER
 
                     # Keep this edition separate from a similarly titled book owned by someone else.
-                    add_command.extend(["--duplicates", "--identifier", f"{IMPORT_IDENTIFIER}:{self.zlibrary_identifier}"])
+                    add_command.extend(["--duplicates", "--identifier",
+                                        f"{ZLIBRARY_PENDING_IDENTIFIER}:{self.zlibrary_identifier}"])
                 else:
                     add_command.extend(["--automerge", self.cwa_settings['auto_ingest_automerge']])
                 result = subprocess.run(add_command, env=self.calibre_env, check=True, capture_output=True, text=True)
@@ -1027,7 +1028,7 @@ class NewBookProcessor:
                 if not added_ids and self.zlibrary_identifier:
                     with sqlite3.connect(self.metadata_db, timeout=30) as con:
                         row = con.execute("SELECT book FROM identifiers WHERE type = ? AND val = ? ORDER BY book DESC LIMIT 1",
-                                          (IMPORT_IDENTIFIER, self.zlibrary_identifier)).fetchone()
+                                          (ZLIBRARY_PENDING_IDENTIFIER, self.zlibrary_identifier)).fetchone()
                     if row:
                         added_ids = [int(row[0])]
                 if added_ids:
@@ -1163,6 +1164,9 @@ class NewBookProcessor:
                 except Exception as e:
                     print(f"[ingest-processor] WARN: Failed to adjust timestamps after overwrite import: {e}", flush=True)
 
+            if self.zlibrary_identifier and self.last_added_book_id is not None:
+                self.complete_zlibrary_import()
+
         except subprocess.CalledProcessError as e:
             print(f"[ingest-processor] {staged_path.stem} was not able to be added to the Calibre Library due to the following error:\nCALIBREDB EXIT/ERROR CODE: {e.returncode}\n{e.stderr}", flush=True)
             self.backup(str(staged_path), backup_type="failed")
@@ -1171,6 +1175,17 @@ class NewBookProcessor:
         finally:
             if staged_path.exists():
                 os.remove(staged_path)
+
+    def complete_zlibrary_import(self):
+        """Publish the book for device sync after metadata and file processing."""
+        from cps.constants import ZLIBRARY_PENDING_IDENTIFIER
+        from cps.zlibrary_catalog import IMPORT_IDENTIFIER
+
+        with sqlite3.connect(self.metadata_db, timeout=30) as con:
+            con.execute(
+                "UPDATE identifiers SET type = ? WHERE book = ? AND type = ? AND val = ?",
+                (IMPORT_IDENTIFIER, self.last_added_book_id, ZLIBRARY_PENDING_IDENTIFIER, self.zlibrary_identifier),
+            )
 
     def _validate_book_exists(self, book_id: int) -> bool:
         """Check if a book with the given ID exists in the Calibre library"""

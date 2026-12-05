@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # See CONTRIBUTORS for full list of authors.
 
+import sqlite3
 import subprocess
 from pathlib import Path
 from unittest import mock
@@ -107,6 +108,51 @@ def test_failed_import_does_not_mark_batch_dirty(monkeypatch, tmp_path):
 
     assert not (tmp_path / "batch_dirty").exists()
     backup_mock.assert_called_once()
+
+
+@pytest.mark.parametrize("metadata_finishes", [True, False])
+def test_zlibrary_is_published_only_after_processing(monkeypatch, tmp_path, metadata_finishes):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import ingest_processor
+    from cps.constants import ZLIBRARY_PENDING_IDENTIFIER
+    from cps.zlibrary_catalog import IMPORT_IDENTIFIER
+
+    source = tmp_path / "source.epub"
+    source.write_bytes(b"book")
+    processor = build_processor(ingest_processor, tmp_path)
+    processor.zlibrary_identifier = "0" * 64
+
+    def stored_type():
+        with sqlite3.connect(processor.metadata_db) as con:
+            return con.execute("SELECT type FROM identifiers").fetchone()[0]
+
+    def calibre_add(command, **kwargs):
+        assert command[command.index("--identifier") + 1] == (
+            f"{ZLIBRARY_PENDING_IDENTIFIER}:{processor.zlibrary_identifier}"
+        )
+        with sqlite3.connect(processor.metadata_db) as con:
+            con.execute("CREATE TABLE identifiers (book INTEGER, type TEXT, val TEXT)")
+            con.execute("INSERT INTO identifiers VALUES (?, ?, ?)",
+                        (7, ZLIBRARY_PENDING_IDENTIFIER, processor.zlibrary_identifier))
+        return subprocess.CompletedProcess(command, 0, "Added book id: 7\n", "")
+
+    def metadata(**kwargs):
+        assert stored_type() == ZLIBRARY_PENDING_IDENTIFIER
+        if not metadata_finishes:
+            raise RuntimeError("interrupted processing")
+
+    def checksums(*args, **kwargs):
+        assert stored_type() == ZLIBRARY_PENDING_IDENTIFIER
+
+    monkeypatch.setattr(ingest_processor.subprocess, "run", calibre_add)
+    monkeypatch.setattr(ingest_processor, "gdrive_sync_if_enabled", lambda: None)
+    monkeypatch.setattr(ingest_processor, "mark_ingest_batch_dirty", lambda: None)
+    monkeypatch.setattr(processor, "fetch_metadata_if_enabled", metadata)
+    monkeypatch.setattr(processor, "trigger_auto_send_if_enabled", lambda **kwargs: None)
+    monkeypatch.setattr(processor, "generate_book_checksums", checksums)
+    monkeypatch.setattr(processor, "_register_title_sort_function", lambda con: False)
+    processor.add_book_to_library(str(source))
+    assert stored_type() == (IMPORT_IDENTIFIER if metadata_finishes else ZLIBRARY_PENDING_IDENTIFIER)
 
 
 def test_successful_add_format_marks_batch_dirty(monkeypatch, tmp_path):

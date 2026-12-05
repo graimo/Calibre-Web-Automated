@@ -285,7 +285,7 @@ function Views.install(plugin, callbacks, covers)
             return original(self, item, ...)
         end, chooser_refs)
         wrap(fc, "onMenuHold", function(original, self, item, ...)
-            if item.cwa_empty then callbacks.filters(); return true end
+            if item.cwa_empty then return true end
             if item.cwa_remote then if not fm.selected_files then item.hold() end; return true end
             if item.is_series_group then
                 for _, member in ipairs(item.series_items or {}) do

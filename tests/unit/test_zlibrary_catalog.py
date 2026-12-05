@@ -136,7 +136,9 @@ def test_import_result_is_user_bound_and_only_queues_a_complete_epub(provider, m
         {"title": "Long hash", "extension": "epub", "id": 45, "hash": "a" * 65},
     ]}))
     found = None
+    unfinished = False
     monkeypatch.setattr(zlibrary_catalog, "_visible_import", lambda identifier: found)
+    monkeypatch.setattr(zlibrary_catalog, "_unfinished_import", lambda identifier: unfinished)
     fetched = []
 
     def get_link(url, **kwargs):
@@ -175,10 +177,15 @@ def test_import_result_is_user_bound_and_only_queues_a_complete_epub(provider, m
         queued_book, = tmp_path.iterdir()
         assert zlibrary_catalog.IMPORT_FILENAME.fullmatch(queued_book.name)
         assert queued_book.read_bytes() == stream.getvalue()
+        unfinished = True
+        assert zlibrary_catalog.import_epub(reader, token, start=False)["state"] == "queued"
         queued_book.unlink()
+        with pytest.raises(zlibrary_catalog.CatalogError, match="ingest_incomplete"):
+            zlibrary_catalog.import_epub(reader, token, start=True)
+        unfinished = False
         found = SimpleNamespace(id=10, uuid="book-uuid")
         assert zlibrary_catalog.import_epub(reader, token, start=False) == {
-            "version": 1, "state": "ready", "id": 10, "uuid": "book-uuid",
+            "version": 1, "state": "ready", "processed": True, "id": 10, "uuid": "book-uuid",
         }
         assert len(fetched) == 1
         found = None

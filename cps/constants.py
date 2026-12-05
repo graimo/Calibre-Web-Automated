@@ -11,6 +11,8 @@ from collections import namedtuple
 
 from flask_babel import gettext as _
 
+ZLIBRARY_PENDING_IDENTIFIER = "cwa-zlibrary-pending"
+
 # APP_MODE - production, development, or test
 APP_MODE            = os.environ.get('APP_MODE', 'production')
 

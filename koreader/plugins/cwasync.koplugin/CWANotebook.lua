@@ -378,56 +378,6 @@ function Notebook.returnToReading(plugin)
     end
 end
 
-function Notebook.homePassages(plugin, books)
-    local files, passages, selected = {}, {}, 0
-    for _, book in ipairs(books) do
-        local path = require("CWALibrary").localPath(plugin, book)
-        if path then files[path] = book.title end
-    end
-    if not next(files) then return passages end
-    for _, history in ipairs(require("readhistory").hist) do
-        local path = history.file
-        local title = path and files[path]
-        if title and DocSettings:hasSidecarFile(path) then
-            local doc = DocSettings:open(path)
-            local annotations = doc:readSetting("annotations") or legacyAnnotations(doc)
-            local seen = 0
-            for i = #annotations, 1, -1 do
-                local item = annotations[i]
-                local text = asText(item.text):gsub("%s+", " "):match("^%s*(.-)%s*$")
-                if item.drawer and text ~= "" and (item.pos0 or item.page) then
-                    passages[#passages + 1] = { path = path, title = title, text = text, page = item.page, pos0 = item.pos0 }
-                    seen = seen + 1
-                    if seen == 3 then break end
-                end
-            end
-            selected = selected + 1
-            files[path] = nil
-            if selected == 8 then break end
-        end
-    end
-    return passages
-end
-
-function Notebook.openHomePassage(entry)
-    local ReaderUI = require("apps/reader/readerui")
-    ReaderUI:showReader(entry.path, nil, nil, nil, function()
-        local reader = ReaderUI.instance
-        if reader and reader.document and reader.document.file == entry.path then
-            reader:handleEvent(Event:new("CWAHomePassage", entry))
-        end
-    end)
-end
-
-function Notebook.gotoHomePassage(plugin, entry)
-    local ui = plugin.ui
-    if not activeDocument(plugin) or ui.document.file ~= entry.path then return end
-    plugin.notebook_return = ui.link:getCurrentLocation()
-    ui.link:addCurrentLocationToStack()
-    ui.bookmark:gotoBookmark(entry.page, entry.pos0)
-    return true
-end
-
 local function restoreValid(document, item)
     return type(item) == "table" and type(item.page) == "string" and validPosition(item.page)
         and document:isXPointerInDocument(item.page)

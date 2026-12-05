@@ -13,6 +13,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from cps import calibre_db, db, owner_library, ub
+from cps.constants import ZLIBRARY_PENDING_IDENTIFIER
 from cps.library_feed import group_checksums, iso_utc, serialize_book
 from cps.owner_library import diff_owner_ids
 
@@ -55,8 +56,7 @@ def catalog_api(monkeypatch):
     app_engine = create_engine("sqlite://")
     books_engine = create_engine("sqlite://", execution_options={"schema_translate_map": {"calibre": None}})
     ub.Base.metadata.create_all(app_engine)
-    db.Books.__table__.create(books_engine)
-    db.Data.__table__.create(books_engine)
+    db.Base.metadata.create_all(books_engine)
     with Session(app_engine) as state, Session(books_engine) as books:
         books.execute(db.Books.__table__.insert(), [
             {"id": 7, "uuid": "uuid-7", "title": "Shared"},
@@ -98,7 +98,6 @@ def test_catalog_includes_empty_shelves_owned_by_the_signed_in_user(catalog_api)
 def test_browsing_lists_visible_books_in_other_formats_without_changing_epub_sync(catalog_api):
     client, _, _ = catalog_api
     books = calibre_db.session
-    db.Base.metadata.create_all(books.get_bind())
     books.execute(db.Data.__table__.insert(), [
         {"book": 7, "format": "PDF", "uncompressed_size": 123, "name": "shared"},
         {"book": 9, "format": "EPUB", "uncompressed_size": 456, "name": "private"},
@@ -114,10 +113,27 @@ def test_browsing_lists_visible_books_in_other_formats_without_changing_epub_syn
     assert visible[0]["formats"][0]["format"] == "PDF"
 
 
+def test_browsing_and_sync_wait_for_zlibrary_processing(catalog_api):
+    client, _, _ = catalog_api
+    books = calibre_db.session
+    books.execute(db.Data.__table__.insert(), {
+        "book": 9, "format": "EPUB", "uncompressed_size": 456, "name": "pending",
+    })
+    pending = db.Identifiers("receipt", ZLIBRARY_PENDING_IDENTIFIER, 9)
+    books.add(pending)
+    books.commit()
+    owner = {"X-Test-Account": "1"}
+    for path in ("/kosync/library", "/kosync/library?catalog=1"):
+        assert 9 not in [book["id"] for book in client.get(path, headers=owner).json["books"]]
+    pending.type = "cwa-zlibrary"
+    books.commit()
+    for path in ("/kosync/library", "/kosync/library?catalog=1"):
+        assert 9 in [book["id"] for book in client.get(path, headers=owner).json["books"]]
+
+
 def test_shared_highlights_need_book_ownership_direct_sharing_and_author_consent(catalog_api, monkeypatch):
     client, state, _ = catalog_api
     books = calibre_db.session
-    db.BookFormatChecksum.__table__.create(books.get_bind())
     document = "a" * 32
     books.execute(db.Data.__table__.insert(), {"book": 7, "format": "EPUB", "name": "test", "uncompressed_size": 1})
     books.add(db.BookFormatChecksum(7, "EPUB", document))

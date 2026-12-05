@@ -31,7 +31,7 @@ end
 local CWASync = WidgetContainer:extend{
     name = "cwasync",
     title = _("Login to CWA Server"),
-    version = "1.16.1",  -- Plugin version
+    version = "1.17.0",  -- Plugin version
 
     push_timestamp = nil,
     pull_timestamp = nil,
@@ -106,12 +106,6 @@ function CWASync:init()
         category = "none",
         event = "CWASyncOpenCatalog",
         title = _("Open CWA catalog"),
-        general = true,
-    })
-    Dispatcher:registerAction("cwasync_collections", {
-        category = "none",
-        event = "CWASyncCollections",
-        title = _("Open CWA collections"),
         general = true,
     })
     Dispatcher:registerAction("cwasync_search_zlibrary", {
@@ -450,22 +444,6 @@ If set to 0, updating progress based on page turns will be disabled.]]),
             {
                 text = _("Browse CWA catalog"),
                 callback = function() CWACatalog.show(self) end,
-            },
-            {
-                text = _("CWA collections"),
-                callback = function() CWACatalog.showCollections(self) end,
-            },
-            {
-                text = _("CWA filters"),
-                enabled_func = function() return self.cwa_library ~= nil end,
-                callback = function() CWACatalog.showFilters(self) end,
-            },
-            {
-                text_func = function()
-                    return self.settings.cwa_home_active and _("Restore previous SimpleUI Home") or _("Use CWA Home in SimpleUI")
-                end,
-                enabled_func = function() return not self.ui.document end,
-                callback = function() CWAHome.toggle(self) end,
             },
             CWALibrary.menu(self),
             CWANotebook.menu(self),
@@ -1072,10 +1050,6 @@ function CWASync:onCWASyncOpenCatalog()
     CWACatalog.show(self)
 end
 
-function CWASync:onCWASyncCollections()
-    CWACatalog.showCollections(self)
-end
-
 function CWASync:onCWASyncSearchZLibrary()
     CWACatalog.searchZLibrary(self)
 end
@@ -1086,10 +1060,6 @@ end
 
 function CWASync:onCWASyncReturnFromPassage()
     CWANotebook.returnToReading(self)
-end
-
-function CWASync:onCWAHomePassage(entry)
-    return CWANotebook.gotoHomePassage(self, entry)
 end
 
 function CWASync:onAnnotationsModified()

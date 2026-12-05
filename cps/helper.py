@@ -50,6 +50,7 @@ from .string_helper import strip_whitespaces
 from .tasks.convert import TaskConvert
 from . import logger, config, db, ub, fs
 from . import gdriveutils as gd
+from .constants import ZLIBRARY_PENDING_IDENTIFIER
 from .constants import (STATIC_DIR as _STATIC_DIR, CACHE_TYPE_THUMBNAILS, THUMBNAIL_TYPE_COVER, THUMBNAIL_TYPE_SERIES,
                         SUPPORTED_CALIBRE_BINARIES)
 from .subproc_wrapper import process_wait, process_open
@@ -1565,6 +1566,8 @@ def get_download_link(book_id, book_format, client):
 
     if not book:
         log.error("Book id {} not found for downloading".format(book_id))
+        abort(404)
+    if any(identifier.type == ZLIBRARY_PENDING_IDENTIFIER for identifier in book.identifiers):
         abort(404)
 
     data1 = calibre_db.get_book_format(book.id, book_format.upper())

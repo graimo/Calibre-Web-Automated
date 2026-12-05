@@ -27,6 +27,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from . import config, cw_advocate, ub
+from .constants import ZLIBRARY_PENDING_IDENTIFIER
 from .cw_advocate.exceptions import UnacceptableAddressException
 from .cw_login import current_user, login_required
 from .render_template import render_title_template
@@ -492,8 +493,17 @@ def _visible_import(identifier):
             .filter(calibre_db.common_filters(),
                     db.Books.identifiers.any((db.Identifiers.type == IMPORT_IDENTIFIER)
                                              & (db.Identifiers.val == identifier)),
+                    ~db.Books.identifiers.any(db.Identifiers.type == ZLIBRARY_PENDING_IDENTIFIER),
                     db.Books.data.any(db.Data.format == "EPUB"))
             .order_by(db.Books.id.desc()).first())
+
+
+def _unfinished_import(identifier):
+    from . import calibre_db, db
+
+    calibre_db.ensure_session()
+    return calibre_db.session.query(db.Identifiers.id).filter_by(
+        type=ZLIBRARY_PENDING_IDENTIFIER, val=identifier).first() is not None
 
 
 @contextmanager
@@ -532,6 +542,7 @@ def _import_message(code):
         "provider_book_unavailable": _("This edition is no longer available from Z-Library."),
         "provider_invalid_epub": _("Z-Library did not return a valid EPUB."),
         "ingest_unavailable": _("CWA could not write to its import folder."),
+        "ingest_incomplete": _("CWA did not finish processing this EPUB."),
     }
     return messages.get(code, _("Could not add this EPUB to CWA."))
 
@@ -568,7 +579,9 @@ def import_epub(user, token, *, start):
                 return {"version": 1, "state": "queued"}
             book = _visible_import(identifier)
             if book is not None:
-                return {"version": 1, "state": "ready", "id": book.id, "uuid": book.uuid}
+                return {"version": 1, "state": "ready", "processed": True, "id": book.id, "uuid": book.uuid}
+            if _unfinished_import(identifier):
+                raise CatalogError("ingest_incomplete", 409)
             if not start:
                 return {"version": 1, "state": "missing"}
             if not _epub_upload_allowed():

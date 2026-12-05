@@ -362,14 +362,19 @@ local function importExternalBook(plugin, book, changed)
             end
             plugin.zlibrary_import = nil
             if result and result.state == "ready" and type(result.id) == "number" and type(result.uuid) == "string" then
+                if result.processed ~= true then
+                    notify(_("Update CWA on the server to confirm the EPUB has finished processing."))
+                    return
+                end
                 book.cwa_book = { id = result.id, uuid = result.uuid, title = book.title }
                 book.can_download = result.can_download == true
                 notify(T(_("%1 was added to CWA."), book.title))
                 if changed then changed() end
-                Catalog.refresh(plugin, nil, book.cwa_book.uuid)
-                if book.can_download and not Library.localPath(plugin, book.cwa_book) then
-                    Library.sync(plugin, true, book.cwa_book, changed)
-                end
+                Catalog.refresh(plugin, function()
+                    if book.can_download and not Library.localPath(plugin, book.cwa_book) then
+                        Library.sync(plugin, true, book.cwa_book, changed)
+                    end
+                end, book.cwa_book.uuid)
                 return
             end
             local messages = {
@@ -382,6 +387,7 @@ local function importExternalBook(plugin, book, changed)
                 provider_book_unavailable = _("This edition is no longer available from Z-Library."),
                 provider_invalid_epub = _("Z-Library did not return a valid EPUB."),
                 ingest_unavailable = _("CWA could not write to its import folder."),
+                ingest_incomplete = _("CWA did not finish processing this EPUB."),
             }
             local message = messages[code]
             if status == 404 and not message then message = _("Update CWA on the server to import books from Z-Library.") end
@@ -641,7 +647,7 @@ local function zFilterPicker(kind, options, selected, done, cancel)
     for _, value in ipairs(selected) do active[value] = true end
     local function apply()
         local values = {}
-        for _, option in ipairs(options) do
+        for _index, option in ipairs(options) do
             local value = zOption(kind, option)
             if active[value] then values[#values + 1] = value end
         end
@@ -756,14 +762,6 @@ local function toBeRead(plugin)
     return shelfSection(Library.tbrShelf(plugin.settings), Collections.to_be_read, _("To Be Read"))
 end
 
-local function sharedWithMe()
-    return {
-        name = Collections.shared,
-        title = _("Shared with me"),
-        includes = function(book) return text(book.shared_by) ~= "" end,
-    }
-end
-
 local AVAILABILITY = {
     { "all", _("All books") }, { "local", _("On Kindle") }, { "remote", _("CWA only") },
 }
@@ -813,27 +811,18 @@ local function shelfOptions(plugin, catalog)
     for _, book in ipairs(catalog.books or {}) do
         for _, shelf in ipairs(type(book.shelves) == "table" and book.shelves or {}) do add(shelf) end
     end
-    seen[Library.tbrShelf(plugin.settings)] = nil
+    local source = Library.tbrShelf(plugin.settings)
+    local source_label = catalog.shelves and not seen[source] and T(_("%1 · shelf missing"), source) or source
+    seen[source] = nil
     local names = {}
     for name in pairs(seen) do names[#names + 1] = name end
     table.sort(names, function(a, b) return fold(a) < fold(b) end)
-    local tbr, shared = toBeRead(plugin), sharedWithMe()
-    local options = { { _("All books") }, { tbr.title, tbr }, { shared.title, shared } }
+    local tbr = toBeRead(plugin)
+    local options = { { _("All shelves") }, { tbr.title, tbr, source_label } }
     for _, name in ipairs(names) do
         options[#options + 1] = { name, shelfSection(name, Collections.shelfName(name), name) }
     end
     return options
-end
-
-local function pickShelf(plugin, state, view)
-    local choices = {}
-    for _, option in ipairs(shelfOptions(plugin, state.catalog)) do
-        choices[#choices + 1] = { option[1], function()
-            state.section = option[2]
-            list(plugin, state, view)
-        end }
-    end
-    choose(_("My shelves"), choices)
 end
 
 local function sharerOptions(catalog)
@@ -847,7 +836,7 @@ local function sharerOptions(catalog)
     end
     table.sort(names, function(a, b) return fold(a) < fold(b) end)
     local options = { { _("Everyone") } }
-    if #names > 0 then options[2] = { _("Anyone who shared a book"), true } end
+    if #names > 0 then options[2] = { _("Shared with me"), true } end
     for _, name in ipairs(names) do options[#options + 1] = { name, name } end
     return options
 end
@@ -861,8 +850,7 @@ local function matches(state, entry, title, author, series)
     end
     local section = state.section
     if section and not section.includes(book) then
-        if not (path and section.name and section.name ~= Collections.shared
-                and ReadCollection:isFileInCollection(path, section.name)) then return false end
+        if not (path and ReadCollection:isFileInCollection(path, section.name)) then return false end
     end
     local shelves = type(book.shelves) == "table" and table.concat(book.shelves, " ") or ""
     return state.query == "" or fold(table.concat({ title, author, series, shared_by, shelves, path or "" }, "\n"))
@@ -870,7 +858,7 @@ local function matches(state, entry, title, author, series)
 end
 
 local function catalogActions(plugin, state, view)
-    local draft = { section = state.section, availability = state.availability, sharer = state.sharer, query = state.query }
+    local draft = { section = state.section, availability = state.availability, sharer = state.sharer, query = "" }
     local sheet = package.loaded["engines/sui_action_sheet"]
     local window, render
     local function preview()
@@ -889,34 +877,34 @@ local function catalogActions(plugin, state, view)
     end
     local function pick(title, options, key)
         local choices, items = {}, {}
-        for _, option in ipairs(options) do
+        for _index, option in ipairs(options) do
             local value = option[2]
             local callback = function()
                 draft[key] = value
                 render()
             end
-            choices[#choices + 1] = { option[1], callback }
+            local label = option[3] and T(_("%1 (%2)"), option[1], option[3]) or option[1]
+            choices[#choices + 1] = { label, callback }
             local current = draft[key]
             local selected = value == current or (key == "section" and value and current and value.name == current.name)
-            items[#items + 1] = { text = option[1], toggle = selected == true, callback = callback }
+            items[#items + 1] = { text = option[1], value = option[3], toggle = selected == true, callback = callback }
         end
         if window then sheet.pick{ parent = window, title = title, items = items }
         else choose(title, choices) end
     end
     local function apply()
-        state.section, state.availability, state.sharer, state.query = draft.section, draft.availability,
-            draft.sharer, draft.query
+        state.section, state.availability, state.sharer = draft.section, draft.availability, draft.sharer
         list(plugin, state, view)
     end
     local function clear()
-        draft.section, draft.availability, draft.sharer, draft.query = nil, "all", nil, ""
+        draft.section, draft.availability, draft.sharer = nil, "all", nil
         render()
     end
     render = function()
-        local shelves, availability, shared = _("My shelves"), _("Availability"), _("Shared by")
+        local shelves, availability, shared = _("CWA shelves"), _("Availability"), _("Shared by")
         local actions = {
             { shelves, function() pick(shelves, shelfOptions(plugin, state.catalog), "section") end,
-                draft.section and draft.section.title or _("All books") },
+                draft.section and draft.section.title or _("All shelves") },
             { availability, function()
                 local modes = {}
                 for _, filter in ipairs(AVAILABILITY) do modes[#modes + 1] = { filter[2], filter[1] } end
@@ -924,12 +912,6 @@ local function catalogActions(plugin, state, view)
             end, availabilityLabel(draft) },
             { shared, function() pick(shared, sharerOptions(state.catalog), "sharer") end,
                 draft.sharer == true and _("Shared with me") or draft.sharer or _("Everyone") },
-            { _("Search this library"), function()
-                searchPrompt(_("Search my library"), draft.query, function(value)
-                    draft.query = value
-                    render()
-                end)
-            end, draft.query ~= "" and draft.query or nil },
         }
         local function close()
             if window then window:close(); window = nil end
@@ -953,7 +935,7 @@ local function catalogActions(plugin, state, view)
         for _, action in ipairs(actions) do
             items[#items + 1] = { text = action[1], value = action[3], callback = action[2] }
         end
-        local clear_enabled = draft.section ~= nil or draft.availability ~= "all" or draft.sharer ~= nil or draft.query ~= ""
+        local clear_enabled = draft.section ~= nil or draft.availability ~= "all" or draft.sharer ~= nil
         local fields = { message = message, sections = { sheet.list(items) }, footer = {
             { text = _("Clear filters"), enabled = clear_enabled, callback = clear },
             { text = _("Apply filters"), primary = true, callback = function() close(); apply() end },
@@ -1132,16 +1114,19 @@ list = function(plugin, state, previous, page)
     local options = {
         name = "cwasync_catalog", items_max_lines = 3,
         subtitle = table.concat(summary, " · "),
-        title_bar_left_icon = "appbar.menu", title_shrink_font_to_fit = true,
-        onLeftButtonTap = function() catalogActions(plugin, state, view) end,
+        title_shrink_font_to_fit = true,
         onCWALibraryFilesChanged = function()
             UIManager:nextTick(function()
                 if shown(state, view) then list(plugin, state, view, view.page) end
             end)
         end,
     }
+    if not state.search_only then
+        options.title_bar_left_icon = "appbar.menu"
+        options.onLeftButtonTap = function() catalogActions(plugin, state, view) end
+    end
     if previous then UIManager:close(previous) end
-    view = menu(state.section and state.section.title or _("Library"), rows, options)
+    view = menu(state.search_only and _("Search results") or catalogScope(state), rows, options)
     state.view = view
     if page and page > 1 and view.page_num > 1 then view:onGotoPage(math.min(page, view.page_num)) end
     return view
@@ -1200,10 +1185,6 @@ loadLibrary = function(plugin, state, view, explicit)
         if state.native then
             if state.native:active() then
                 state.native:refresh()
-                if state.pick_shelf then
-                    state.pick_shelf = nil
-                    pickShelf(plugin, state, state.native.fm.file_chooser)
-                end
             end
             return
         end
@@ -1215,11 +1196,7 @@ loadLibrary = function(plugin, state, view, explicit)
                 if top and not top.covers_fullscreen then UIManager:scheduleIn(0.6, redraw) end
                 return
             end
-            local updated = list(plugin, state, current_view, current_view.page)
-            if state.pick_shelf and updated then
-                state.pick_shelf = nil
-                pickShelf(plugin, state, updated)
-            end
+            list(plugin, state, current_view, current_view.page)
         end
         redraw()
     end)
@@ -1232,17 +1209,7 @@ local function newState(plugin)
         cached = catalog.books ~= nil and (not config or not NetworkMgr:isConnected()) }
 end
 
-local function openLibrary(plugin, section, previous, query)
-    if plugin.closed then return end
-    local state = configuration(plugin) and plugin.cwa_library or newState(plugin)
-    state.section, state.query, state.availability, state.sharer = section, query or "", "all", nil
-    if state.native and configuration(plugin) then
-        local home = package.loaded["screens/sui_homescreen"]
-        if home and home._instance then home.close() end
-        state.native:goHome()
-        state.native:refresh(true)
-        return state.native.fm.file_chooser, state
-    end
+local function openCatalogView(plugin, state, previous)
     local view = list(plugin, state, previous)
     UIManager:nextTick(function() loadLibrary(plugin, state, view) end)
     return view, state
@@ -1258,7 +1225,10 @@ end
 
 function Catalog.searchLibrary(plugin, query, previous)
     searchPrompt(_("Search my library"), query or "", function(value)
-        openLibrary(plugin, nil, previous, value)
+        if plugin.closed or value == "" then return end
+        local state = newState(plugin)
+        state.query, state.search_only = value, true
+        openCatalogView(plugin, state, previous)
     end)
 end
 
@@ -1321,75 +1291,20 @@ function Catalog.refresh(plugin, on_refreshed, imported_uuid)
     refresh()
 end
 
-function Catalog.show(plugin, section)
-    openLibrary(plugin, section)
-end
-
-function Catalog.showFilters(plugin)
+function Catalog.show(plugin)
+    if plugin.closed then return end
     local state = plugin.cwa_library
     if state and configuration(plugin) then
+        local home = package.loaded["screens/sui_homescreen"]
+        if home and home._instance then home.close() end
         state.native:goHome()
-        catalogActions(plugin, state, state.native.fm.file_chooser)
-    else
-        Catalog.show(plugin)
+        return state.native:refresh(true)
     end
-end
-
-function Catalog.showCollections(plugin)
-    local view, state = openLibrary(plugin)
-    if not view then return end
-    if state.catalog.books or state.loaded_at or not NetworkMgr:isConnected() then
-        pickShelf(plugin, state, view)
-        return
-    end
-    state.pick_shelf = true
-end
-
-function Catalog.cachedBooks(plugin)
-    local _, key = configuration(plugin)
-    local catalog = key and storage:readSetting(key)
-    return catalog and catalog.books or {}
+    return openCatalogView(plugin, newState(plugin))
 end
 
 function Catalog.isConfigured(plugin)
     return configuration(plugin) ~= nil
-end
-
-function Catalog.homeSection(plugin, name)
-    local test
-    if name == "reading" then
-        test = { title = _("In progress"), includes = function(book) return book.read_status == "in_progress" end }
-    elseif name == "tbr" then
-        test = toBeRead(plugin)
-    elseif name == "shared" then
-        test = sharedWithMe()
-    end
-    if name == "shelves" then return Catalog.showCollections(plugin) end
-    Catalog.show(plugin, test)
-end
-
-function Catalog.openFromHome(plugin, book)
-    local path = Library.localPath(plugin, book)
-    if path then return openBook(plugin, path) end
-    local _, key = configuration(plugin)
-    local catalog = key and storage:readSetting(key)
-    if catalog then detailsFor(plugin, catalog, book) end
-end
-
-function Catalog.homeCovers(plugin, books, callback)
-    local config, key = configuration(plugin)
-    if not config or not NetworkMgr:isConnected() then return end
-    Trapper:wrap(function()
-        local ok, completed, covers = pcall(Trapper.dismissableRunInSubprocess, Trapper, function()
-            local images = {}
-            for _, book in ipairs(books) do images[tostring(book.id)] = Client.libraryCover(config, book.id) or false end
-            return images
-        end, {})
-        local _config, current_key = configuration(plugin)
-        if not plugin.closed and key == current_key then
-            callback(ok and completed and type(covers) == "table" and covers or {})
-        end
-    end)
 end
 
 function Catalog.installLibraryTab(plugin)
@@ -1401,6 +1316,7 @@ function Catalog.installLibraryTab(plugin)
             local next_state = newState(plugin)
             state.catalog, state.key, state.cached = next_state.catalog, next_state.key, next_state.cached
             state.loaded_at, state.fetching, state.loading = nil, false, true
+            state.section, state.availability, state.sharer = nil, "all", nil
             return true
         end
         return loadSavedCatalog(state)
@@ -1475,16 +1391,8 @@ function Catalog.installSearch(plugin)
                 choose(function() Catalog.searchZLibrary(plugin) end)
             end }},
         }
-        if plugin.cwa_library and configuration(plugin) then
-            buttons[#buttons + 1] = {{ text = _("CWA filters"), callback = function()
-                choose(function() Catalog.showFilters(plugin) end)
-            end }}
-        end
-        if not plugin.settings.cwa_home_active and not plugin.cwa_library then
+        if not plugin.cwa_library then
             buttons[#buttons + 1] = {{ text = _("Search files"), callback = function() choose(searchFiles) end }}
-            buttons[#buttons + 1] = {{ text = _("CWA collections"), callback = function()
-                choose(function() Catalog.showCollections(plugin) end)
-            end }}
         end
         dialog = ButtonDialog:new{
             title = _("Search"),

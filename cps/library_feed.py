@@ -20,6 +20,7 @@ before calling build_library_payload, so common_filters applies to them.
 from datetime import datetime, timezone
 
 from . import logger
+from .constants import ZLIBRARY_PENDING_IDENTIFIER
 
 log = logger.create()
 
@@ -151,7 +152,10 @@ def build_library_payload(user, formats=("EPUB",), download_url=None, *, all_boo
             return url_for("opds.opds_download_link", book_id=book_id, book_format=fmt.lower())
 
     calibre_db.ensure_session()
-    query = calibre_db.session.query(db.Books).filter(calibre_db.common_filters())
+    query = calibre_db.session.query(db.Books).filter(
+        calibre_db.common_filters(),
+        ~db.Books.identifiers.any(db.Identifiers.type == ZLIBRARY_PENDING_IDENTIFIER),
+    )
     if not all_books:
         query = query.filter(db.Books.data.any(db.Data.format.in_(formats)))
     books = query.all()
