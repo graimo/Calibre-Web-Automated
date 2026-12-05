@@ -35,6 +35,7 @@ def test_admin_selects_and_tests_chat_model(app_data, tmp_path, monkeypatch):
     page = client.get(path, headers=admin).text
     csrf_key = re.search(r'name="csrf_token" value="([^"]+)"', page)[1]
     assert '<option value="second"' in page
+    assert 'name="max_output_tokens"' not in page  # The legacy service controls its own budget.
     form = dict(model="second", action="test", csrf_token=csrf_key)
     assert client.post(path, headers=admin, data={**form, "csrf_token": ""}).status_code == 400
     assert "Bedrock responded using second" in client.post(path, headers=admin, data=form).text
@@ -48,6 +49,19 @@ def test_admin_selects_and_tests_chat_model(app_data, tmp_path, monkeypatch):
     assert client.post(path, headers=admin, data={**form, "model":"", "action":"save"}).status_code == 303
     notebook_semantic.gateway_request("/reader/step", {}, 1)
     assert calls[-1] == ("/reader/step", {})
+
+
+def test_token_limit_migrates_existing_model(tmp_path):
+    engine = create_engine("sqlite:///" + str(tmp_path / "app.db"))
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE reading_assistant_settings (id INTEGER PRIMARY KEY, chat_model TEXT NOT NULL)")
+        conn.exec_driver_sql("INSERT INTO reading_assistant_settings VALUES (1, 'saved-model')")
+    ub.migrate_reading_assistant_settings(engine)
+    ub.migrate_reading_assistant_settings(engine)
+    with Session(engine) as session:
+        settings = session.get(ub.ReadingAssistantSettings, 1)
+        assert (settings.chat_model, settings.max_output_tokens) == ("saved-model", None)
+    engine.dispose()
 
 
 @pytest.fixture
@@ -366,9 +380,9 @@ def test_bedrock_highlights_focus_reads_notes_before_offering_answer(monkeypatch
     monkeypatch.setattr(reader_bedrock, "_chat", converse)
     packet = dict(question="Le mie ultime tre sottolineature?", focus={"sources": ["notes"], "tools": ["notes"]},
                   lookups=[], history=[], evidence=[], external=False, finish=False)
-    assert reader_bedrock._step(None, "test", packet) == {"tool": "notes", "arguments": {"limit": 3}}
+    assert reader_bedrock._step(None, "test", packet, 800) == {"tool": "notes", "arguments": {"limit": 3}}
     packet["lookups"].append(dict(tool="notes", status="empty_notebook", numbers=[]))
-    assert reader_bedrock._step(None, "test", packet)["tool"] == "answer"
+    assert reader_bedrock._step(None, "test", packet, 800)["tool"] == "answer"
 
 
 def test_focused_discovery_can_propose_new_titles_without_forwarding_private_evidence(library, monkeypatch):
@@ -570,7 +584,7 @@ def direct_bedrock(bedrock_env, monkeypatch):
     assert client.meta.endpoint_url == 'https://bedrock-runtime.eu-central-1.amazonaws.com'
     monkeypatch.setattr(reader_bedrock, '_client', lambda timeout: client)
     monkeypatch.setattr(reader_bedrock, 'discover_models', lambda timeout, saved: {
-        **reader_bedrock.configured_models(), 'region': 'eu-central-1', 'restricted': True,
+        **reader_bedrock.configured_models(), 'region': 'eu-central-1', 'restricted': True, 'supports_output_limit': True,
     })
     monkeypatch.setattr(notebook_semantic.requests.Session, 'post', lambda *a, **kw: pytest.fail('Unexpected HTTP gateway call'))
     with Stubber(client) as stub:
@@ -595,30 +609,41 @@ def test_direct_model_for_admin_and_kindle(library, direct_bedrock):
     csrf_key = re.search(r'name="csrf_token" value="([^"]+)"', page)[1]
     assert page.count('value="second-model"') == 1
     assert 'fixture-bedrock-api-key' not in page
-    form = dict(csrf_token=csrf_key, model='second-model')
-    expected = dict(modelId='second-model', messages=ANY, system=ANY, inferenceConfig=ANY, toolConfig=ANY)
+    form = dict(csrf_token=csrf_key, model='second-model', max_output_tokens='2048')
+    expected = dict(modelId='second-model', messages=ANY, system=ANY, inferenceConfig={'maxTokens': 2048}, toolConfig=ANY)
     def reply(tool, arguments):
         direct_bedrock.add_response('converse', bedrock_reply({'toolUse': {
             'toolUseId': 'test', 'name': tool, 'input': arguments}}), expected)
     reply('library', {'query': 'sample'})
     assert 'Bedrock responded using second-model' in client.post(path, headers=admin, data=dict(form, action='test')).text
-    assert not notebook_semantic.selected_chat_model()
+    assert notebook_semantic.chat_settings() == ('', None)
     reply('library', {'query': 'sample'})
     assert client.post(path, headers=admin, data=dict(form, action='save')).status_code == 303
     reply('library', {'query': 'Ocean'})
     reply('answer', {'text': 'Ocean [1].'})
     result = turn(client, '7', {'question': 'Which book is Ocean?', 'sources': ['library']})
     assert result['state'] == 'ready' and result['sources'][0]['book_id'] == 1
+    assert 'value="2048"' in client.get(path, headers=admin).text
+    for invalid in ('-2', '0', '1.5', 'oops', '2147483648'):
+        result = client.post(path, headers=admin, data=dict(form, action='save', max_output_tokens=invalid))
+        assert result.status_code == 400 and 'positive whole number' in result.text
+    assert notebook_semantic.chat_settings() == ('second-model', 2048)
+    expected['inferenceConfig'] = {'maxTokens': 800}
+    reply('library', {'query': 'sample'})
+    assert client.post(path, headers=admin, data=dict(form, action='save', max_output_tokens='')).status_code == 303
+    assert notebook_semantic.chat_settings() == ('second-model', None)
 
 
-def test_ergo_tool_budget_and_text_answer_after_lookup(library, direct_bedrock, monkeypatch):
+@pytest.mark.parametrize('limit', [None, 4096, 16384])
+def test_ergo_tool_budget_and_text_answer_after_lookup(library, direct_bedrock, monkeypatch, limit):
     from botocore.stub import ANY
     from cps import reader_bedrock, reading_assistant
 
     client, _, _ = library
     model = 'global.amazon.ergo-1.0'
     monkeypatch.setenv('CWA_CHAT_MODEL', model)
-    expected = dict(modelId=model, messages=ANY, system=ANY, inferenceConfig={'maxTokens': 8192},
+    notebook_semantic.save_chat_model('', limit)
+    expected = dict(modelId=model, messages=ANY, system=ANY, inferenceConfig={'maxTokens': limit or 8192},
                     toolConfig=ANY)
     spec = reader_bedrock._tool_spec('library', reading_assistant.TOOLS['library'])
     assert set(spec['toolSpec']['inputSchema']['json']) == {'type', 'properties'}
@@ -640,9 +665,10 @@ def test_model_test_rejects_plain_answer_instead_of_tool(app_data, direct_bedroc
     page = client.get(url, headers=headers).text
     csrf = re.search(r'name="csrf_token" value="([^"]+)"', page)[1]
     direct_bedrock.add_response('converse', bedrock_reply({'text': 'OK'}))
-    page = client.post(url, headers=headers, data=dict(action='save', csrf_token=csrf, model='second-model'))
+    notebook_semantic.save_chat_model('default-model', 1024)
+    page = client.post(url, headers=headers, data=dict(action='save', csrf_token=csrf, model='second-model', max_output_tokens='42'))
     assert page.status_code == 200 and 'unusable answer or tool call' in page.text
-    assert not notebook_semantic.selected_chat_model()
+    assert notebook_semantic.chat_settings() == ('default-model', 1024)
     assert 'stage=model_test' in caplog.text and 'library_tool_test_failed' in caplog.text
 
 
@@ -698,12 +724,14 @@ def test_worker_logs_unexpected_tool_failure_without_its_arguments(library, monk
     assert 'personal annotation' not in caplog.text and 'personal question' not in caplog.text
 
 
-def test_direct_embeddings_and_highlight_answer(app_data, direct_bedrock):
+@pytest.mark.parametrize('limit', [None, 1024])
+def test_direct_embeddings_and_highlight_answer(app_data, direct_bedrock, limit):
     from io import BytesIO
     from botocore.response import StreamingBody
     from botocore.stub import ANY
     from cps import reader_bedrock
 
+    notebook_semantic.save_chat_model('', limit)
     data = b'{"embedding":[0,5]}'
     direct_bedrock.add_response('invoke_model', {'contentType': 'application/json', 'body': StreamingBody(BytesIO(data), len(data))},
         {'modelId': reader_bedrock.TITAN, 'accept': 'application/json', 'contentType': 'application/json',
@@ -711,8 +739,9 @@ def test_direct_embeddings_and_highlight_answer(app_data, direct_bedrock):
     vector, = notebook_semantic._embed(notebook_semantic.configuration(), ['an excerpt'], 4)
     assert list(vector) == [0., 1.]
     direct_bedrock.add_response('converse', bedrock_reply({'text': 'A theme [1].'}),
-        dict(modelId='default-model', messages=ANY, system=ANY, inferenceConfig={'maxTokens': 320}))
-    assert notebook_semantic.gateway_request('/answer', dict(question='What theme?', excerpts=['an excerpt']), 4) == {'answer': 'A theme [1].'}
+        dict(modelId='default-model', messages=ANY, system=ANY, inferenceConfig={'maxTokens': limit or 320}))
+    assert notebook_semantic.gateway_request('/answer', dict(question='What theme?', excerpts=['an excerpt'],
+                                             max_output_tokens=9999), 4) == {'answer': 'A theme [1].'}
     with pytest.raises(ValueError, match='Unconfigured Bedrock chat model'):
         notebook_semantic.gateway_request('/test', {'chat_model': 'outside-allowlist'}, 4)
 

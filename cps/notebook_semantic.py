@@ -43,27 +43,33 @@ def bedrock_enabled():
     return bool(bedrock_configured() and (_token_file() or reader_bedrock.default_model() or selected_chat_model()))
 
 
-def selected_chat_model():
+def chat_settings():
     with Session(ub.session.get_bind()) as db:
         settings = db.get(ub.ReadingAssistantSettings, 1)
-        return settings.chat_model if settings else ""
+        return (settings.chat_model, settings.max_output_tokens) if settings else ("", None)
 
 
-def save_chat_model(model):
+def selected_chat_model():
+    return chat_settings()[0]
+
+
+def save_chat_model(model, max_output_tokens=None):
     table = ub.ReadingAssistantSettings.__table__
+    values = {"chat_model": model, "max_output_tokens": max_output_tokens}
     with Session(ub.session.get_bind()) as db, db.begin():
-        db.execute(insert(table).values(id=1, chat_model=model).on_conflict_do_update(
-            index_elements=["id"], set_={"chat_model": model}))
+        db.execute(insert(table).values(id=1, **values).on_conflict_do_update(index_elements=["id"], set_=values))
 
 
 def gateway_request(operation, payload, timeout):
-    # Only CWA's saved administrative preference may change the chat model.
-    if operation in ("/reader/step", "/answer"):
-        model = selected_chat_model()
-        payload = {key: value for key, value in payload.items() if key != "chat_model"}
-        if model:
-            payload = dict(payload, chat_model=model)
     token_file = _token_file()
+    # Reader requests always use the administrator's saved inference settings.
+    if operation in ("/reader/step", "/answer"):
+        model, limit = chat_settings()
+        payload = {key: value for key, value in payload.items() if key not in ("chat_model", "max_output_tokens")}
+        if model:
+            payload["chat_model"] = model
+        if limit is not None and not token_file:
+            payload["max_output_tokens"] = limit
     if not token_file:
         if not bedrock_configured():
             raise ValueError("Bedrock is not configured")

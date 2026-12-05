@@ -27,7 +27,14 @@
       <p id="model-help" class="help-block">{% if service.region %}{{ _('Models and inference profiles in %(region)s. Saving tests tool use with a short question before applying the model to web and Kindle.', region=service.region) }}{% else %}{{ _('Saving applies this model to all readers on the web and Kindle. Test connection sends a short sample to Bedrock.') }}{% endif %}</p>
       {% if service.restricted %}<p class="help-block">{{ _('The administrator limits this list with CWA_CHAT_MODELS.') }}</p>{% endif %}
     </div>
-    <button type="submit" class="btn btn-primary" name="action" value="save">{{ _('Save model') }}</button>
+    {% if service.supports_output_limit %}
+    <div class="form-group">
+      <label for="output-tokens">{{ _('Maximum output tokens per Bedrock call') }}</label>
+      <input id="output-tokens" class="form-control" type="number" name="max_output_tokens" min="1" max="{{ max_token_limit }}" step="1" value="{{ token_limit if token_limit is not none else '' }}" placeholder="{{ _('Automatic') }}" aria-describedby="output-tokens-help">
+      <p id="output-tokens-help" class="help-block">{{ _('This limit includes reasoning. A question can require several calls. Leave blank to use 8,192 tokens for Ergo or, for other models, 800 for chat and 320 for highlight summaries.') }}</p>
+    </div>
+    {% endif %}
+    <button type="submit" class="btn btn-primary" name="action" value="save">{{ _('Save settings') }}</button>
     <button type="submit" class="btn btn-default" name="action" value="test">{{ _('Test connection') }}</button>
   </form>
   {% else %}

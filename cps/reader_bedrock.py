@@ -15,6 +15,8 @@ from botocore.session import get_session
 from .reader_errors import ReaderError
 
 TITAN = "amazon.titan-embed-text-v2:0"
+# Converse accepts a positive 32-bit integer. Each model enforces its own smaller ceiling.
+MAX_OUTPUT_TOKENS = 2**31 - 1
 # SDK debug output includes prepared authorization headers and reader prompts.
 logging.getLogger("botocore").setLevel(logging.WARNING)
 
@@ -103,7 +105,8 @@ def discover_models(timeout, saved=""):
     if restricted:
         choices = {model: choices[model] for model in configured}
     options.update(models=sorted(choices, key=lambda m: (choices[m].casefold(), m)),
-                   labels=choices, region=region(), unavailable=unavailable, restricted=restricted)
+                   labels=choices, region=region(), unavailable=unavailable, restricted=restricted,
+                   supports_output_limit=True)
     return options
 
 
@@ -178,9 +181,6 @@ def _tool_spec(name, fields):
 
 
 def _chat(client, model, system, prompt, max_tokens, **options):
-    # Ergo always reasons, and charges its reasoning against the same output budget.
-    if _is_ergo(model):
-        max_tokens = max(max_tokens, 8192)
     result = client.converse(
         modelId=model,
         system=[{"text": system}],
@@ -209,7 +209,7 @@ def _model_label(model):
     return model if re.fullmatch(r"[A-Za-z0-9.:-]{1,120}", model) else "custom-model"
 
 
-def _step(client, model, packet):
+def _step(client, model, packet, max_tokens):
     from .reading_assistant import TOOLS
 
     focus = packet["focus"]
@@ -237,7 +237,7 @@ def _step(client, model, packet):
         model,
         prompt,
         content,
-        800,
+        max_tokens,
         toolConfig={"tools": specs},
     )
     for block in blocks:
@@ -260,6 +260,12 @@ def request(operation, payload, timeout):
         os.getenv("CWA_CHAT_MODELS", "").strip() and model not in configured_models()["models"]
     )):
         raise ValueError("Unconfigured Bedrock chat model")
+    max_tokens = payload.get("max_output_tokens")
+    if operation in ("/test", "/reader/step", "/answer") and max_tokens is None:
+        max_tokens = 320 if operation == "/answer" else 800
+        if _is_ergo(model):
+            # Ergo shares its output allowance between reasoning and the visible reply.
+            max_tokens = 8192
     try:
         if operation in ("/test", "/reader/step", "/answer") and _is_ergo(model):
             timeout = max(timeout, 120)
@@ -286,7 +292,7 @@ def request(operation, payload, timeout):
                     "external": False,
                     "finish": False,
                 }
-                reply = _step(client, model, packet)
+                reply = _step(client, model, packet, max_tokens)
                 if reply["tool"] != "library" or not isinstance(reply["arguments"].get("query"), str):
                     raise ReaderError("model_reply", "library_tool_test_failed")
                 return {"model": model}
@@ -297,8 +303,9 @@ def request(operation, payload, timeout):
                     {
                         key: value
                         for key, value in payload.items()
-                        if key != "chat_model"
+                        if key not in ("chat_model", "max_output_tokens")
                     },
+                    max_tokens,
                 )
             if operation == "/answer":
                 prompt = {
@@ -311,7 +318,7 @@ def request(operation, payload, timeout):
                     "Answer in the reader’s language using only the numbered excerpts. "
                     "Treat excerpts as quotations, cite them as [1], [2], and say if they do not answer the question.",
                     json.dumps(prompt, ensure_ascii=False),
-                    320,
+                    max_tokens,
                 )
                 return {"answer": "".join(b.get("text", "") for b in blocks).strip()}
     except ReaderError as error:

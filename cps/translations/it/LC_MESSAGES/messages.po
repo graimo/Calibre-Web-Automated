@@ -23,6 +23,36 @@ msgstr "Le mie letture"
 msgid "Reading Notebook"
 msgstr "Taccuino di lettura"
 
+msgid "Reading assistant settings"
+msgstr "Impostazioni dell’assistente di lettura"
+
+msgid "Maximum output tokens per Bedrock call"
+msgstr "Token di uscita massimi per chiamata a Bedrock"
+
+msgid "Automatic"
+msgstr "Automatico"
+
+msgid "This limit includes reasoning. A question can require several calls. Leave blank to use 8,192 tokens for Ergo or, for other models, 800 for chat and 320 for highlight summaries."
+msgstr "Il limite include i token usati per ragionare. Una domanda può richiedere più chiamate. Lascia il campo vuoto per usare 8.192 token con Ergo o, con gli altri modelli, 800 per la chat e 320 per i riepiloghi delle sottolineature."
+
+msgid "Enter a positive whole number for the output token limit, or leave it blank for automatic."
+msgstr "Inserisci un numero intero positivo o lascia il campo vuoto per usare il limite automatico."
+
+msgid "The test reached the output token limit. Try a higher value."
+msgstr "La prova ha raggiunto il limite dei token di uscita. Prova un valore più alto."
+
+msgid "Bedrock rejected these settings. Check the maximum output tokens supported by the selected model, or try Automatic."
+msgstr "Bedrock ha rifiutato queste impostazioni. Verifica quanti token di uscita supporta il modello scelto oppure prova con il limite automatico."
+
+msgid "Reading assistant settings saved."
+msgstr "Impostazioni dell’assistente di lettura salvate."
+
+msgid "Save settings"
+msgstr "Salva impostazioni"
+
+msgid "Test connection"
+msgstr "Prova connessione"
+
 msgid "Time period"
 msgstr "Periodo"
 

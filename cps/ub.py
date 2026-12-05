@@ -912,6 +912,7 @@ class ReadingAssistantSettings(Base):
     __tablename__ = "reading_assistant_settings"
     id = Column(Integer, primary_key=True)
     chat_model = Column(String(2048), nullable=False)
+    max_output_tokens = Column(Integer)
 
 
 class ReaderEpubIndexSettings(Base):
@@ -1558,6 +1559,15 @@ def migrate_magic_shelf_table(engine, _session):
         _run_ddl_with_retry(engine, "ALTER TABLE magic_shelf ADD column 'kobo_sync' Boolean DEFAULT 0")
 
 
+def migrate_reading_assistant_settings(engine):
+    # Multiple CWA processes can start against the same app.db during an upgrade.
+    with engine.begin() as connection:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+        columns = connection.exec_driver_sql("PRAGMA table_info(reading_assistant_settings)").all()
+        if not any(column[1] == "max_output_tokens" for column in columns):
+            connection.exec_driver_sql("ALTER TABLE reading_assistant_settings ADD COLUMN max_output_tokens INTEGER")
+
+
 def migrate_shelf_table(engine, _session):
     try:
         _session.query(exists().where(Shelf.kobo_sync)).scalar()
@@ -1581,6 +1591,7 @@ def migrate_Database(_session):
     migrate_oauth_provider_table(engine, _session)
     migrate_config_table(engine, _session)
     migrate_magic_shelf_table(engine, _session)
+    migrate_reading_assistant_settings(engine)
 
     # Ensure progress syncing tables in app.db (user-related tables)
     from .progress_syncing.models import ensure_app_db_tables

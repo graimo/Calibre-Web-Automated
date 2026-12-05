@@ -398,7 +398,7 @@ def export():
 def assistant_settings():
     if not current_user.role_admin():
         abort(403)
-    from . import reader_epub_index, reader_errors
+    from . import reader_bedrock, reader_epub_index, reader_errors
     if request.method == "POST" and request.form.get("action") == "save_epub_index":
         mib = request.form.get("cache_mib", type=int)
         if mib is None or not 0 <= mib <= reader_epub_index.MAX_MIB:
@@ -407,10 +407,11 @@ def assistant_settings():
         flash(_("EPUB search settings saved."), "success")
         return redirect(url_for(".assistant_settings"), code=303)
     index_enabled, cache_mib = reader_epub_index.settings()
-    saved = notebook_semantic.selected_chat_model()
+    saved, token_limit = notebook_semantic.chat_settings()
     service = None
     tested = None
     error = None
+    status = 200
     choice = saved
     if not notebook_semantic.bedrock_configured():
         error = _("Set AWS_BEARER_TOKEN_BEDROCK (your Bedrock API key) and CWA_AWS_REGION in the CWA container environment.")
@@ -425,22 +426,42 @@ def assistant_settings():
         valid_choices = service["models"] + ([""] if service["default"] else [])
         if choice not in valid_choices or action not in ("save", "test"):
             abort(400)
-        try:
-            if action == "test" or service.get("region"):
-                reply = notebook_semantic.gateway_request("/test", {"chat_model": choice or service["default"]}, 40)
-                tested = reply["model"]
-            if action == "save":
-                notebook_semantic.save_chat_model(choice)
-                flash(_("Reading assistant model saved."), "success")
-                return redirect(url_for(".assistant_settings"), code=303)
-        except (OSError, ValueError, RequestException) as exc:
-            reference = secrets.token_hex(6)
-            code = reader_errors.record(reference, exc, "model_test")
-            error = f"{reader_errors.message(code)} ({reference})"
+        sample = {"chat_model": choice or service["default"]}
+        if service.get("supports_output_limit"):
+            if "max_output_tokens" in request.form:
+                value = request.form["max_output_tokens"].strip()
+                if value and (not re.fullmatch(r"[0-9]{1,10}", value)
+                              or not 1 <= int(value) <= reader_bedrock.MAX_OUTPUT_TOKENS):
+                    error = _("Enter a positive whole number for the output token limit, or leave it blank for automatic.")
+                    status = 400
+                else:
+                    token_limit = int(value) if value else None
+            if token_limit is not None:
+                sample["max_output_tokens"] = token_limit
+        if not error:
+            try:
+                if action == "test" or service.get("region"):
+                    reply = notebook_semantic.gateway_request("/test", sample, 40)
+                    tested = reply["model"]
+                if action == "save":
+                    notebook_semantic.save_chat_model(choice, token_limit)
+                    flash(_("Reading assistant settings saved."), "success")
+                    return redirect(url_for(".assistant_settings"), code=303)
+            except (OSError, ValueError, RequestException) as exc:
+                reference = secrets.token_hex(6)
+                code = reader_errors.record(reference, exc, "model_test")
+                if code == "output_limit":
+                    error = _("The test reached the output token limit. Try a higher value.")
+                elif code == "model_request" and "max_output_tokens" in sample:
+                    error = _("Bedrock rejected these settings. Check the maximum output tokens supported by the selected model, or try Automatic.")
+                else:
+                    error = reader_errors.message(code)
+                error = f"{error} ({reference})"
     return render_title_template("reading_assistant_settings.html", title=_("Reading assistant settings"),
                                  page="cwa-settings", service=service, saved=saved, choice=choice,
+                                 token_limit=token_limit, max_token_limit=reader_bedrock.MAX_OUTPUT_TOKENS,
                                  error=error, tested=tested, index_enabled=index_enabled, cache_mib=cache_mib,
-                                 max_cache_mib=reader_epub_index.MAX_MIB, index_status=reader_epub_index.status())
+                                 max_cache_mib=reader_epub_index.MAX_MIB, index_status=reader_epub_index.status()), status
 
 
 @notebook.route("/reading-assistant", methods=["GET", "POST"])
