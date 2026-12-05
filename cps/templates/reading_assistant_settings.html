@@ -35,6 +35,7 @@
   {% endif %}
   {% if tested %}<p class="alert alert-success" role="status">{{ _('Bedrock responded using %(model)s.', model=tested) }}</p>{% endif %}
 {% endif %}
+<p class="help-block">{{ _('If a question fails, search the CWA container log for the reference shown in the chat. The matching lines identify the tool, the step and the error.') }}</p>
 <h2>{{ _('Search inside EPUBs') }}</h2>
 <form method="post">
   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">

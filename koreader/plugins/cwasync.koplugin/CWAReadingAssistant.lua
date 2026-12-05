@@ -180,6 +180,9 @@ openChat = function(plugin, key, config, chat, previous)
                     poll(attempt + 1)
                 end
                 UIManager:scheduleIn(2, plugin.reader_poll)
+            elseif result.state == "failed" then
+                draw((result.message or _("CWA could not answer this question.")) .. "\n" ..
+                    _("Reference") .. " " .. (result.reference or rid:sub(1, 12)), nil, false)
             else
                 local messages = {not_configured = _("Choose a Bedrock model in CWA’s reading assistant settings."),
                     missing = _("This answer has expired."), unavailable_book = _("This book is no longer available."),

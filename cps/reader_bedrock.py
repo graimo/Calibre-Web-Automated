@@ -4,12 +4,15 @@
 import json
 import logging
 import os
+import re
 from contextlib import closing
 
 from botocore.config import Config
 from botocore.credentials import CredentialResolver
 from botocore.exceptions import BotoCoreError, ClientError
 from botocore.session import get_session
+
+from .reader_errors import ReaderError
 
 TITAN = "amazon.titan-embed-text-v2:0"
 # SDK debug output includes prepared authorization headers and reader prompts.
@@ -162,9 +165,9 @@ def _tool_spec(name, fields):
     schema = {
         "type": "object",
         "properties": {f: _FIELDS.get(f, {"type": "string"}) for f in sorted(fields)},
-        "required": _REQUIRED.get(name, []),
-        "additionalProperties": False,
     }
+    if name in _REQUIRED:
+        schema["required"] = _REQUIRED[name]
     return {
         "toolSpec": {
             "name": name,
@@ -175,6 +178,9 @@ def _tool_spec(name, fields):
 
 
 def _chat(client, model, system, prompt, max_tokens, **options):
+    # Ergo always reasons, and charges its reasoning against the same output budget.
+    if _is_ergo(model):
+        max_tokens = max(max_tokens, 8192)
     result = client.converse(
         modelId=model,
         system=[{"text": system}],
@@ -182,7 +188,25 @@ def _chat(client, model, system, prompt, max_tokens, **options):
         inferenceConfig={"maxTokens": max_tokens},
         **options,
     )
+    stop = result.get("stopReason")
+    if stop not in ("tool_use", "end_turn", "stop_sequence"):
+        code = {"max_tokens": "output_limit", "model_context_window_exceeded": "context_limit",
+                "guardrail_intervened": "filtered", "content_filtered": "filtered"}.get(stop, "model_reply")
+        stop = stop if isinstance(stop, str) and re.fullmatch(r"[a-z_]{1,48}", stop) else "unknown"
+        used = result.get("usage", {}).get("outputTokens")
+        raise ReaderError(code, f"stop={stop} output_tokens={used if type(used) is int else '-'} cap={max_tokens}")
     return result["output"]["message"]["content"]
+
+
+def _is_ergo(model):
+    model_id = model.rsplit("/", 1)[-1]
+    return model_id == "amazon.ergo-1.0" or model_id.endswith(".amazon.ergo-1.0")
+
+
+def _model_label(model):
+    if model.startswith("arn:"):
+        return "custom-profile"
+    return model if re.fullmatch(r"[A-Za-z0-9.:-]{1,120}", model) else "custom-model"
 
 
 def _step(client, model, packet):
@@ -207,14 +231,14 @@ def _step(client, model, packet):
         specs.insert(0, _tool_spec("answer", ["text"]))
     content = json.dumps(packet, ensure_ascii=False)
     if len(content) > 85000:
-        raise ValueError("Reader request is too large")
+        raise ReaderError("context_limit")
     blocks = _chat(
         client,
         model,
         prompt,
         content,
         800,
-        toolConfig={"tools": specs, "toolChoice": {"any": {}}},
+        toolConfig={"tools": specs},
     )
     for block in blocks:
         call = block.get("toolUse", {})
@@ -223,7 +247,11 @@ def _step(client, model, packet):
             call.get("input"), dict
         ):
             return {"tool": name, "arguments": call["input"]}
-    raise ValueError("Bedrock returned no usable reader operation")
+    if not needs_note_lookup and not any("toolUse" in b for b in blocks):
+        text = "\n".join(b["text"] for b in blocks if b.get("text")).strip()
+        if text:
+            return {"tool": "answer", "arguments": {"text": text}}
+    raise ReaderError("model_reply", "missing_or_invalid_tool")
 
 
 def request(operation, payload, timeout):
@@ -233,6 +261,8 @@ def request(operation, payload, timeout):
     )):
         raise ValueError("Unconfigured Bedrock chat model")
     try:
+        if operation in ("/test", "/reader/step", "/answer") and _is_ergo(model):
+            timeout = max(timeout, 120)
         with closing(_client(timeout)) as client:
             if operation == "/embeddings":
                 vectors = []
@@ -248,17 +278,17 @@ def request(operation, payload, timeout):
                 return {"embeddings": vectors}
             if operation == "/test":
                 packet = {
-                    "question": "Reply OK.",
-                    "focus": {},
+                    "question": "Test tool use. Call library with the literal query 'sample'.",
+                    "focus": {"sources": ["library"]},
                     "history": [],
                     "evidence": [],
                     "lookups": [],
                     "external": False,
-                    "finish": True,
+                    "finish": False,
                 }
                 reply = _step(client, model, packet)
-                if not reply["arguments"].get("text"):
-                    raise ValueError("Bedrock returned no test answer")
+                if reply["tool"] != "library" or not isinstance(reply["arguments"].get("query"), str):
+                    raise ReaderError("model_reply", "library_tool_test_failed")
                 return {"model": model}
             if operation == "/reader/step":
                 return _step(
@@ -284,12 +314,23 @@ def request(operation, payload, timeout):
                     320,
                 )
                 return {"answer": "".join(b.get("text", "") for b in blocks).strip()}
+    except ReaderError as error:
+        error.detail = f"model={_model_label(model)} {error.detail}"
+        raise
     except (BotoCoreError, ClientError) as error:
         # Service messages may quote the request. Only propagate an error category.
-        code = (
-            error.response.get("Error", {}).get("Code")
-            if isinstance(error, ClientError)
-            else type(error).__name__
-        )
-        raise ValueError(f"Bedrock request failed ({code})") from None
+        response = error.response if isinstance(error, ClientError) else {}
+        code = response.get("Error", {}).get("Code", type(error).__name__)
+        code = code if re.fullmatch(r"[A-Za-z0-9_]{1,64}", code) else "Unknown"
+        request_id = response.get("ResponseMetadata", {}).get("RequestId", "")
+        request_id = request_id if re.fullmatch(r"[a-zA-Z0-9-]{1,80}", request_id) else "-"
+        category = {
+            "ValidationException": "model_request", "ResourceNotFoundException": "model_request",
+            "AccessDeniedException": "access", "UnrecognizedClientException": "access",
+            "ExpiredTokenException": "access", "ThrottlingException": "busy",
+            "ServiceUnavailableException": "busy", "ServiceQuotaExceededException": "busy",
+            "ReadTimeoutError": "timeout", "ConnectTimeoutError": "timeout", "ModelTimeoutException": "timeout",
+        }.get(code, "provider")
+        invoked = TITAN if operation == "/embeddings" else model
+        raise ReaderError(category, f"model={_model_label(invoked)} aws_code={code} aws_request={request_id}") from None
     raise ValueError("Unknown Bedrock operation")

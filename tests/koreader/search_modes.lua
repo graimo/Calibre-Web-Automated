@@ -181,6 +181,15 @@ submit()
 assert(dialog.text:find("Because of the setting.", 1, true) and dialog.text:find("Try Tides.", 1, true))
 dialog.buttons_table[1][1].callback()
 
+package.loaded.CWALibraryClient.assistantTurn = function()
+    return {state = "failed", message = "Bedrock reached the output limit.", reference = "abc123def456"}
+end
+assistant.show(plugin)
+dialog.input = "Another question"
+submit()
+assert(dialog.text:find("Bedrock reached the output limit.", 1, true) and dialog.text:find("abc123def456", 1, true))
+dialog.buttons_table[1][1].callback()
+
 plugin.settings.password = nil
 assistant.show(plugin)
 assert(dialog.mode == "library" and not mode("auto").enabled and not mode("external").enabled)

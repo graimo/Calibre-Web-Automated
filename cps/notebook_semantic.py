@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from . import logger, reader_bedrock, ub
+from .reader_errors import ReaderError
 
 log = logger.create()
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="notebook-index")
@@ -74,10 +75,15 @@ def gateway_request(operation, payload, timeout):
         raise ValueError("Invalid inference service credential")
     with requests.Session() as session:
         session.trust_env = False
-        response = session.post(GATEWAY + operation, json=payload, headers={"Authorization": "Bearer " + token},
-                                allow_redirects=False, timeout=(3, timeout))
+        try:
+            response = session.post(GATEWAY + operation, json=payload, headers={"Authorization": "Bearer " + token},
+                                    allow_redirects=False, timeout=(3, timeout))
+        except requests.Timeout:
+            raise ReaderError("timeout", "gateway_timeout") from None
+        except requests.RequestException:
+            raise ReaderError("provider", "gateway_connection") from None
         if response.status_code != 200:
-            raise ValueError("Inference service unavailable")
+            raise ReaderError("provider", f"gateway_http={response.status_code}")
         return response.json()
 
 

@@ -358,7 +358,7 @@ def test_bedrock_highlights_focus_reads_notes_before_offering_answer(monkeypatch
         specs = {s["toolSpec"]["name"]: s["toolSpec"] for s in toolConfig["tools"]}
         if not json.loads(prompt)["lookups"]:
             assert set(specs) == {"notes"}
-            assert "query" not in specs["notes"]["inputSchema"]["json"]["required"]
+            assert "required" not in specs["notes"]["inputSchema"]["json"]
             return [{"toolUse": {"name": "notes", "input": {"limit": 3}}}]
         assert "answer" in specs
         return [{"toolUse": {"name": "answer", "input": {"text": "No annotations synced yet."}}}]
@@ -600,15 +600,102 @@ def test_direct_model_for_admin_and_kindle(library, direct_bedrock):
     def reply(tool, arguments):
         direct_bedrock.add_response('converse', bedrock_reply({'toolUse': {
             'toolUseId': 'test', 'name': tool, 'input': arguments}}), expected)
-    reply('answer', {'text': 'OK'})
+    reply('library', {'query': 'sample'})
     assert 'Bedrock responded using second-model' in client.post(path, headers=admin, data=dict(form, action='test')).text
     assert not notebook_semantic.selected_chat_model()
-    reply('answer', {'text': 'OK'})
+    reply('library', {'query': 'sample'})
     assert client.post(path, headers=admin, data=dict(form, action='save')).status_code == 303
     reply('library', {'query': 'Ocean'})
     reply('answer', {'text': 'Ocean [1].'})
     result = turn(client, '7', {'question': 'Which book is Ocean?', 'sources': ['library']})
     assert result['state'] == 'ready' and result['sources'][0]['book_id'] == 1
+
+
+def test_ergo_tool_budget_and_text_answer_after_lookup(library, direct_bedrock, monkeypatch):
+    from botocore.stub import ANY
+    from cps import reader_bedrock, reading_assistant
+
+    client, _, _ = library
+    model = 'global.amazon.ergo-1.0'
+    monkeypatch.setenv('CWA_CHAT_MODEL', model)
+    expected = dict(modelId=model, messages=ANY, system=ANY, inferenceConfig={'maxTokens': 8192},
+                    toolConfig=ANY)
+    spec = reader_bedrock._tool_spec('library', reading_assistant.TOOLS['library'])
+    assert set(spec['toolSpec']['inputSchema']['json']) == {'type', 'properties'}
+    direct_bedrock.add_response('converse', bedrock_reply({'toolUse': {
+        'toolUseId': 'one', 'name': 'library', 'input': {'query': 'Ocean'}}}), expected)
+    reply = bedrock_reply({'text': 'Ocean [1].'})
+    reply['output']['message']['content'].insert(0, {'reasoningContent': {'reasoningText': {'text': 'private trace'}}})
+    direct_bedrock.add_response('converse', reply, expected)
+    result = turn(client, 'a', {'question': 'Find Ocean.', 'sources': ['library']})
+    assert result['answer'] == 'Ocean [1].' and result['sources'][0]['book_id'] == 1
+
+
+def test_model_test_rejects_plain_answer_instead_of_tool(app_data, direct_bedrock, caplog):
+    client, state = app_data
+    state.get(ub.User, 1).role |= constants.ROLE_ADMIN
+    state.commit()
+    url = '/reading-assistant/settings'
+    headers = {'X-Test-User': '1'}
+    page = client.get(url, headers=headers).text
+    csrf = re.search(r'name="csrf_token" value="([^"]+)"', page)[1]
+    direct_bedrock.add_response('converse', bedrock_reply({'text': 'OK'}))
+    page = client.post(url, headers=headers, data=dict(action='save', csrf_token=csrf, model='second-model'))
+    assert page.status_code == 200 and 'unusable answer or tool call' in page.text
+    assert not notebook_semantic.selected_chat_model()
+    assert 'stage=model_test' in caplog.text and 'library_tool_test_failed' in caplog.text
+
+
+def test_slow_lookup_keeps_lease_and_repairs_bad_citation(library, monkeypatch):
+    from time import time
+    from cps import reading_assistant
+
+    client, _, _ = library
+    now = [time()]
+    monkeypatch.setattr(reading_assistant, 'time', lambda: now[0])
+    def infer(_, packet, timeout):
+        if not packet['lookups']:
+            now[0] += 180
+            return dict(tool='library', arguments={'query': 'Ocean'})
+        citation = '[1]' if 'citation_feedback' in packet['focus'] else '[7]'
+        return dict(tool='answer', arguments={'text': 'Ocean ' + citation})
+    monkeypatch.setattr(notebook_semantic, 'gateway_request', infer)
+    result = turn(client, 'f', {'question': 'Find Ocean.'})
+    assert result['state'] == 'ready' and result['answer'] == 'Ocean [1]'
+
+
+@pytest.mark.parametrize('failure,category,detail', [
+    ('max_tokens', 'output_limit', 'stop=max_tokens'),
+    ('AccessDeniedException', 'access', 'aws_code=AccessDeniedException'),
+    ('ValidationException', 'model_request', 'aws_code=ValidationException'),
+])
+def test_failed_question_reports_safe_reference(library, direct_bedrock, caplog, failure, category, detail):
+    client, _, _ = library
+    secret = 'sensitive content which must not be logged'
+    if failure == 'max_tokens':
+        reply = bedrock_reply({'text': secret})
+        reply['stopReason'] = failure
+        direct_bedrock.add_response('converse', reply)
+    else:
+        direct_bedrock.add_client_error('converse', failure, secret, response_meta={'RequestId': 'test-request-id'})
+    result = turn(client, 'b', {'question': secret})
+    assert result['state'] == 'failed' and result['error_code'] == category
+    assert result['reference'] == 'b' * 12 and result['message']
+    assert secret not in caplog.text and secret not in json.dumps(result)
+    assert 'ref=' + result['reference'] in caplog.text and detail in caplog.text
+    assert 'stage=model step=1' in caplog.text
+
+
+def test_worker_logs_unexpected_tool_failure_without_its_arguments(library, monkeypatch, caplog):
+    client, _, _ = library
+    def fail(*args, **kwargs):
+        raise RuntimeError('personal annotation')
+    monkeypatch.setattr(reader_tools.ReaderTools, 'notes', fail)
+    monkeypatch.setattr(notebook_semantic, 'gateway_request', lambda *args: dict(tool='notes', arguments={}))
+    result = turn(client, 'c', {'question': 'personal question', 'sources': ['notes']})
+    assert result['error_code'] == 'internal' and result['reference'] == 'c' * 12
+    assert 'stage=tool step=1 tool=notes' in caplog.text and 'RuntimeError' in caplog.text
+    assert 'personal annotation' not in caplog.text and 'personal question' not in caplog.text
 
 
 def test_direct_embeddings_and_highlight_answer(app_data, direct_bedrock):

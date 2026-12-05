@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 from cryptography.fernet import Fernet
 from flask import Flask, g, render_template, request
+from flask_babel import Babel
 from jinja2 import ChoiceLoader, DictLoader, FileSystemLoader
 from sqlalchemy.orm import Session
 from werkzeug.security import generate_password_hash
@@ -31,6 +32,7 @@ def app_data(tmp_path, monkeypatch):
     ub.Base.metadata.create_all(engine)
     app = Flask(__name__)
     app.config.update(TESTING=True, SECRET_KEY="test-notebook")
+    Babel(app)
     csrf.init_app(app)
     app.register_blueprint(reading_notebook.notebook)
     app.register_blueprint(protocol.kosync)

@@ -398,7 +398,7 @@ def export():
 def assistant_settings():
     if not current_user.role_admin():
         abort(403)
-    from . import reader_epub_index
+    from . import reader_epub_index, reader_errors
     if request.method == "POST" and request.form.get("action") == "save_epub_index":
         mib = request.form.get("cache_mib", type=int)
         if mib is None or not 0 <= mib <= reader_epub_index.MAX_MIB:
@@ -433,8 +433,10 @@ def assistant_settings():
                 notebook_semantic.save_chat_model(choice)
                 flash(_("Reading assistant model saved."), "success")
                 return redirect(url_for(".assistant_settings"), code=303)
-        except (OSError, ValueError, RequestException):
-            error = _("Bedrock could not answer using this model. Check the API key, model access and region, or choose a model that supports tool use.")
+        except (OSError, ValueError, RequestException) as exc:
+            reference = secrets.token_hex(6)
+            code = reader_errors.record(reference, exc, "model_test")
+            error = f"{reader_errors.message(code)} ({reference})"
     return render_title_template("reading_assistant_settings.html", title=_("Reading assistant settings"),
                                  page="cwa-settings", service=service, saved=saved, choice=choice,
                                  error=error, tested=tested, index_enabled=index_enabled, cache_mib=cache_mib,

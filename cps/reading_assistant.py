@@ -5,14 +5,14 @@ from concurrent.futures import ThreadPoolExecutor
 import re
 import os
 from threading import BoundedSemaphore
-from time import time
+from time import monotonic, time
 
 from flask import abort, current_app, g, jsonify, request
 from sqlalchemy import case
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
-from . import calibre_db, db, logger, notebook_semantic, reader_query, reader_tools, ub, zlibrary_catalog
+from . import calibre_db, db, logger, notebook_semantic, reader_errors, reader_query, reader_tools, ub, zlibrary_catalog
 from .reading_notebook import valid_id
 
 log = logger.create()
@@ -179,7 +179,7 @@ def _evidence(card):
     return {k: v for k, v in card.items() if k not in ("uuid", "import_token", "document", "key", "page")}
 
 
-def converse(tools, history, include_transcript=False):
+def converse(tools, history, trace, renew, include_transcript=False):
     p = tools.payload
     sources = _allowed_sources(p)
     permitted = set().union(*(SOURCE_TOOLS[source] for source in sources))
@@ -217,6 +217,7 @@ def converse(tools, history, include_transcript=False):
     previous_titles = _bibliography(c for turn in history for c in turn.get("sources", []))
     packet = dict(question=p["question"], focus=focus, history=history, lookups=[])
     for step in range(6):
+        trace.update(stage="model", step=step + 1, tool="-")
         allowed = permitted.copy()
         if local_first and not any(
             x["tool"] in ("library", "similar") and "numbers" in x for x in packet["lookups"]
@@ -230,15 +231,21 @@ def converse(tools, history, include_transcript=False):
         tools.session.rollback()
         if tools.catalogue.session is not None:
             tools.catalogue.session.rollback()
+        if not renew():
+            return None
         reply = notebook_semantic.gateway_request("/reader/step", packet, 42)
         name, args = reply.get("tool"), reply.get("arguments")
+        trace["tool"] = name if isinstance(name, str) and (name == "answer" or name in TOOLS) else "unknown"
         if name == "answer" and isinstance(args, dict) and _text(args.get("text"), 5000):
             if len(tools.query_catalog_scopes) > 1:
                 return {"state": "unavailable_book"}
             answer = args["text"].strip()
             cited = list(dict.fromkeys(int(x) for x in re.findall(r"\[(\d{1,3})\]", answer)))
             if any(i < 1 or i > len(cards) for i in cited):
-                raise ValueError("Invalid citation")
+                if step < 5 and "citation_feedback" not in focus:
+                    focus["citation_feedback"] = "Revise the answer using only the supplied evidence numbers."
+                    continue
+                raise reader_errors.ReaderError("citation")
             editions.update(
                 (c["book_id"], c["uuid"], c["kind"] == "passage") for c in cards if c.get("book_id")
             )
@@ -252,6 +259,8 @@ def converse(tools, history, include_transcript=False):
             )
         if step == 5:
             break
+        trace["stage"] = "tool"
+        started = monotonic()
         try:
             hits, result = _invoke(
                 tools, name, args, allowed, previous_titles + _bibliography(cards), packet["lookups"], local_first
@@ -264,25 +273,41 @@ def converse(tools, history, include_transcript=False):
                     indexes.append(cards.index(card) + 1)
             result["numbers"] = indexes
             packet["lookups"].append(result)
+            log.info("Reading assistant ref=%s step=%d tool=%s status=%s sources=%d elapsed_ms=%d",
+                     trace["ref"], step + 1, trace["tool"], result.get("status", "completed"),
+                     len(indexes), (monotonic() - started) * 1000)
         except (ValueError, OSError, zlibrary_catalog.CatalogError) as error:
-            tool = name if isinstance(name, str) and name in TOOLS else "unknown"
-            log.warning("Reading assistant tool %s failed (%s)", tool, type(error).__name__)
-            packet["lookups"].append(dict(tool=tool, unavailable=True))
-    raise ValueError("Assistant exceeded lookup limit")
+            reader_errors.record(error=error, **trace)
+            packet["lookups"].append(dict(tool=trace["tool"], unavailable=True))
+    raise reader_errors.ReaderError("lookup_limit")
 
 
 def _work(app, user_id, channel, rid, lease):
     session = None
+    trace = dict(ref=rid[:12], stage="load")
+    started = monotonic()
     try:
         session = ub.init_db_thread()
         with app.test_request_context():
-            query = session.query(ub.ReadingAssistantSession).filter_by(
-                user_id=user_id, channel=channel, request_id=rid, updated=lease, state="working"
-            )
-            row = query.first()
+            working = session.query(ub.ReadingAssistantSession).filter_by(
+                user_id=user_id, channel=channel, request_id=rid, state="working")
+            row = working.filter_by(updated=lease).first()
             if not row:
                 return
             payload, history = row.payload, row.history
+
+            def renew():
+                # A multi-step reasoning model can outlive the stale-job timeout while still working.
+                nonlocal lease
+                now = int(time())
+                if now - lease < 120:
+                    return True
+                updated = working.filter_by(updated=lease).update(dict(updated=now), synchronize_session=False)
+                session.commit()
+                if updated:
+                    lease = now
+                return bool(updated)
+
             try:
                 user = session.get(ub.User, user_id)
                 if not user or user.role_anonymous():
@@ -291,15 +316,30 @@ def _work(app, user_id, channel, rid, lease):
                 catalogue = db.CalibreDB()
                 if db.CalibreDB.session_factory is not None:
                     catalogue.init_session()
-                result = converse(reader_tools.ReaderTools(session, catalogue, user, payload), history,
+                result = converse(reader_tools.ReaderTools(session, catalogue, user, payload), history, trace, renew,
                                   include_transcript=channel == "kindle")
+                if result is None:
+                    return
             except Exception as exc:
-                log.warning("Reading assistant unavailable (%s)", type(exc).__name__)
-                result = {"state": "failed"}
+                code = reader_errors.record(error=exc, **trace)
+                result = {"state": "failed", "error_code": code}
             session.rollback()
-            query.update(
-                dict(state=result.pop("state"), result=result, updated=int(time())), synchronize_session=False
+            trace["stage"] = "save"
+            state = result.pop("state")
+            working.filter_by(updated=lease).update(
+                dict(state=state, result=result, updated=int(time())), synchronize_session=False
             )
+            session.commit()
+            log.info("Reading assistant ref=%s channel=%s state=%s elapsed_ms=%d", trace["ref"], channel, state,
+                     (monotonic() - started) * 1000)
+    except Exception as exc:
+        reader_errors.record(error=exc, **trace)
+        if session is not None:
+            # Keep the original lease guard even when a transient DB error interrupted the worker.
+            session.rollback()
+            session.query(ub.ReadingAssistantSession).filter_by(
+                user_id=user_id, channel=channel, request_id=rid, updated=lease, state="working"
+            ).update(dict(state="failed", result={"error_code": "internal"}, updated=int(time())))
             session.commit()
     finally:
         if session is not None:
@@ -352,14 +392,19 @@ def response(user, channel, rid):
     editions = state.pop("editions", [])
     scope = state.pop("catalog_scope", None)
     if editions or scope:
-        g.flask_httpauth_user = user._get_current_object() if hasattr(user, "_get_current_object") else user
-        calibre_db.ensure_session()
-        tools = reader_tools.ReaderTools(ub.session, calibre_db, user, {})
-        if not tools.can_revisit(editions) or (scope and scope != reader_query.catalog_scope(tools)):
-            state = {"state": "unavailable_book"}
+        try:
+            g.flask_httpauth_user = user._get_current_object() if hasattr(user, "_get_current_object") else user
+            calibre_db.ensure_session()
+            tools = reader_tools.ReaderTools(ub.session, calibre_db, user, {})
+            if not tools.can_revisit(editions) or (scope and scope != reader_query.catalog_scope(tools)):
+                state = {"state": "unavailable_book"}
+        except Exception as exc:
+            state = {"state": "failed", "error_code": reader_errors.record(rid[:12], exc, "verify_sources")}
     if channel == "connector":
         for card in state.get("sources", []):
             card.pop("import_token", None)
+    if state["state"] == "failed":
+        state.update(reference=rid[:12], message=reader_errors.message(state.get("error_code")))
     result = jsonify(version=1, **state)
     result.headers["Cache-Control"] = "private, no-store"
     return result

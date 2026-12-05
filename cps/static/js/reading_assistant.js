@@ -25,6 +25,9 @@
         return node;
     }
     function link(parent, label, url) { element(parent, 'a', label).href = url; }
+    function diagnostic(message, rid) {
+        return message + ' · ' + d.reference + ' ' + rid.slice(0, 12);
+    }
     function updateSources() {
         for (const button of buttons) {
             const source = button.dataset.source;
@@ -77,10 +80,17 @@
             for (let attempt = 0; attempt < 240 && rid === chat.rid; attempt++) {
                 const reply = await fetch(d.turn.replace('RID', rid), {method: body ? 'PUT' : 'GET',
                     headers: {'Content-Type':'application/json','X-CSRFToken':token}, body: body ? JSON.stringify(body) : undefined});
-                if (!reply.ok) throw Error();
+                if (!reply.ok) {
+                    if (rid === chat.rid) status.textContent = diagnostic(d.connection + ' (HTTP ' + reply.status + ')', rid);
+                    return;
+                }
                 const result = await reply.json();
                 if (rid !== chat.rid) return;
                 if (result.state === 'ready') { display(result); status.textContent = ''; return; }
+                if (result.state === 'failed') {
+                    status.textContent = diagnostic(result.message || d.error, result.reference || rid);
+                    return;
+                }
                 if (result.state !== 'working' && result.state !== 'busy') {
                     status.textContent = ({not_configured:d.config, limited:d.limit, missing:d.expired, unavailable_book:d.unavailable})[result.state] || d.error;
                     return;
@@ -88,8 +98,8 @@
                 if (result.state === 'working') body = null;
                 await new Promise(resolve => setTimeout(resolve, 1500));
             }
-            if (rid === chat.rid) status.textContent = d.error;
-        } catch (_) { if (rid === chat.rid) status.textContent = d.error; }
+            if (rid === chat.rid) status.textContent = diagnostic(d.waiting, rid);
+        } catch (_) { if (rid === chat.rid) status.textContent = diagnostic(d.connection, rid); }
         finally { if (rid === chat.rid) send.disabled = false; }
     }
     let edition;
