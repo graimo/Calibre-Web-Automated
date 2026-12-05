@@ -130,7 +130,7 @@ end
 
 function Client.searchNotebook(config, request_id, question)
     if config.server:sub(1, 8) ~= "https://" then return nil, "HTTPS required" end
-    return requestJson(config, "/kosync/notebook/search/" .. request_id, 128 * 1024,
+    return requestJson(config, "/kosync/notebook/search/" .. request_id .. "?format=rich", 128 * 1024,
         question and Json.encode{ question = question }, 10)
 end
 

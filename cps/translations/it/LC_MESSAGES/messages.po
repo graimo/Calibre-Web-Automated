@@ -7821,3 +7821,48 @@ msgstr "Quali temi sono emersi finora?"
 
 msgid "What should I read after this book?"
 msgstr "Cosa potrei leggere dopo questo libro?"
+
+msgid "Count"
+msgstr "Conteggio"
+
+msgid "Note"
+msgstr "Nota"
+
+msgid "Showing the first results."
+msgstr "Sono mostrati i primi risultati."
+
+msgid "Library search results"
+msgstr "Risultati della ricerca in libreria"
+
+msgid "No matching results."
+msgstr "Nessun risultato corrispondente."
+
+msgid "Source details are unavailable for this earlier reply."
+msgstr "I dettagli della fonte non sono disponibili per questa risposta precedente."
+
+msgid "The assistant can search editions using the Z-Library connection saved in CWA."
+msgstr "L’assistente può cercare le edizioni usando la connessione a Z-Library salvata in CWA."
+
+msgid "Connect Z-Library to let the assistant search for editions."
+msgstr "Collega Z-Library per permettere all’assistente di cercare le edizioni."
+
+msgid "Z-Library settings"
+msgstr "Impostazioni Z-Library"
+
+msgid "Page"
+msgstr "Pagina"
+
+msgid "Created"
+msgstr "Creazione"
+
+msgid "Modified"
+msgstr "Ultima modifica"
+
+msgid "Added"
+msgstr "Aggiunto"
+
+msgid "Shared by"
+msgstr "Condiviso da"
+
+msgid "Favorite"
+msgstr "Preferito"

@@ -349,7 +349,7 @@ def test_auto_discovers_missing_book_and_followup_can_focus_on_highlights(librar
         calls = packet["lookups"]
         if packet["question"] == "Find Moonrise":
             if not calls:
-                assert "external" in packet["focus"]["tools"] and packet["external"]
+                assert "search_zlibrary" in packet["focus"]["tools"] and packet["external"]
                 return {"tool": "library", "arguments": {"query": "Moonrise"}}
             if len(calls) == 1:
                 assert calls[0]["numbers"] == [] and packet["external"]
@@ -450,7 +450,7 @@ def test_focused_discovery_can_propose_new_titles_without_forwarding_private_evi
             assert packet["history"] == packet["evidence"] == packet["lookups"] == []
             assert "private phrase" not in json.dumps(packet)
             return {"tool": "external", "arguments": {"query": "Moonrise"}}
-        assert packet["focus"]["tools"] == ["external", "notes", "query_data"]
+        assert packet["focus"]["tools"] == ["notes", "query_data", "search_zlibrary"]
         if not packet["lookups"]:
             return {"tool": "notes", "arguments": {"query": "the sea"}}
         if len(packet["lookups"]) == 1:
@@ -860,7 +860,7 @@ def test_assistant_relational_search_is_scoped_and_rechecks_catalog(library, mon
         if not packet['lookups']:
             return {'tool': 'query_data', 'arguments': {'sql': sql}}
         assert packet['lookups'][0]['status'] == 'found', packet['lookups']
-        assert json.loads(packet['evidence'][0]['text'])['rows'] == expected
+        assert packet['evidence'][0]['rows'] == expected
         return {'tool': 'answer', 'arguments': {'text': 'Result [1]'}}
     monkeypatch.setattr(notebook_semantic, 'gateway_request', infer)
     for rid, question in enumerate(('Read notes', 'Note count', 'Count titles'), 1):
@@ -880,7 +880,7 @@ def test_assistant_relational_queries_respect_focus_and_recover(library, monkeyp
             assert calls[-1]['status'] == ('found' if len(calls) == 3 else 'invalid_query')
         if len(calls) < len(operations):
             return dict(tool='query_data', arguments={'sql': operations[len(calls)]})
-        assert json.loads(packet['evidence'][0]['text']) == {'columns': ['n'], 'rows': [[0]]}
+        assert packet['evidence'][0]['columns'] == ['n'] and packet['evidence'][0]['rows'] == [[0]]
         return dict(tool='answer', arguments={'text': 'Zero [1].'})
     monkeypatch.setattr(notebook_semantic, 'gateway_request', infer)
     assert turn(client, 'f', {'question':'How many?', 'sources':['notes']})['state'] == 'ready'
@@ -921,7 +921,7 @@ def test_reading_time_joins_only_the_readers_annotated_editions(library, monkeyp
         if not packet['lookups']:
             return dict(tool='query_data', arguments={'sql': 'SELECT sum(seconds) FROM reading '
                         'WHERE edition_ref IN (SELECT edition_ref FROM highlights)'})
-        assert json.loads(packet['evidence'][0]['text'])['rows'] == [[120]]
+        assert packet['evidence'][0]['rows'] == [[120]]
         return dict(tool='answer', arguments={'text': 'Two minutes [1].'})
 
     monkeypatch.setattr(notebook_semantic, 'gateway_request', infer)
@@ -944,3 +944,85 @@ def test_chat_markdown_uses_only_semantic_elements_and_known_citations():
     text = "".join(n for n in nodes if isinstance(n, str))
     assert "[8]" in text and "code [2]" in text and "<b>literal</b>" in text
     assert "Label" in text and "cover" in text and "example.org" not in text
+
+
+def test_named_bedrock_tool_uses_saved_catalog_connection(library, monkeypatch):
+    from cryptography.fernet import Fernet
+    from cps import reader_bedrock, zlibrary_catalog
+    from cps.config_sql import ConfigSQL
+
+    client, state, _ = library
+    config = ConfigSQL()
+    config._fernet = Fernet(Fernet.generate_key())
+    monkeypatch.setattr(zlibrary_catalog, 'config', config)
+    origin = 'https://catalog.example.test'
+    state.add(ub.ZLibraryConnection(id=1, origin=origin, session_token=config.encrypt_secret(json.dumps(['101', 'fixture-session']))))
+    state.get(ub.User, 1).role |= constants.ROLE_UPLOAD
+    state.commit()
+    monkeypatch.delenv('CWA_INFERENCE_TOKEN_FILE')
+    for key, value in [('CWA_CHAT_MODEL', 'test-model'), ('CWA_AWS_REGION', 'eu-central-1'), ('AWS_BEARER_TOKEN_BEDROCK', 'fixture')]:
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(reader_bedrock, '_client', lambda _: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(zlibrary_catalog, '_epub_upload_allowed', lambda: True)
+    searches = []
+
+    def catalog(connection, query, page, languages, formats):
+        assert connection == (origin, '101', 'fixture-session')
+        searches.append((query, formats))
+        return {'books': [dict(title='Ocean', author='Example', extension='epub', id=19, hash='fixture-book')]}
+
+    def model(_, model, system, content, max_tokens, toolConfig):
+        packet = json.loads(content)
+        assert 'fixture-session' not in content and 'import_token' not in content
+        names = [item['toolSpec']['name'] for item in toolConfig['tools']]
+        if not packet['lookups']:
+            assert names == ['search_zlibrary']
+            assert toolConfig['tools'][0]['toolSpec']['inputSchema']['json']['required'] == ['query']
+            return [{'toolUse': {'name': 'search_zlibrary', 'input': {'query': 'Ocean'}}}]
+        assert packet['lookups'] == [dict(tool='search_zlibrary', query='Ocean', numbers=[1], status='found')]
+        return [{'toolUse': {'name': 'answer', 'input': {'text': '**Ocean** [1]'}}}]
+
+    monkeypatch.setattr(zlibrary_catalog, '_post_search', catalog)
+    monkeypatch.setattr(reader_bedrock, '_chat', model)
+    result = turn(client, 'd', dict(question='Cerca Ocean su Z-Library'))
+    assert result['state'] == 'ready' and searches == [('Ocean', ('epub',))]
+    assert result['sources'][0]['import_token'] and result['catalog_results'] == result['sources']
+    assert result['blocks'][0]['children'][0] == {'tag': 'strong', 'children': ['Ocean']}
+
+
+def test_citations_open_the_individual_excerpt_and_keep_it_on_follow_up(library, monkeypatch):
+    client, _, _ = library
+    entries = [annotation(key=key * 32, text=text) for key, text in [('b', 'First excerpt'), ('c', 'Second excerpt')]]
+    assert put(client, entries).status_code == 200
+
+    def model(_, packet, __):
+        if packet['history']:
+            assert 'Second excerpt' not in json.dumps(packet['history'])
+            return dict(tool='answer', arguments={'text': 'Thank you.'})
+        if not packet['lookups']:
+            return dict(tool='query_data', arguments={'sql': 'SELECT title, authors, chapter, passage, note FROM highlights ORDER BY passage'})
+        assert packet['lookups'][0]['numbers'] == [1, 2]
+        return dict(tool='answer', arguments={'text': '```markdown\n**Look here** [2]\n```'})
+
+    monkeypatch.setattr(notebook_semantic, 'gateway_request', model)
+    first = turn(client, 'b', dict(question='Show the second excerpt', sources=['notes']))
+    assert first['blocks'][0]['children'] == [dict(tag='strong', children=['Look here']), ' ', dict(ref=2)]
+    source, = first['sources']
+    assert source['number'] == 2 and source['title'] == 'Libro di prova'
+    assert {'tag': 'blockquote', 'children': ['Second excerpt']} in source['detail_blocks']
+    assert 'Autore · Capitolo 1' in source['text'] and 'La mia nota' in source['text']
+    assert 'First excerpt' not in source['text'] and '"columns"' not in source['text']
+    assert client.get('/kosync/assistant/' + 'b' * 32, headers=device(1)).json['sources'][0]['text'] == source['text']
+    following = turn(client, 'c', dict(question='Thanks', sources=['notes']))
+    assert following['previous_turns'][0]['sources'] == [source]
+
+
+def test_older_query_reference_is_presented_as_reader_content(library):
+    from cps.reader_markup import source_for_reader
+    with library[0].application.test_request_context():
+        source = source_for_reader(dict(number=1, kind='analysis', title='Library search results',
+            text=json.dumps({'columns': ['title', 'chapter', 'passage', 'note'], 'rows': [['Sea', 'Two', '<p>literal</p>', 'My note']]})), True)
+        assert '"rows"' not in source['text'] and 'Two' in source['text'] and 'My note' in source['text']
+        assert {'tag': 'blockquote', 'children': ['<p>literal</p>']} in source['detail_blocks']
+        count = source_for_reader(dict(number=2, kind='analysis', columns=['count(*)'], rows=[[0]]), True)
+        assert count['text'] == 'Count · 0'

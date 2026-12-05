@@ -56,10 +56,54 @@
                     event.preventDefault(); detail.parentElement.open = true; detail.open = true;
                     detail.querySelector('summary').focus(); detail.scrollIntoView({block:'nearest'});
                 });
+            } else if (node && node.ref && node.fallback) {
+                parent.append(document.createTextNode(node.fallback));
             } else if (node && semantic.has(node.tag)) {
                 richText(element(parent, node.tag), node.children || [], references);
             }
         }
+    }
+    // Stored replies from an older server may contain only the original Markdown.
+    // Keep code literal and pass text through the same DOM builder as current replies.
+    function plainReply(text) {
+        function inline(line) {
+            const parts = [], tokens = /`([^`]+)`|\*\*(.+?)\*\*|__(.+?)__|\*([^*]+)\*|\[(\d{1,3})\]/g;
+            let start = 0;
+            for (const match of line.matchAll(tokens)) {
+                parts.push(line.slice(start, match.index));
+                if (match[5]) parts.push({ref:Number(match[5]), fallback:match[0]});
+                else if (match[1]) parts.push({tag:'code', children:[match[1]]});
+                else parts.push({tag:match[4] ? 'em' : 'strong', children:inline(match[2] || match[3] || match[4])});
+                start = match.index + match[0].length;
+            }
+            parts.push(line.slice(start));
+            return parts;
+        }
+        const blocks = [];
+        text = String(text || '');
+        const wrapped = text.trim().match(/^```(?:md|markdown)\s*\n([\s\S]*)\n```$/i);
+        if (wrapped && !/^```/m.test(wrapped[1])) text = wrapped[1];
+        let code = null, list = null;
+        for (const line of text.split(/\r?\n/)) {
+            if (/^\s*```/.test(line)) {
+                if (code) code = null;
+                else { code = []; blocks.push({tag:'pre', children:code}); }
+                list = null; continue;
+            }
+            if (code) { code.push(line + '\n'); continue; }
+            const bullet = line.match(/^\s*([-*+]|\d+\.)\s+(.*)$/);
+            if (bullet) {
+                const tag = /\d/.test(bullet[1]) ? 'ol' : 'ul';
+                if (!list || list.tag !== tag) { list = {tag, children:[]}; blocks.push(list); }
+                list.children.push({tag:'li', children:inline(bullet[2])});
+            } else {
+                list = null;
+                const heading = line.match(/^(#{1,6})\s+(.+)$/);
+                if (heading) blocks.push({tag:'h' + heading[1].length, children:inline(heading[2])});
+                else if (line.trim()) blocks.push({tag:line.startsWith('> ') ? 'blockquote' : 'p', children:inline(line.replace(/^> /, ''))});
+            }
+        }
+        return blocks;
     }
     function origin(source) {
         return ({book:turns.dataset.library, external:'Z-Library', note:turns.dataset.notes,
@@ -78,10 +122,13 @@
             details.id = turnId + '-source-' + source.number;
             references.set(source.number, details);
             element(details, 'summary', '[' + source.number + '] ' + [source.title, source.chapter, origin(source)].filter(Boolean).join(' · '));
-            if (source.text) element(details, 'blockquote', source.text);
+            if (source.detail_blocks) {
+                const content = element(details, 'div'); content.className = 'reader-source-content';
+                richText(content, source.detail_blocks, new Map());
+            } else if (source.text) element(details, 'blockquote', source.text);
             if (source.note) element(details, 'p', source.note);
             const authors = source.authors || source.author;
-            const metadata = [Array.isArray(authors) ? authors.join(', ') : authors, (source.tags || []).join(', '), source.format, source.language];
+            const metadata = [Array.isArray(authors) ? authors.join(', ') : authors, (source.tags || []).join(', '), source.format, source.language, source.date, (source.formats || []).join(', '), (source.languages || []).join(', ')];
             if (metadata.some(Boolean)) element(details, 'p', metadata.filter(Boolean).join(' · '));
             if (source.book_id && source.uuid) {
                 link(details, d.open, d.source.replace(/0$/, String(source.book_id)) + '?uuid=' + encodeURIComponent(source.uuid));
@@ -126,13 +173,13 @@
     }
     function display(question, data, turnId) {
         const article = element(turns, 'article');
-        element(message(article, 'question', turns.dataset.you), 'p', question);
+        richText(message(article, 'question', turns.dataset.you), plainReply(question), new Map());
         const answer = message(article, 'answer', turns.dataset.assistant);
         if (data) {
             const body = element(answer, 'div'); body.className = 'reader-body';
             catalogEditions(answer, data.catalog_results || (data.sources || []).filter(s => s.kind === 'external'));
             const references = sourceCards(answer, data.sources || [], turnId);
-            richText(body, data.blocks || [data.answer], references);
+            richText(body, data.blocks && data.blocks.length ? data.blocks : plainReply(data.answer), references);
         }
         return article;
     }

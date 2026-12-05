@@ -537,8 +537,15 @@ end
 local function showCloudResults(plugin, result, account_key)
     local rows, trail = {}, {}
     if type(result.answer) == "string" and result.answer ~= "" then
-        rows[#rows + 1] = { text = result.answer, callback = function()
-            UIManager:show(TextViewer:new{ title = _("Answer"), text = result.answer })
+        rows[#rows + 1] = { text = _("Read the answer"), callback = function()
+            local sources = result.sources or {}
+            local viewer = TextViewer:new{title = _("Answer"), text_format = "html",
+                text = require("CWAChatPage").body(result, sources)}
+            viewer.box_widget.html_link_tapped_callback = function(link)
+                local index = tonumber((link.uri or ""):match("^cwa%-source:(%d+)$"))
+                if sources[index] then Notebook.showSource(plugin, sources[index], account_key, trail) end
+            end
+            UIManager:show(viewer)
         end }
     end
     for index, source in ipairs(result.sources or {}) do

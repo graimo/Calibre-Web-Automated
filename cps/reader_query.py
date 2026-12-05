@@ -142,14 +142,25 @@ def run(tools, tables, sql):
     output = []
     budget = 8000
     more = len(rows) > 20
+    cell_limit = min(1200, 4000 // len(columns))
     for row in rows[:20]:
-        values = [v[:min(500, 4000 // len(columns))] if isinstance(v, str) else
+        values = [(v[:cell_limit - 1] + '…' if len(v) > cell_limit else v) if isinstance(v, str) else
                   ('[binary value]' if isinstance(v, bytes) else v) for v in row]
         budget -= len(json.dumps(values, ensure_ascii=False))
         if budget < 0:
             more = True
             break
         output.append(values)
-    text = json.dumps({'columns': columns, 'rows': output}, ensure_ascii=False)
-    return [dict(kind='analysis', title='Library search results', text=text)], dict(
-        tool='query_data', status='found' if rows else 'no_match', more=more)
+    # Give each book or excerpt its own citation. Group statistical series without a title in one source.
+    keys = [col.casefold() for col in columns]
+    if output and any(key in keys for key in ('title', 'passage', 'text', 'note')):
+        cards = []
+        for row in output:
+            values = dict(zip(keys, row))
+            title = values.get('title') or values.get('passage') or values.get('text') or values.get('note')
+            title = str(title or 'Library search results')
+            cards.append(dict(kind='analysis', title=title if len(title) <= 140 else title[:139] + '…',
+                              columns=columns, rows=[row]))
+    else:
+        cards = [dict(kind='analysis', title='Library search results', columns=columns, rows=output, more=more)]
+    return cards, dict(tool='query_data', status='found' if rows else 'no_match', more=more)

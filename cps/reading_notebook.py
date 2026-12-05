@@ -311,7 +311,11 @@ def search_response(user_id, channel, request_id):
         question = body["question"].strip()
         if not 1 <= len(question) <= 250 or any(ord(c) < 32 for c in question):
             abort(400)
-    response = jsonify(version=1, **notebook_assistant.lookup(user_id, channel, request_id, question))
+    result = notebook_assistant.lookup(user_id, channel, request_id, question)
+    if channel == "kindle" and result.get("answer") and request.args.get("format") == "rich":
+        from .reader_markup import answer_blocks
+        result["blocks"] = answer_blocks(result["answer"], [dict(number=i) for i in range(1, len(result["sources"]) + 1)])
+    response = jsonify(version=1, **result)
     response.headers["Cache-Control"] = "private, no-store"
     return response
 
@@ -398,7 +402,7 @@ def export():
 def assistant_settings():
     if not current_user.role_admin():
         abort(403)
-    from . import reader_bedrock, reader_epub_index, reader_errors
+    from . import reader_bedrock, reader_epub_index, reader_errors, zlibrary_catalog
     if request.method == "POST" and request.form.get("action") == "save_epub_index":
         mib = request.form.get("cache_mib", type=int)
         if mib is None or not 0 <= mib <= reader_epub_index.MAX_MIB:
@@ -460,7 +464,7 @@ def assistant_settings():
     return render_title_template("reading_assistant_settings.html", title=_("Reading assistant settings"),
                                  page="cwa-settings", service=service, saved=saved, choice=choice,
                                  token_limit=token_limit, max_token_limit=reader_bedrock.MAX_OUTPUT_TOKENS,
-                                 error=error, tested=tested, index_enabled=index_enabled, cache_mib=cache_mib,
+                                 error=error, tested=tested, catalog_configured=zlibrary_catalog.enabled(), index_enabled=index_enabled, cache_mib=cache_mib,
                                  max_cache_mib=reader_epub_index.MAX_MIB, index_status=reader_epub_index.status()), status
 
 

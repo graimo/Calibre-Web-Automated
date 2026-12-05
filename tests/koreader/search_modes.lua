@@ -183,11 +183,12 @@ dialog.buttons_table[1][2].callback()
 dialog.input = "Why?"
 package.loaded.CWALibraryClient.assistantTurn = function(_, id, payload)
     assert(id ~= rid and payload.conversation == conversation and payload.question == "Why?")
-    return {state = "ready", answer = "Because of the setting. [1]", sources = {{number = 1, kind = "book", title = "This source"}},
+    return {state = "ready", answer = "Because of the **setting**. [1]", sources = {{number = 1, kind = "analysis", title = "This source",
+        detail_blocks = {{tag = "blockquote", children = {"One excerpt"}}, {tag = "p", children = {"Chapter two"}}}}},
         previous_turns = {{question = "search again locally", answer = "Try Tides. [1]", sources = {{number = 1, kind = "note", title = "Earlier source"}}}}}
 end
 submit()
-assert(dialog.text:find("Because of the setting.", 1, true))
+assert(dialog.text:find("<strong>setting</strong>", 1, true) and not dialog.text:find("**", 1, true))
 local current_turn = dialog
 dialog.buttons_table[2][1].callback()
 dialog:onMenuSelect(dialog.item_table[1])
@@ -200,7 +201,9 @@ assert(dialog == earlier_turn)
 dialog.buttons_table[1][1].callback()
 assert(dialog == current_turn)
 dialog.box_widget.html_link_tapped_callback({uri = "cwa-source:1"})
-assert(routed == "This source")
+assert(dialog.title == "This source" and dialog.text_format == "html")
+assert(dialog.text:find("<blockquote>One excerpt</blockquote>", 1, true) and dialog.text:find("Chapter two", 1, true))
+package.loaded["ui/uimanager"]:close(dialog)
 dialog.buttons_table[1][1].callback()
 
 package.loaded.CWALibraryClient.assistantTurn = function()

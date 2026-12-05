@@ -133,7 +133,13 @@ openChat = function(plugin, key, config, chat, previous)
     local function draw(message, result, retry)
         local turn = result or {answer = message}
         local function openSource(card, historical)
-            if not historical or (card.kind == "external" and card.format) then return require("CWACatalog").assistantSource(plugin, card, key) end
+            if card.detail_blocks then
+                return UIManager:show(TextViewer:new{title = card.title, text_format = "html", show_menu = false,
+                    text = ChatPage.body({blocks = card.detail_blocks}, {})})
+            end
+            if not historical or card.uuid or card.document or card.text or card.period or (card.kind == "external" and card.format) then
+                return require("CWACatalog").assistantSource(plugin, card, key)
+            end
             UIManager:show(TextViewer:new{title = card.title, text = ChatPage.describe(card), show_menu = false})
         end
         local function showTurn(question, content, buttons, historical, on_close)

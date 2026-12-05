@@ -76,6 +76,13 @@ def gateway_request(operation, payload, timeout):
         if operation == "/models":
             return reader_bedrock.discover_models(timeout, selected_chat_model())
         return reader_bedrock.request(operation, payload, timeout)
+    if operation == "/reader/step" and "tools" in payload.get("focus", {}):
+        # The optional standalone inference service predates the named Bedrock catalog tool.
+        focus = payload["focus"]
+        names = ["external" if name == "search_zlibrary" else name for name in focus["tools"]]
+        lookups = [{**item, "tool": "external"} if item.get("tool") == "search_zlibrary" else item
+                   for item in payload.get("lookups", [])]
+        payload = {**payload, "focus": {**focus, "tools": names}, "lookups": lookups}
     token = Path(token_file).read_text().strip()
     if len(token) < 32 or not token.isascii() or any(c.isspace() for c in token):
         raise ValueError("Invalid inference service credential")

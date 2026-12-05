@@ -2,6 +2,7 @@
 """CWA authorizes and executes every lookup proposed by the stateless model."""
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 import re
 import os
 from threading import BoundedSemaphore
@@ -13,7 +14,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
 from . import calibre_db, db, logger, notebook_semantic, reader_errors, reader_query, reader_tools, ub, zlibrary_catalog
-from .reader_markup import answer_blocks
+from .reader_markup import answer_blocks, source_for_reader
 from .reading_notebook import valid_id
 
 log = logger.create()
@@ -27,12 +28,12 @@ TOOLS = {
     "passages": {"query", "book_id"},
     "notes": {"query", "limit", "mode", "title", "author", "chapter", "favorite", "start_date", "end_date"},
     "activity": {"period"},
-    "external": {"query", "format", "language"},
+    "search_zlibrary": {"query", "format", "language"},
 }
 SOURCE_TOOLS = {
     "library": {"library", "book", "similar", "passages", "activity"},
     "notes": {"notes"},
-    "external": {"external"},
+    "external": {"search_zlibrary"},
 }
 
 
@@ -115,7 +116,7 @@ def _catalog_query(payload, query, bibliography):
                   history=[], evidence=[], lookups=[], external=True, finish=False)
     reply = notebook_semantic.gateway_request("/reader/step", packet, 42)
     args = reply.get("arguments")
-    term = args.get("query") if reply.get("tool") == "external" and isinstance(args, dict) else None
+    term = args.get("query") if reply.get("tool") in ("external", "search_zlibrary") and isinstance(args, dict) else None
     if not _text(term, 160) or len(term.split()) > 14 or not re.fullmatch(r"[\w\s.,'’&:!?()–—-]+", term):
         raise ValueError("No bibliographic search term")
     return term.strip()
@@ -142,7 +143,7 @@ def _invoke(tools, name, args, allowed, bibliography, lookups, local_first):
             continue
         if not (_positive(value) if key == "book_id" else _text(value, 200)):
             raise ValueError("Invalid argument")
-    if (name in ("similar", "book") and "book_id" not in args) or (name == "external" and "query" not in args):
+    if (name in ("similar", "book") and "book_id" not in args) or (name == "search_zlibrary" and "query" not in args):
         raise ValueError("Missing argument")
     if args.get("period", "month") not in ("month", "year", "all") or args.get("status", "unread") not in (
         "finished",
@@ -161,7 +162,7 @@ def _invoke(tools, name, args, allowed, bibliography, lookups, local_first):
             raise ValueError("Invalid note search mode")
         hits, outcome = tools.notes(**args)
         return hits, dict(tool=name, **outcome)
-    if name == "external":
+    if name == "search_zlibrary":
         term = _catalog_query(tools.payload, args["query"], bibliography)
         # A new title suggested after a broad catalog search may already be owned.
         # Surface that edition first; a subsequent lookup can still request alternatives.
@@ -171,7 +172,8 @@ def _invoke(tools, name, args, allowed, bibliography, lookups, local_first):
             matches = tools.exact_title(term)
             if matches:
                 return matches, dict(tool="library", query=term, found_before_external=True)
-        return tools.external(**{**args, "query": term}), dict(tool=name, query=term)
+        hits = tools.external(**{**args, "query": term})
+        return hits, dict(tool=name, query=term, status="found" if hits else "no_match")
     lookup = {"tool": name}
     if name == "library" and args.get("query"):
         lookup["query"] = args["query"]
@@ -228,7 +230,10 @@ def converse(tools, history, trace, renew, include_transcript=False):
         transcript["previous_turns"] = [dict(question=t["question"], answer=t["answer"], sources=t.get("sources", []),
                                              catalog_results=t.get("catalog_results", []))
                                         for t in history]
-    history = [dict(question=t["question"], answer=t["answer"][:1400], sources=t.get("sources", [])) for t in history]
+    # The reader can reopen full sources. The model only needs bibliographic references from earlier turns.
+    history = [dict(question=t["question"], answer=t["answer"][:1400], sources=[
+        {k: c[k] for k in ("number", "kind", "title", "chapter", "authors", "author", "book_id") if k in c}
+        for c in t.get("sources", [])]) for t in history]
     previous_titles = _bibliography(c for turn in history for c in turn.get("sources", []))
     packet = dict(question=p["question"], focus=focus, history=history, lookups=[])
     for step in range(6):
@@ -237,7 +242,7 @@ def converse(tools, history, trace, renew, include_transcript=False):
         focus["tools"] = sorted(allowed)
         packet.update(
             evidence=[dict(number=i, **_evidence(c)) for i, c in enumerate(cards, 1)],
-            external="external" in allowed, finish=step == 5
+            external="search_zlibrary" in allowed, finish=step == 5
         )
         tools.session.rollback()
         if tools.catalogue.session is not None:
@@ -246,6 +251,8 @@ def converse(tools, history, trace, renew, include_transcript=False):
             return None
         reply = notebook_semantic.gateway_request("/reader/step", packet, 42)
         name, args = reply.get("tool"), reply.get("arguments")
+        if name == "external":  # Earlier inference gateways use this name.
+            name = "search_zlibrary"
         trace["tool"] = name if isinstance(name, str) and (name == "answer" or name in TOOLS) else "unknown"
         if name == "answer" and isinstance(args, dict) and _text(args.get("text"), 5000):
             if len(tools.query_catalog_scopes) > 1:
@@ -283,6 +290,8 @@ def converse(tools, history, trace, renew, include_transcript=False):
                     cards.append(card)
                 if card in cards:
                     indexes.append(cards.index(card) + 1)
+                else:
+                    result["more"] = True
             result["numbers"] = indexes
             packet["lookups"].append(result)
             log.info("Reading assistant ref=%s step=%d tool=%s status=%s sources=%d elapsed_ms=%d",
@@ -371,15 +380,11 @@ def _history(old, payload):
         return []
     history = list(old.history)
     if old.state == "ready":
-        refs = [
-            {k: c[k] for k in ("number", "kind", "title", "chapter", "authors", "author", "book_id") if k in c}
-            for c in old.result["sources"]
-        ]
         history.append(
             dict(
                 question=old.payload["question"],
                 answer=old.result["answer"],
-                sources=refs,
+                sources=old.result.get("sources", []),
                 catalog_results=old.result.get("catalog_results", []),
                 editions=old.result.get("editions", []),
                 catalog_scope=old.result.get("catalog_scope"),
@@ -417,10 +422,12 @@ def response(user, channel, rid):
         except Exception as exc:
             state = {"state": "failed", "error_code": reader_errors.record(rid[:12], exc, "verify_sources")}
     rich = channel == "web" or (channel == "kindle" and request.args.get("format") == "rich")
-    if rich and state["state"] == "ready":
-        for turn in [state, *state.get("previous_turns", [])]:
-            turn["blocks"] = answer_blocks(turn["answer"], turn.get("sources", []))
-    elif channel == "kindle" and "previous_turns" in state:
+    if channel in ("web", "kindle") and state["state"] == "ready":
+        for turn in [state, *(state.get("previous_turns", []) if rich else [])]:
+            turn["sources"] = [source_for_reader(card, rich) for card in turn.get("sources", [])]
+            if rich:
+                turn["blocks"] = answer_blocks(turn["answer"], turn["sources"])
+    if not rich and channel == "kindle" and "previous_turns" in state:
         # Older plugins have a smaller response limit and display only the transcript.
         state["previous_turns"] = [dict(question=t["question"], answer=t["answer"]) for t in state["previous_turns"]]
     if not rich:
@@ -428,6 +435,8 @@ def response(user, channel, rid):
     if channel == "connector":
         for card in state.get("sources", []):
             card.pop("import_token", None)
+            if card.get("kind") == "analysis" and "rows" in card:
+                card["text"] = json.dumps({k: card[k] for k in ("columns", "rows")}, ensure_ascii=False)
     if state["state"] == "failed":
         state.update(reference=rid[:12], message=reader_errors.message(state.get("error_code")))
     result = jsonify(version=1, **state)
