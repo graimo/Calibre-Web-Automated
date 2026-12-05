@@ -49,6 +49,13 @@ function Collections.hasManualEntry(path)
     return false
 end
 
+function Collections.removeOwnedItem(account, name, path)
+    path = ffiutil.realpath(path) or path
+    local coll = ReadCollection.coll[name]
+    local item = coll and coll[path]
+    if item and owned[item] == account then ReadCollection:removeItem(path, name) end
+end
+
 function Collections.sync(account, wanted, yield_to_input, only_path)
     local updated = {}
     for name, settings in pairs(ReadCollection.coll_settings) do

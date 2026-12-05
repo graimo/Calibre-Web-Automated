@@ -3,6 +3,7 @@ local Index = require("CWACatalogIndex")
 local Views = require("CWACatalogViews")
 local Library = require("CWALibrary")
 local Collections = require("CWALibraryCollections")
+local Status = require("CWALibraryStatus")
 local Blitbuffer = require("ffi/blitbuffer")
 local Button = require("ui/widget/button")
 local ButtonDialog = require("ui/widget/buttondialog")
@@ -202,6 +203,7 @@ local function editFinished(plugin, book, changed)
         book.read_status = state.finished and "finished" or "unread"
         storage:flush()
         local saved = Library.setFinishedLocal(plugin, book, state.finished)
+        if saved then Library.refreshBookCollections(plugin, book) end
         if changed then changed() end
         notify(not saved and _("Saved in CWA. Could not update the Kindle book yet.")
             or (state.finished and _("Marked as read in CWA.") or _("Marked as unread in CWA.")))
@@ -758,10 +760,6 @@ local function shelfSection(shelf, name, label)
     }
 end
 
-local function toBeRead(plugin)
-    return shelfSection(Library.tbrShelf(plugin.settings), Collections.to_be_read, _("To Be Read"))
-end
-
 local AVAILABILITY = {
     { "all", _("All books") }, { "local", _("On Kindle") }, { "remote", _("CWA only") },
 }
@@ -775,6 +773,7 @@ end
 
 local function catalogScope(state)
     if state.query ~= "" then return T(_("Search results for %1"), state.query) end
+    if state.new_only then return _("To Be Read") end
     if state.section then return state.section.title end
     if state.sharer then
         return state.sharer == true and _("Shared with me") or T(_("Shared by %1"), state.sharer)
@@ -802,7 +801,7 @@ choose = function(title, choices)
     UIManager:show(dialog)
 end
 
-local function shelfOptions(plugin, catalog)
+local function shelfOptions(catalog)
     local seen = {}
     local function add(shelf)
         if text(shelf) ~= "" then seen[shelf] = true end
@@ -811,14 +810,10 @@ local function shelfOptions(plugin, catalog)
     for _, book in ipairs(catalog.books or {}) do
         for _, shelf in ipairs(type(book.shelves) == "table" and book.shelves or {}) do add(shelf) end
     end
-    local source = Library.tbrShelf(plugin.settings)
-    local source_label = catalog.shelves and not seen[source] and T(_("%1 · shelf missing"), source) or source
-    seen[source] = nil
     local names = {}
     for name in pairs(seen) do names[#names + 1] = name end
     table.sort(names, function(a, b) return fold(a) < fold(b) end)
-    local tbr = toBeRead(plugin)
-    local options = { { _("All shelves") }, { tbr.title, tbr, source_label } }
+    local options = { { _("All shelves") } }
     for _, name in ipairs(names) do
         options[#options + 1] = { name, shelfSection(name, Collections.shelfName(name), name) }
     end
@@ -841,8 +836,9 @@ local function sharerOptions(catalog)
     return options
 end
 
-local function matches(state, entry, title, author, series)
+local function matches(state, entry, reading, title, author, series)
     local book, path = entry.book, entry.local_path
+    if state.new_only and reading.been_opened then return false end
     local shared_by = text(book.shared_by)
     if state.availability == "local" and not path or state.availability == "remote" and path then return false end
     if state.sharer == true and shared_by == "" or type(state.sharer) == "string" and shared_by ~= state.sharer then
@@ -858,7 +854,8 @@ local function matches(state, entry, title, author, series)
 end
 
 local function catalogActions(plugin, state, view)
-    local draft = { section = state.section, availability = state.availability, sharer = state.sharer, query = "" }
+    local draft = { section = state.section, availability = state.availability, sharer = state.sharer,
+        new_only = state.new_only, query = "" }
     local sheet = package.loaded["engines/sui_action_sheet"]
     local window, render
     local function preview()
@@ -868,8 +865,9 @@ local function catalogActions(plugin, state, view)
         local count = 0
         for _, entry in ipairs(Index.merge(plugin, state.catalog.books, local_files or {})) do
             local book = entry.book
-            if matches(draft, entry, text(book.title), authors(book), text(book.series))
-                    and (not state.native or state.native:showsBook(entry.local_path, book.read_status == "finished")) then
+            local reading = Status.bookInfo(book, entry.local_path)
+            if matches(draft, entry, reading, text(book.title), authors(book), text(book.series))
+                    and (not state.native or state.native:showsBook(entry.local_path, reading.status == "complete")) then
                 count = count + 1
             end
         end
@@ -883,27 +881,31 @@ local function catalogActions(plugin, state, view)
                 draft[key] = value
                 render()
             end
-            local label = option[3] and T(_("%1 (%2)"), option[1], option[3]) or option[1]
-            choices[#choices + 1] = { label, callback }
+            choices[#choices + 1] = { option[1], callback }
             local current = draft[key]
             local selected = value == current or (key == "section" and value and current and value.name == current.name)
-            items[#items + 1] = { text = option[1], value = option[3], toggle = selected == true, callback = callback }
+            items[#items + 1] = { text = option[1], toggle = selected == true, callback = callback }
         end
         if window then sheet.pick{ parent = window, title = title, items = items }
         else choose(title, choices) end
     end
     local function apply()
         state.section, state.availability, state.sharer = draft.section, draft.availability, draft.sharer
+        state.new_only = draft.new_only
         list(plugin, state, view)
     end
     local function clear()
-        draft.section, draft.availability, draft.sharer = nil, "all", nil
+        draft.section, draft.availability, draft.sharer, draft.new_only = nil, "all", nil, nil
         render()
     end
     render = function()
         local shelves, availability, shared = _("CWA shelves"), _("Availability"), _("Shared by")
         local actions = {
-            { shelves, function() pick(shelves, shelfOptions(plugin, state.catalog), "section") end,
+            { _("To Be Read"), function()
+                draft.new_only = not draft.new_only
+                render()
+            end, _("New"), draft.new_only == true },
+            { shelves, function() pick(shelves, shelfOptions(state.catalog), "section") end,
                 draft.section and draft.section.title or _("All shelves") },
             { availability, function()
                 local modes = {}
@@ -926,6 +928,7 @@ local function catalogActions(plugin, state, view)
         end }
         local message = preview()
         if not (sheet and sheet.pick) then
+            if draft.new_only then actions[1][1] = _("To Be Read (enabled)") end
             actions[#actions + 1] = { _("Clear filters"), clear }
             actions[#actions + 1] = { _("Apply filters"), apply }
             actions[#actions + 1] = { _("Cancel"), function() end }
@@ -933,9 +936,9 @@ local function catalogActions(plugin, state, view)
         end
         local items = {}
         for _, action in ipairs(actions) do
-            items[#items + 1] = { text = action[1], value = action[3], callback = action[2] }
+            items[#items + 1] = { text = action[1], value = action[3], toggle = action[4], callback = action[2] }
         end
-        local clear_enabled = draft.section ~= nil or draft.availability ~= "all" or draft.sharer ~= nil
+        local clear_enabled = draft.new_only or draft.section ~= nil or draft.availability ~= "all" or draft.sharer ~= nil
         local fields = { message = message, sections = { sheet.list(items) }, footer = {
             { text = _("Clear filters"), enabled = clear_enabled, callback = clear },
             { text = _("Apply filters"), primary = true, callback = function() close(); apply() end },
@@ -1009,7 +1012,8 @@ local function catalogRows(plugin, state, getView)
     for _index, entry in ipairs(Index.merge(plugin, state.catalog.books or {}, local_files or {})) do
         local book, path = entry.book, entry.local_path
         local title, author, series = text(book.title), authors(book), text(book.series)
-        if matches(state, entry, title, author, series) then
+        local reading = Status.bookInfo(book, path)
+        if matches(state, entry, reading, title, author, series) then
             local edition = format(book)
             local can_download = edition and text(edition.url) ~= ""
             local shared = text(book.shared_by)
@@ -1023,7 +1027,7 @@ local function catalogRows(plugin, state, getView)
                 title = title, author = author, series = series, book = book, remote = remote, is_file = true,
                 size = edition and edition.size or nil,
                 modified = modified,
-                finished = book.read_status == "finished",
+                finished = reading.status == "complete", reading = reading,
                 path = path or ("/__cwa_catalog/" .. book.id .. "/" .. display_filename .. "." .. suffix),
                 cover_key = remote and (state.key .. ":" .. book.uuid .. ":" .. text(book.last_modified)) or nil,
                 text_bgcolor = remote and REMOTE_INK_BACKGROUND or nil,
@@ -1034,8 +1038,10 @@ local function catalogRows(plugin, state, getView)
                 local badge = path and _("On Kindle") or (can_download and _("Download") or _("CWA only"))
                 if active then badge = percent and T(_("Downloading %1%"), percent) or _("Downloading…") end
                 row.badge = badge
-                row.mandatory = not state.native and row.finished and T(_("%1 · Read"), badge) or badge
+                row.mandatory = badge
                 if not state.native then
+                    local label = row.finished and _("Read") or (not reading.been_opened and _("New"))
+                    if label then row.mandatory = T(_("%1 · %2"), badge, label) end
                     row.text = title .. (author ~= "" and "\n" .. author or "")
                         .. (shared ~= "" and "\n" .. T(_("Shared by %1"), shared) or "")
                 end
@@ -1316,7 +1322,7 @@ function Catalog.installLibraryTab(plugin)
             local next_state = newState(plugin)
             state.catalog, state.key, state.cached = next_state.catalog, next_state.key, next_state.cached
             state.loaded_at, state.fetching, state.loading = nil, false, true
-            state.section, state.availability, state.sharer = nil, "all", nil
+            state.section, state.availability, state.sharer, state.new_only = nil, "all", nil, nil
             return true
         end
         return loadSavedCatalog(state)

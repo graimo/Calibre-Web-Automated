@@ -31,7 +31,7 @@ end
 local CWASync = WidgetContainer:extend{
     name = "cwasync",
     title = _("Login to CWA Server"),
-    version = "1.17.0",  -- Plugin version
+    version = "1.17.1",  -- Plugin version
 
     push_timestamp = nil,
     pull_timestamp = nil,
@@ -237,6 +237,7 @@ end
 
 function CWASync:onReaderReady()
     self.reader_ready = true
+    if self.ui.document and self.ui.document.file then CWALibrary.bookOpened(self, self.ui.document.file) end
     if self.settings.auto_sync then
         UIManager:nextTick(function()
             self:getProgress(true, false)

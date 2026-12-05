@@ -1,5 +1,6 @@
 local Client = require("CWALibraryClient")
 local Collections = require("CWALibraryCollections")
+local Status = require("CWALibraryStatus")
 local ConfirmBox = require("ui/widget/confirmbox")
 local DocSettings = require("docsettings")
 local Event = require("ui/event")
@@ -20,7 +21,6 @@ local _ = require("gettext")
 
 local Library = {}
 local DEFAULT_DIRECTORY = "/mnt/us/documents/CWA"
-local DEFAULT_TBR_SHELF = "Da leggere"
 local AUTO_INTERVAL = time.s(20 * 60)
 local UI_WORK_SLICE = time.ms(25)
 local STAGING_NAME = "/.cwasync-downloads"
@@ -432,13 +432,13 @@ local function removeBooks(settings, account, available, candidates)
     return removed, errors
 end
 
-function Library.tbrShelf(settings)
-    return settings.library_tbr_shelf or DEFAULT_TBR_SHELF
+function Library.bookOpened(plugin, path)
+    local _, key = accountFor(plugin.settings)
+    if key then Collections.removeOwnedItem(key, Collections.to_be_read, path) end
 end
 
 local function desiredCollections(settings, books, account, run)
     local wanted = {}
-    local tbr_shelf = Library.tbrShelf(settings)
     local all_shelves = settings.library_all_shelves
     local function add(name, path)
         wanted[name] = wanted[name] or {}
@@ -448,12 +448,10 @@ local function desiredCollections(settings, books, account, run)
         local record = account.books[tostring(book.id)]
         if record and not record.removed and record.uuid == book.uuid and fileExists(record.path) then
             if type(book.shared_by) == "string" then add(Collections.shared, record.path) end
-            for _, shelf in ipairs(type(book.shelves) == "table" and book.shelves or {}) do
-                if type(shelf) == "string" and shelf ~= "" then
-                    if shelf == tbr_shelf then
-                        add(Collections.to_be_read, record.path)
-                    end
-                    if all_shelves then add(Collections.shelfName(shelf), record.path) end
+            if not Status.bookInfo(book, record.path).been_opened then add(Collections.to_be_read, record.path) end
+            if all_shelves then
+                for _, shelf in ipairs(type(book.shelves) == "table" and book.shelves or {}) do
+                    if type(shelf) == "string" and shelf ~= "" then add(Collections.shelfName(shelf), record.path) end
                 end
             end
         end
@@ -859,15 +857,6 @@ function Library.menu(plugin)
                             return false
                         end
                         return true
-                    end)
-                end,
-            },
-            {
-                text_func = function() return T(_("To Be Read shelf: %1"), Library.tbrShelf(settings)) end,
-                keep_menu_open = true,
-                callback = function(menu)
-                    editSetting(plugin, menu, "library_tbr_shelf", _("CWA shelf for To Be Read"), DEFAULT_TBR_SHELF, function(value)
-                        return value ~= ""
                     end)
                 end,
             },

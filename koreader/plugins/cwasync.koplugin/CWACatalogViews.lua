@@ -11,10 +11,9 @@ local _ = require("gettext")
 local Views = {}
 
 local function visibleBook(fm, chooser, path, finished)
-    if not path then
-        local setting = package.loaded["features/library/sui_finished_books"]
-        return not fm.selected_files and not (finished and setting and setting.isHidden())
-    end
+    local setting = package.loaded["features/library/sui_finished_books"]
+    if finished and setting and setting.isHidden() then return false end
+    if not path then return not fm.selected_files end
     local attrs = lfs.attributes(path)
     local filename = path:match("[^/]+$")
     if attrs and filename and chooser:show_file(filename, path) then return true, attrs, filename end
@@ -91,7 +90,7 @@ local function nativeRemote(row, collate, fm)
     local authors = type(row.book.authors) == "table" and table.concat(row.book.authors, "\n") or row.author
     row.doc_props = { title = row.title, display_title = row.title, authors = authors,
         series = row.series ~= "" and row.series or nil, series_index = row.book.series_index }
-    row.opened, row.percent_finished = row.finished or false, row.finished and 1 or 0
+    row.opened, row.percent_finished = row.reading.been_opened, row.reading.percent_finished
     local year, month, day, hour, min, sec = row.modified:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)")
     local modified = year and os.time{ year = year, month = month, day = day, hour = hour, min = min, sec = sec }
     row.attr = { mode = "file", size = row.size or 0, access = 0, modification = modified or 0 }
@@ -200,10 +199,7 @@ function Views.install(plugin, callbacks, covers)
     end
     wrap(BookList, "getBookInfo", function(original, path)
         local row = remote[path]
-        if row then
-            return { been_opened = row.finished or false, status = row.finished and "complete" or nil,
-                percent_finished = row.finished and 1 or nil }
-        end
+        if row then return row.reading end
         return original(path)
     end, refs)
     if fm.bookinfo and fm.bookinfo.getDocProps then
@@ -219,6 +215,12 @@ function Views.install(plugin, callbacks, covers)
         chooser_refs = {}
         local fc = fm.file_chooser
         if not fc then return end
+        if fc.getBookInfo then
+            wrap(fc, "getBookInfo", function(original, path)
+                local row = isCatalog(fc.path) and (local_books[path] or remote[path])
+                return row and row.reading or original(path)
+            end, chooser_refs)
+        end
         wrap(fc, "changeToPath", function(original, self, path, focused)
             -- SimpleUI keeps its native layout for the flat home, including its tabs and Back behavior.
             path = flatHomeFor(path) or path
@@ -256,6 +258,7 @@ function Views.install(plugin, callbacks, covers)
                         local item = self:getListItem(nil, filename, row.path, attrs, collate)
                         if row.book then
                             local_books[row.path] = row
+                            item.opened, item.percent_finished = row.reading.been_opened, row.reading.percent_finished
                             if row.series ~= "" and not item.doc_props then
                                 item.doc_props = { series = row.series, series_index = row.book.series_index }
                             end
