@@ -402,10 +402,11 @@ def render_title_template(*args, **kwargs):
         log.debug("Could not load book sharing labels: %s", error)
         book_sharers = {}
     try:
+        from .notebook_semantic import bedrock_enabled
         return render_template(instance=config.config_calibre_web_title, sidebar=sidebar, simple=simple,
                        accept=config.config_upload_formats.split(','),
                        magic_shelf_routes=magic_shelf_routes,
-                       reader_search=bool(os.getenv("CWA_INFERENCE_TOKEN_FILE", "").strip()),
+                       reader_search=bedrock_enabled(),
                        duplicate_notification=duplicate_notification,
                        book_sharers=book_sharers,
                        *args, **kwargs)

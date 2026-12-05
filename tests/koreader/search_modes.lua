@@ -3,7 +3,8 @@ package.path = "koreader/plugins/cwasync.koplugin/?.lua;" .. package.path
 
 local function noop() end
 local function identity(value) return value end
-local dialog, routed, connected, requests
+local dialog, routed, connected, requests, scheduled
+local stack = {}
 local function buttons(rows)
     local by_id = {}
     for _, row in ipairs(rows) do
@@ -37,8 +38,13 @@ package.loaded["ui/widget/textviewer"] = {new = function(_, spec) return spec en
 package.loaded["ui/widget/notification"] = {notify = noop}
 package.loaded["ui/network/manager"] = {isConnected = function() return connected end}
 package.loaded["ui/uimanager"] = {
-    show = function(_, widget) dialog = widget end,
-    close = function(_, widget) assert(dialog == widget); dialog = nil end,
+    show = function(_, widget) stack[#stack+1] = widget; dialog = widget end,
+    close = function(_, widget)
+        assert(widget == table.remove(stack))
+        dialog = stack[#stack]
+    end,
+    scheduleIn = function(_, _, task) assert(not scheduled); scheduled = task end,
+    unschedule = function(_, task) assert(task == scheduled); scheduled = nil end,
     setDirty = noop,
 }
 package.loaded["ui/trapper"] = {
@@ -106,7 +112,7 @@ assert(routed == "external city" and requests == 0)
 assistant.show(plugin)
 dialog.input = "What should I read?"
 submit()
-assert(requests == 1 and dialog.text == "What should I read?")
+assert(requests == 1 and dialog.text:find("Reading assistant\n\nWhat should I read?", 1, true))
 dialog.buttons_table[1][1].callback()
 
 assistant.show(plugin)
@@ -135,10 +141,45 @@ package.loaded.CWALibraryClient.assistantTurn = function() return nil, "timeout"
 assistant.show(plugin)
 dialog.input = "search again locally"
 submit()
-assert(dialog.mode == "library" and dialog.input == "search again locally")
+assert(dialog.text:find("Could not contact", 1, true))
 assert(routed == "local keep my draft")
+local rid, conversation, polls
+package.loaded.CWALibraryClient.assistantTurn = function(_, id, payload)
+    if not rid then
+        rid, conversation, polls = id, payload.conversation, 0
+        return {state = "busy"}
+    end
+    assert(id == rid)
+    polls = polls + 1
+    if polls == 1 then assert(payload.conversation == conversation); return {state = "working"} end
+    assert(not payload)
+    return {state = "ready", answer = "Try Tides.", sources = {}}
+end
+local function tick() local task = scheduled; scheduled = nil; task() end
+dialog.buttons_table[1][2].callback() -- retry the same turn
+local waiting = dialog
+assert(dialog.text:find("Waiting for a reply", 1, true))
+tick()
+assert(waiting == dialog and scheduled)
+tick() -- the completed answer replaces the waiting state without a tap
+assert(dialog ~= waiting and not scheduled and dialog.text:find("Try Tides.", 1, true))
+dialog.buttons_table[1][1].callback()
+assert(not scheduled)
+assistant.show(plugin)
+dialog.button_table:getButtonById("last").callback()
+assert(dialog.text:find("Try Tides.", 1, true))
+dialog.buttons_table[1][2].callback()
+dialog.buttons[1][1].callback() -- cancel a follow-up and return to the conversation
+assert(dialog.text:find("Try Tides.", 1, true))
+dialog.buttons_table[1][2].callback()
+dialog.input = "Why?"
+package.loaded.CWALibraryClient.assistantTurn = function(_, id, payload)
+    assert(id ~= rid and payload.conversation == conversation and payload.question == "Why?")
+    return {state = "ready", answer = "Because of the setting."}
+end
 submit()
-assert(routed == "local search again locally")
+assert(dialog.text:find("Because of the setting.", 1, true) and dialog.text:find("Try Tides.", 1, true))
+dialog.buttons_table[1][1].callback()
 
 plugin.settings.password = nil
 assistant.show(plugin)

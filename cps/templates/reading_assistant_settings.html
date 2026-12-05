@@ -5,27 +5,34 @@
   <p class="alert alert-warning" role="alert">{{ error }}</p>
 {% endif %}
 {% if service %}
+  {% if service.unavailable %}
+    <p class="alert alert-warning" role="alert">{{ _('Bedrock could not list the full catalog. Check the connection and grant the API key these permissions:') }} <code>{{ service.unavailable|join(', ') }}</code></p>
+  {% endif %}
   {% if saved and saved not in service.models %}
     <p class="alert alert-warning">{{ _('The saved model is no longer available. Choose and save a replacement to resume chat.') }}</p>
-  {% else %}
+  {% elif saved or service.default %}
     <p>{{ _('Active chat model') }} <strong>{{ saved or service.default }}</strong></p>
   {% endif %}
+  {% if service.models %}
   <form method="post">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <div class="form-group">
       <label for="chat-model">{{ _('Bedrock chat model') }}</label>
       <select id="chat-model" class="form-control" name="model" aria-describedby="model-help">
-        <option value="" {% if not choice or choice not in service.models %}selected{% endif %}>{{ _('Use server default') }} ({{ service.default }})</option>
+        {% if service.default %}<option value="" {% if not choice or choice not in service.models %}selected{% endif %}>{{ _('Use server default') }} ({{ service.default }})</option>{% endif %}
         {% for model in service.models %}
-          <option value="{{ model }}" {% if choice == model %}selected{% endif %}>{{ model }}</option>
+          <option value="{{ model }}" {% if choice == model %}selected{% endif %}>{{ service.labels[model] ~ ' · ' if service.labels and service.labels[model] != model else '' }}{{ model }}</option>
         {% endfor %}
       </select>
-      <p id="model-help" class="help-block">{{ _('Saving applies this model to all readers on the web and Kindle. Test connection sends a short sample to Bedrock.') }}</p>
-      {% if service.models|length == 1 %}<p class="help-block">{{ _('Add authorized model IDs to CWA_CHAT_MODELS on the NAS to enable more choices.') }}</p>{% endif %}
+      <p id="model-help" class="help-block">{% if service.region %}{{ _('Models and inference profiles in %(region)s. Saving tests tool use with a short question before applying the model to web and Kindle.', region=service.region) }}{% else %}{{ _('Saving applies this model to all readers on the web and Kindle. Test connection sends a short sample to Bedrock.') }}{% endif %}</p>
+      {% if service.restricted %}<p class="help-block">{{ _('The administrator limits this list with CWA_CHAT_MODELS.') }}</p>{% endif %}
     </div>
     <button type="submit" class="btn btn-primary" name="action" value="save">{{ _('Save model') }}</button>
     <button type="submit" class="btn btn-default" name="action" value="test">{{ _('Test connection') }}</button>
   </form>
+  {% else %}
+    <p>{{ _('No chat models are listed for this region. Check catalog permissions or set CWA_CHAT_MODEL to an authorized inference profile in the container.') }}</p>
+  {% endif %}
   {% if tested %}<p class="alert alert-success" role="status">{{ _('Bedrock responded using %(model)s.', model=tested) }}</p>{% endif %}
 {% endif %}
 {% endblock %}

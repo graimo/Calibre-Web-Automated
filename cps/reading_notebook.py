@@ -403,27 +403,29 @@ def assistant_settings():
     tested = None
     error = None
     choice = saved
-    if not notebook_semantic.bedrock_enabled():
-        error = _("Set AWS_BEARER_TOKEN_BEDROCK (your Bedrock API key), CWA_AWS_REGION and CWA_CHAT_MODEL in the CWA container environment.")
+    if not notebook_semantic.bedrock_configured():
+        error = _("Set AWS_BEARER_TOKEN_BEDROCK (your Bedrock API key) and CWA_AWS_REGION in the CWA container environment.")
     else:
         try:
             service = notebook_semantic.gateway_request("/models", {}, 4)
         except (OSError, ValueError, RequestException):
-            error = _("Could not reach model settings. Check the inference service version and service token.")
+            error = _("Could not load the model catalog. Check the inference connection and credentials in the CWA container.")
     if service and request.method == "POST":
         choice = request.form.get("model")
         action = request.form.get("action")
-        if choice not in ["", *service["models"]] or action not in ("save", "test"):
+        valid_choices = service["models"] + ([""] if service["default"] else [])
+        if choice not in valid_choices or action not in ("save", "test"):
             abort(400)
-        if action == "save":
-            notebook_semantic.save_chat_model(choice)
-            flash(_("Reading assistant model saved."), "success")
-            return redirect(url_for(".assistant_settings"), code=303)
         try:
-            reply = notebook_semantic.gateway_request("/test", {"chat_model": choice or service["default"]}, 40)
-            tested = reply["model"]
+            if action == "test" or service.get("region"):
+                reply = notebook_semantic.gateway_request("/test", {"chat_model": choice or service["default"]}, 40)
+                tested = reply["model"]
+            if action == "save":
+                notebook_semantic.save_chat_model(choice)
+                flash(_("Reading assistant model saved."), "success")
+                return redirect(url_for(".assistant_settings"), code=303)
         except (OSError, ValueError, RequestException):
-            error = _("Bedrock did not complete the test. Check that the Bedrock API key is valid, the model is authorized in the selected region and CWA can reach Bedrock.")
+            error = _("Bedrock could not answer using this model. Check the API key, model access and region, or choose a model that supports tool use.")
     return render_title_template("reading_assistant_settings.html", title=_("Reading assistant settings"),
                                  page="cwa-settings", service=service, saved=saved, choice=choice,
                                  error=error, tested=tested)
@@ -447,6 +449,8 @@ def assistant():
     question = request.form.get("query", "").strip()
     if len(question) > 500 or len(sources) > len(SOURCE_TOOLS) or any(s not in SOURCE_TOOLS for s in sources):
         abort(400)
+    if request.form.get("catalog_search") == "1":
+        return redirect(url_for("search.simple_search", query=question), code=303)
     page = render_title_template("reading_assistant.html", title=_("Reading assistant"), page="reading-assistant",
                                  book=book, sources=list(dict.fromkeys(sources)), question=question)
     return Response(page, headers={"Cache-Control": "private, no-store"}, mimetype="text/html")

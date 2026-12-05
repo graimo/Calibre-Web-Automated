@@ -128,6 +128,7 @@ def test_companion_recommends_compares_and_follows_up(library, monkeypatch):
         assert "Other reader only" not in json.dumps(packet)
         if packet["question"] == "Why the second one?":
             assert packet["history"][-1]["sources"][1]["book_id"] == 2
+            assert len(packet["history"][-1]["answer"]) == 1400
             if not packet["lookups"]:
                 return dict(tool="book", arguments={"book_id": 2})
             return dict(tool="answer", arguments={"text": "It shares the sea theme [1]."})
@@ -141,7 +142,7 @@ def test_companion_recommends_compares_and_follows_up(library, monkeypatch):
         if packet["finish"]:
             assert packet["lookups"][-1]["numbers"] == []
             assert packet["evidence"][2]["kind"] == "activity"
-            return dict(tool="answer", arguments={"text": "Ocean [1] and Tides [2]."})
+            return dict(tool="answer", arguments={"text": "Ocean [1] and Tides [2]. " + "A maritime story. " * 90})
         name, args = steps[len(packet["lookups"])]
         return dict(tool=name, arguments=args)
 
@@ -150,6 +151,7 @@ def test_companion_recommends_compares_and_follows_up(library, monkeypatch):
     assert first["state"] == "ready" and [s["title"] for s in first["sources"]] == ["Ocean", "Tides"]
     follow = turn(client, "c", {"question": "Why the second one?"})
     assert follow["sources"][0]["title"] == "Tides"
+    assert follow["previous_turns"] == [{"question": "What should I read?", "answer": first["answer"]}]
     assert client.get("/kosync/assistant/" + "c" * 32, headers=device(2)).json["state"] == "missing"
     assert (
         client.put(
@@ -497,6 +499,9 @@ def direct_bedrock(bedrock_env, monkeypatch):
     client = reader_bedrock._client(5)
     assert client.meta.endpoint_url == 'https://bedrock-runtime.eu-central-1.amazonaws.com'
     monkeypatch.setattr(reader_bedrock, '_client', lambda timeout: client)
+    monkeypatch.setattr(reader_bedrock, 'discover_models', lambda timeout, saved: {
+        **reader_bedrock.configured_models(), 'region': 'eu-central-1', 'restricted': True,
+    })
     monkeypatch.setattr(notebook_semantic.requests.Session, 'post', lambda *a, **kw: pytest.fail('Unexpected HTTP gateway call'))
     with Stubber(client) as stub:
         yield stub
@@ -528,6 +533,7 @@ def test_direct_model_for_admin_and_kindle(library, direct_bedrock):
     reply('answer', {'text': 'OK'})
     assert 'Bedrock responded using second-model' in client.post(path, headers=admin, data=dict(form, action='test')).text
     assert not notebook_semantic.selected_chat_model()
+    reply('answer', {'text': 'OK'})
     assert client.post(path, headers=admin, data=dict(form, action='save')).status_code == 303
     reply('library', {'query': 'Ocean'})
     reply('answer', {'text': 'Ocean [1].'})
@@ -552,3 +558,47 @@ def test_direct_embeddings_and_highlight_answer(app_data, direct_bedrock):
     assert notebook_semantic.gateway_request('/answer', dict(question='What theme?', excerpts=['an excerpt']), 4) == {'answer': 'A theme [1].'}
     with pytest.raises(ValueError, match='Unconfigured Bedrock chat model'):
         notebook_semantic.gateway_request('/test', {'chat_model': 'outside-allowlist'}, 4)
+
+
+def test_regional_catalog_and_profile_selection_without_env_model(app_data, bedrock_env, monkeypatch):
+    from botocore.stub import Stubber
+    from cps import reader_bedrock
+
+    monkeypatch.delenv('CWA_CHAT_MODEL')
+    monkeypatch.delenv('CWA_CHAT_MODELS')
+    catalog = reader_bedrock._client(5, 'bedrock')
+    monkeypatch.setattr(reader_bedrock, '_client', lambda timeout, service: catalog)
+    model_id = 'example.reader-v1'
+    arn = 'arn:aws:bedrock:eu-central-1::foundation-model/' + model_id
+    summary = dict(modelId=model_id, modelArn=arn, modelName='Reader One', inputModalities=['TEXT'],
+                   outputModalities=['TEXT'], inferenceTypesSupported=['ON_DEMAND'])
+    profile_id = 'eu.' + model_id
+    profile = dict(inferenceProfileId=profile_id, inferenceProfileName='Regional Reader',
+                   inferenceProfileArn='arn:aws:bedrock:eu-central-1:123456789012:inference-profile/' + profile_id,
+                   models=[{'modelArn': arn}], status='ACTIVE', type='SYSTEM_DEFINED')
+    assert not notebook_semantic.bedrock_enabled()
+    with Stubber(catalog) as stub:
+        stub.add_response('list_foundation_models', {'modelSummaries': [
+            summary, dict(summary, modelId='retired', modelLifecycle={'status': 'LEGACY'}),
+            dict(summary, modelId='image-caption', inputModalities=['IMAGE'])
+        ]}, {'byOutputModality': 'TEXT'})
+        stub.add_response('list_inference_profiles', {'inferenceProfileSummaries': [], 'nextToken': 'next'}, {})
+        stub.add_response('list_inference_profiles', {'inferenceProfileSummaries': [profile]}, {'nextToken': 'next'})
+        options = notebook_semantic.gateway_request('/models', {}, 4)
+        assert options['labels'] == {model_id: 'Reader One', profile_id: 'Regional Reader'}
+        assert not options['unavailable']
+        stub.assert_no_pending_responses()
+    notebook_semantic.save_chat_model(profile_id)
+    assert notebook_semantic.bedrock_enabled()
+    with Stubber(catalog) as stub:
+        stub.add_client_error('list_foundation_models', 'AccessDeniedException')
+        stub.add_response('list_inference_profiles', {'inferenceProfileSummaries': [profile]}, {})
+        options = notebook_semantic.gateway_request('/models', {}, 4)
+        assert options['labels'] == {profile_id: 'Regional Reader'}
+        assert options['unavailable'] == ['bedrock:ListFoundationModels']
+    with Stubber(catalog) as stub:
+        stub.add_client_error('list_foundation_models', 'AccessDeniedException')
+        stub.add_client_error('list_inference_profiles', 'AccessDeniedException')
+        options = notebook_semantic.gateway_request('/models', {}, 4)
+        assert options['models'] == [profile_id]
+        assert options['unavailable'] == ['bedrock:ListFoundationModels', 'bedrock:ListInferenceProfiles']

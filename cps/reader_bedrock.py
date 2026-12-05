@@ -33,7 +33,7 @@ def has_api_key():
     return bool(os.getenv("AWS_BEARER_TOKEN_BEDROCK", "").strip())
 
 
-def models():
+def configured_models():
     default = default_model()
     additional = os.getenv("CWA_CHAT_MODELS", "").split(",")
     return {
@@ -44,14 +44,14 @@ def models():
     }
 
 
-def _client(timeout):
+def _client(timeout, service="bedrock-runtime"):
     if not has_api_key():
         raise ValueError("Missing Bedrock API key (AWS_BEARER_TOKEN_BEDROCK)")
     session = get_session()
     # The SDK otherwise looks for IAM credentials (including instance metadata) even for bearer auth.
     session.register_component("credential_provider", CredentialResolver([]))
     return session.create_client(
-        "bedrock-runtime",
+        service,
         region_name=region(),
         config=Config(
             signature_version="bearer",
@@ -61,6 +61,47 @@ def _client(timeout):
             ignore_configured_endpoint_urls=True,
         ),
     )
+
+
+def discover_models(timeout, saved=""):
+    options = configured_models()
+    configured = options["models"]
+    restricted = bool(os.getenv("CWA_CHAT_MODELS", "").strip())
+    choices = {model: model for model in configured}
+    if saved and not restricted:
+        choices[saved] = saved
+    unavailable = []
+    with closing(_client(timeout, "bedrock")) as client:
+        text_models = set()
+        try:
+            summaries = client.list_foundation_models(byOutputModality="TEXT").get("modelSummaries", [])
+            for model in summaries:
+                if ("TEXT" not in model.get("inputModalities", [])
+                        or model.get("modelLifecycle", {}).get("status") == "LEGACY"):
+                    continue
+                model_id = model["modelId"]
+                text_models.add(model_id)
+                if "ON_DEMAND" in model.get("inferenceTypesSupported", []):
+                    choices[model_id] = model.get("modelName") or model_id
+        except (BotoCoreError, ClientError):
+            unavailable.append("bedrock:ListFoundationModels")
+            text_models = None  # Active profiles can still be listed and tested on save.
+        try:
+            for page in client.get_paginator("list_inference_profiles").paginate():
+                for profile in page.get("inferenceProfileSummaries", []):
+                    backing = {m["modelArn"].rsplit("/", 1)[-1] for m in profile.get("models", []) if m.get("modelArn")}
+                    if profile["status"] != "ACTIVE" or (text_models is not None and not backing & text_models):
+                        continue
+                    model_id = (profile["inferenceProfileArn"] if profile["type"] == "APPLICATION"
+                                else profile["inferenceProfileId"])
+                    choices[model_id] = profile["inferenceProfileName"]
+        except (BotoCoreError, ClientError):
+            unavailable.append("bedrock:ListInferenceProfiles")
+    if restricted:
+        choices = {model: choices[model] for model in configured}
+    options.update(models=sorted(choices, key=lambda m: (choices[m].casefold(), m)),
+                   labels=choices, region=region(), unavailable=unavailable, restricted=restricted)
+    return options
 
 
 # Argument names come from CWA's tool dispatcher. Only authorized lookups are offered on each turn.
@@ -167,11 +208,10 @@ def _step(client, model, packet):
 
 
 def request(operation, payload, timeout):
-    options = models()
-    if operation == "/models":
-        return options
-    model = payload.get("chat_model", options["default"])
-    if operation != "/embeddings" and model not in options["models"]:
+    model = payload.get("chat_model") or default_model()
+    if operation != "/embeddings" and (not model or (
+        os.getenv("CWA_CHAT_MODELS", "").strip() and model not in configured_models()["models"]
+    )):
         raise ValueError("Unconfigured Bedrock chat model")
     try:
         with closing(_client(timeout)) as client:

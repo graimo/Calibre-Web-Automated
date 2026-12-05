@@ -159,7 +159,7 @@ def _evidence(card):
     return {k: v for k, v in card.items() if k not in ("uuid", "import_token", "document", "key", "page")}
 
 
-def converse(tools, history):
+def converse(tools, history, include_transcript=False):
     p = tools.payload
     sources = _allowed_sources(p)
     permitted = set().union(*(SOURCE_TOOLS[source] for source in sources))
@@ -182,7 +182,10 @@ def converse(tools, history):
         history = []
     if "book_id" in p:
         editions.add((p["book_id"], p["uuid"], False))
-    history = [{k: v for k, v in turn.items() if k != "editions"} for turn in history]
+    transcript = {}
+    if include_transcript:
+        transcript["previous_turns"] = [{"question": turn["question"], "answer": turn["answer"]} for turn in history]
+    history = [dict(question=t["question"], answer=t["answer"][:1400], sources=t.get("sources", [])) for t in history]
     previous_titles = _bibliography(c for turn in history for c in turn.get("sources", []))
     packet = dict(question=p["question"], focus=focus, history=history, lookups=[])
     for step in range(6):
@@ -214,6 +217,7 @@ def converse(tools, history):
                 answer=answer,
                 editions=sorted(editions),
                 sources=[dict(number=i, **cards[i - 1]) for i in cited],
+                **transcript,
             )
         if step == 5:
             break
@@ -256,7 +260,8 @@ def _work(app, user_id, channel, rid, lease):
                 catalogue = db.CalibreDB()
                 if db.CalibreDB.session_factory is not None:
                     catalogue.init_session()
-                result = converse(reader_tools.ReaderTools(session, catalogue, user, payload), history)
+                result = converse(reader_tools.ReaderTools(session, catalogue, user, payload), history,
+                                  include_transcript=channel == "kindle")
             except Exception as exc:
                 log.warning("Reading assistant unavailable (%s)", type(exc).__name__)
                 result = {"state": "failed"}
@@ -287,7 +292,7 @@ def _history(old, payload):
         history.append(
             dict(
                 question=old.payload["question"],
-                answer=old.result["answer"][:1400],
+                answer=old.result["answer"],
                 sources=refs,
                 editions=old.result.get("editions", []),
             )

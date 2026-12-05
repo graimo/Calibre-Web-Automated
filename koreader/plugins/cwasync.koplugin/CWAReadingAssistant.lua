@@ -93,84 +93,108 @@ local function list(title, items)
     UIManager:show(view)
 end
 local function request(plugin, key, task, done, failed)
-    if not NetworkMgr:isConnected() then return end
+    local function fail(message)
+        if failed then failed(message) else notify(message) end
+    end
+    if not NetworkMgr:isConnected() then return fail(_("Reconnect to Wi-Fi to continue.")) end
     Trapper:wrap(function()
         local ok, completed, result, err, status = pcall(Trapper.dismissableRunInSubprocess, Trapper, task, {})
         if plugin.closed or account(plugin) ~= key then return end
         if ok and completed and result then done(result)
-        elseif not ok or completed then
-            notify(status == 401 and _("CWA rejected the login.") or _("Could not contact the reading assistant."))
-            if failed then failed() end
-        end
+        else fail(status == 401 and _("CWA rejected the login.") or _("Could not contact the reading assistant.")) end
     end)
 end
 
-local prompt
-local function showReply(plugin, key, config, chat, result)
-    local viewer
-    local function close() UIManager:close(viewer) end
-    local buttons = {{ { text = _("Close"), callback = close },
-        { text = _("Follow up"), callback = function() close(); prompt(plugin, key, config, chat) end } }}
-    if #(result.sources or {}) > 0 then
-        buttons[2] = {{ text = _("Sources"), callback = function()
-            close()
-            local items = {}
-            for _, card in ipairs(result.sources) do
-                local origin = ({external = "Z-Library", book = _("My library"), note = _("Highlights")})[card.kind]
-                items[#items + 1] = { text = "[" .. card.number .. "] " .. card.title, mandatory = origin,
-                    callback = function() require("CWACatalog").assistantSource(plugin, card, key) end }
-            end
-            list(_("Sources"), items)
-        end }}
-    end
-    viewer = TextViewer:new{title = chat.question or _("Reading assistant"), text = result.answer,
-        buttons_table = buttons, show_menu = false, title_multilines = true}
-    UIManager:show(viewer)
+local prompt, openChat
+local function stopPolling(plugin)
+    if plugin.reader_poll then UIManager:unschedule(plugin.reader_poll); plugin.reader_poll = nil end
 end
 
-local function fetchTurn(plugin, key, config, chat, interactive, attempt)
-    if not NetworkMgr:isConnected() then
-        if interactive then notify(_("Connect to Wi-Fi to ask your library.")) end
-        return
+openChat = function(plugin, key, config, chat, previous)
+    stopPolling(plugin)
+    local view, rid = nil, chat.rid
+    local history = previous or {}
+    local function current()
+        return view ~= nil and plugin.reader_view == view and not plugin.closed and account(plugin) == key
+            and plugin.settings.reader_chats[key] == chat and chat.rid == rid
     end
-    local rid = chat.rid
-    local function localFallback()
-        if interactive and plugin.settings.reader_chats[key] == chat and chat.rid == rid
-                and not chat.context.book_id and not chat.context.selection and chat.context.scope ~= "notes" then
-            prompt(plugin, key, config, chat, "library", chat.question)
+    local function leave()
+        if plugin.reader_view == view then
+            plugin.reader_view = nil
+            stopPolling(plugin)
         end
     end
-    request(plugin, key, function() return Client.assistantTurn(config, rid, chat.pending) end, function(result)
-        if plugin.settings.reader_chats[key] ~= chat or rid ~= chat.rid then return end
-        if result.state == "ready" then
-            chat.pending = nil; save(plugin)
-            if interactive then showReply(plugin, key, config, chat, result)
-            else notify(_("Your reading assistant has replied. Open Last answer to read it.")) end
-        elseif result.state == "working" or result.state == "busy" then
-            if result.state == "working" and chat.pending then chat.pending = nil; save(plugin) end
-            if interactive then notify(_("CWA is preparing an answer. You can keep reading.")) end
-            if attempt < 60 and not plugin.reader_poll then
+    local function close()
+        leave()
+        if view then UIManager:close(view); view = nil end
+    end
+    local poll
+    local function draw(message, result, retry)
+        local text = {_("You"), chat.question, _("Reading assistant"), message}
+        for i = #history, 1, -1 do
+            local turn = history[i]
+            text[#text+1] = _("You") .. "\n" .. turn.question .. "\n\n" .. _("Reading assistant") .. "\n" .. turn.answer
+        end
+        local buttons = {{{text = _("Close"), callback = close}}}
+        if result then
+            buttons[1][2] = {text = _("Reply"), callback = function()
+                prompt(plugin, key, config, chat, nil, nil, function() close() end, history, result.answer)
+            end}
+            if #(result.sources or {}) > 0 then
+                buttons[2] = {{text = _("Sources"), callback = function()
+                    local items = {}
+                    for _, card in ipairs(result.sources) do
+                        items[#items+1] = {text = "[" .. card.number .. "] " .. card.title,
+                            callback = function() require("CWACatalog").assistantSource(plugin, card, key) end}
+                    end
+                    list(_("Sources"), items)
+                end}}
+            end
+        elseif retry then
+            buttons[1][2] = {text = _("Retry"), callback = function() openChat(plugin, key, config, chat, history) end}
+        elseif retry == false then
+            buttons[1][2] = {text = _("New question"), callback = function()
+                close(); prompt(plugin, key, config, {conversation = freshId(), context = chat.context, title = chat.title})
+            end}
+        end
+        if plugin.reader_view then UIManager:close(plugin.reader_view) end
+        view = TextViewer:new{title = chat.title or _("Reading assistant"), text = table.concat(text, "\n\n"),
+            buttons_table = buttons, show_menu = false, close_callback = leave}
+        plugin.reader_view = view
+        UIManager:show(view)
+    end
+    poll = function(attempt)
+        if not current() then return end
+        local payload = chat.pending
+        request(plugin, key, function() return Client.assistantTurn(config, rid, payload) end, function(result)
+            if not current() then return end
+            if result.state == "ready" then
+                if chat.pending then chat.pending = nil; save(plugin) end
+                history = result.previous_turns or history
+                draw(result.answer, result)
+            elseif result.state == "working" or result.state == "busy" then
+                if result.state == "working" and chat.pending then chat.pending = nil; save(plugin) end
+                if attempt >= 180 then return draw(_("Still waiting for CWA. Retry to check this answer."), nil, true) end
                 plugin.reader_poll = function()
                     plugin.reader_poll = nil
-                    if not plugin.closed and account(plugin) == key and plugin.settings.reader_chats[key] == chat and rid == chat.rid then
-                        fetchTurn(plugin, key, config, chat, false, attempt + 1)
-                    end
+                    poll(attempt + 1)
                 end
-                UIManager:scheduleIn(4, plugin.reader_poll)
+                UIManager:scheduleIn(2, plugin.reader_poll)
+            else
+                local messages = {not_configured = _("Choose a Bedrock model in CWA’s reading assistant settings."),
+                    missing = _("This answer has expired."), unavailable_book = _("This book is no longer available."),
+                    limited = _("You have reached the hourly question limit. Try again later.")}
+                draw(messages[result.state] or _("CWA could not answer this question."), nil, false)
             end
-        else
-            local messages = { not_configured = _("Connect the inference service in CWA to use the reading assistant."),
-                missing = _("This answer has expired. Start a new question."), unavailable_book = _("This book is no longer available."),
-                limited = _("You have reached the hourly question limit. Try again later.") }
-            notify(messages[result.state] or _("CWA could not complete this question. Try again."))
-            if result.state == "not_configured" then localFallback() end
-        end
-    end, localFallback)
+        end, function(message) if current() then draw(message, nil, true) end end)
+    end
+    draw(_("Waiting for a reply…"))
+    poll(0)
 end
 
-prompt = function(plugin, key, config, chat, mode, draft)
+prompt = function(plugin, key, config, chat, mode, draft, on_submit, previous, answer)
     local dialog
-    local general = not chat.context.book_id and not chat.context.selection and chat.context.scope ~= "notes"
+    local general = not on_submit and not chat.context.book_id and not chat.context.selection and chat.context.scope ~= "notes"
     local function submit()
         local question = dialog:getInputText():match("^%s*(.-)%s*$")
         if question == "" then return end
@@ -191,26 +215,29 @@ prompt = function(plugin, key, config, chat, mode, draft)
         for k, v in pairs(chat.context) do if k ~= "scope" then payload[k] = v end end
         if chat.context.scope == "notes" then payload.sources = {"notes"} end
         UIManager:close(dialog)
-        if plugin.reader_poll then UIManager:unschedule(plugin.reader_poll); plugin.reader_poll = nil end
+        if on_submit then on_submit() end
+        local history = {}
+        for _, turn in ipairs(previous or {}) do history[#history+1] = turn end
+        if answer then history[#history+1] = {question = chat.question, answer = answer} end
         chat.question, chat.rid, chat.pending = question, freshId(), payload
         plugin.settings.reader_chats[key] = chat
         save(plugin)
-        fetchTurn(plugin, key, config, chat, true, 0)
+        openChat(plugin, key, config, chat, history)
     end
     local buttons = {{
         {text = _("Cancel"), callback = function() UIManager:close(dialog) end},
-        {id = "submit", text = _("Search"), is_enter_default = true, callback = submit},
+        {id = "submit", text = general and _("Search") or _("Send"), is_enter_default = true, callback = submit},
     }}
     local last = plugin.settings.reader_chats[key]
     if general and last then
-        buttons[2] = {{id = "last", text = _("Last answer"), callback = function()
+        buttons[2] = {{id = "last", text = _("Resume conversation"), callback = function()
             dialog:updateModes()
             if dialog.disconnecting or not NetworkMgr:isConnected() then return end
-            UIManager:close(dialog); fetchTurn(plugin, key, config, last, true, 0)
+            UIManager:close(dialog); openChat(plugin, key, config, last)
         end}}
     end
-    dialog = SearchDialog:new{title = general and _("Search") or _("Ask AI"), description = chat.title,
-        input = draft, input_hint = _("Title or question"), mode = mode or "auto", general_search = general,
+    dialog = SearchDialog:new{title = general and _("Search") or _("Reading assistant"), description = chat.title,
+        input = draft, input_hint = general and _("Title or question") or _("Your message"), mode = mode or "auto", general_search = general,
         has_ai = key ~= nil, has_catalog = require("CWACatalog").isConfigured(plugin), buttons = buttons}
     UIManager:show(dialog); dialog:onShowKeyboard()
 end
@@ -246,8 +273,8 @@ function Assistant.show(plugin, book, selection, scope)
         end}
     end
     if last then
-        items[#items+1] = {text = _("Last answer") .. " · " .. last.question,
-            callback = function() fetchTurn(plugin, key, config, last, true, 0) end}
+        items[#items+1] = {text = _("Resume conversation") .. " · " .. last.question,
+            callback = function() openChat(plugin, key, config, last) end}
     end
     list(_("Reading assistant"), items)
 end
@@ -272,7 +299,8 @@ function Assistant.install(plugin)
 end
 
 function Assistant.close(plugin)
-    if plugin.reader_poll then UIManager:unschedule(plugin.reader_poll); plugin.reader_poll = nil end
+    stopPolling(plugin)
+    if plugin.reader_view then UIManager:close(plugin.reader_view); plugin.reader_view = nil end
     local highlight = plugin.ui.highlight
     if highlight and highlight.removeFromHighlightDialog then highlight:removeFromHighlightDialog("90_cwa_reading_assistant") end
 end

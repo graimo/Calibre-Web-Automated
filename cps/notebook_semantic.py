@@ -34,10 +34,12 @@ def _token_file():
     return os.getenv("CWA_INFERENCE_TOKEN_FILE", "").strip()
 
 
+def bedrock_configured():
+    return bool(_token_file() or (reader_bedrock.has_api_key() and reader_bedrock.region()))
+
+
 def bedrock_enabled():
-    return bool(_token_file() or (
-        reader_bedrock.has_api_key() and reader_bedrock.region() and reader_bedrock.default_model()
-    ))
+    return bool(bedrock_configured() and (_token_file() or reader_bedrock.default_model() or selected_chat_model()))
 
 
 def selected_chat_model():
@@ -57,12 +59,15 @@ def gateway_request(operation, payload, timeout):
     # Only CWA's saved administrative preference may change the chat model.
     if operation in ("/reader/step", "/answer"):
         model = selected_chat_model()
+        payload = {key: value for key, value in payload.items() if key != "chat_model"}
         if model:
             payload = dict(payload, chat_model=model)
     token_file = _token_file()
     if not token_file:
-        if not bedrock_enabled():
+        if not bedrock_configured():
             raise ValueError("Bedrock is not configured")
+        if operation == "/models":
+            return reader_bedrock.discover_models(timeout, selected_chat_model())
         return reader_bedrock.request(operation, payload, timeout)
     token = Path(token_file).read_text().strip()
     if len(token) < 32 or not token.isascii() or any(c.isspace() for c in token):
