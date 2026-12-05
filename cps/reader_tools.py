@@ -7,7 +7,7 @@ import unicodedata
 
 from sqlalchemy import case, func, or_
 
-from . import config, db, library_feed, logger, notebook_semantic, reader_epub, reader_epub_index, reading_activity, ub, zlibrary_catalog
+from . import config, db, library_feed, logger, notebook_semantic, reader_epub, reader_epub_index, reader_recommendations, reading_activity, ub, zlibrary_catalog
 from .constants import ZLIBRARY_PENDING_IDENTIFIER
 
 log = logger.create()
@@ -197,28 +197,23 @@ class ReaderTools:
             raise reader_epub.Unavailable("EPUB is unavailable")
         return book, reader_epub.local_path(config.config_calibre_dir, book.path, data.name)
 
-    def sections(self):
+    def sections(self, locations=False):
         book, path = self._epub()
         stamp = reader_epub.edition_stamp(path)
-        result = reader_epub.read(path)
+        result = reader_epub.read(path, locations=locations)
+        from .progress_syncing.checksums.koreader import calculate_koreader_partial_md5
+        checksum = calculate_koreader_partial_md5(path) if locations else None
         if reader_epub.edition_stamp(path) != stamp:
             raise reader_epub.Unavailable("Edition changed")
-        return stamp, result
+        return stamp, result, checksum
 
     def passages(self, query="", book_id=None):
         if self.payload.get("selection"):
             return [dict(kind="selection", title="Selected passage", text=self.payload["selection"])]
-        through = self.payload.get("through")
-        if not through:
-            if self.payload.get("book_id") or not book_id:
-                return []  # The book details view has no consent to read passages.
-            read = self.session.query(ub.ReadBook.read_status).filter_by(user_id=self.user.id, book_id=book_id).scalar()
-            if read != ub.ReadBook.STATUS_FINISHED:
-                return []
-        book, path = self._epub(book_id)
-        stamp = reader_epub.edition_stamp(path)
-        if through and stamp != self.payload["edition"]:
+        authorized = self._passage_edition(book_id)
+        if not authorized:
             return []
+        book, path, stamp, through = authorized
         # The final section of a finished title is available in a general library discussion.
         passages = reader_epub_index.search(path, book.uuid, stamp, through, query) if query else None
         if passages is None:
@@ -226,7 +221,33 @@ class ReaderTools:
             passages = reader_epub.read(path, boundary, words(query))
         if reader_epub.edition_stamp(path) != stamp:
             return []
-        return [dict(kind="passage", book_id=book.id, uuid=book.uuid, title=book.title, **p) for p in passages]
+        return [dict(kind="passage", book_id=book.id, uuid=book.uuid, title=book.title, edition=stamp, **p) for p in passages]
+
+    def _passage_edition(self, book_id):
+        through = self.payload.get("through")
+        if not through:
+            if self.payload.get("book_id") or not book_id:
+                return None  # The book details view has no consent to read passages.
+            read = self.session.query(ub.ReadBook.read_status).filter_by(user_id=self.user.id, book_id=book_id).scalar()
+            if read != ub.ReadBook.STATUS_FINISHED:
+                return None
+        book, path = self._epub(book_id)
+        stamp = reader_epub.edition_stamp(path)
+        if through and stamp != self.payload["edition"]:
+            return None
+        return book, path, stamp, through
+
+    def expand_passage(self, anchor, direction):
+        authorized = self._passage_edition(anchor['book_id'])
+        if not authorized or self.payload.get('selection'):
+            return []
+        book, path, stamp, through = authorized
+        if book.uuid != anchor['uuid'] or stamp != anchor['edition'] or (through and anchor['section'] > through):
+            return []
+        passage = reader_epub.expand(path, anchor['section'], anchor, direction)
+        if not passage or reader_epub.edition_stamp(path) != stamp:
+            return []
+        return [dict(kind='passage', book_id=book.id, uuid=book.uuid, title=book.title, edition=stamp, **passage)]
 
     def notes(self, query="", limit=5, mode="hybrid", title="", author="", chapter="", favorite=None,
               start_date="", end_date=""):
@@ -313,7 +334,7 @@ class ReaderTools:
             )
         ]
 
-    def external(self, query, language="", format="epub", *, limit=5):
+    def external(self, query, language="", format="epub", *, limit=20):
         language, fmt = language.lower(), format.lower()
         if fmt not in zlibrary_catalog.SEARCH_FORMATS:
             raise ValueError("Unknown catalog format")
@@ -326,6 +347,19 @@ class ReaderTools:
             formats=(fmt,),
             import_user=None if blocked else self.user.id,
         )
+        books = result["books"]
+        # A popular work can have many pages in English before its first translated edition.
+        if result.get("more") and not language:
+            preferred = reader_recommendations.preferred_language(self.user)
+            if zlibrary_catalog.LANGUAGE_KEY.fullmatch(preferred) and not any(
+                    (b.get("language") or "").casefold() == preferred for b in books):
+                try:
+                    translated = zlibrary_catalog.search(query, languages=(preferred,), formats=(fmt,),
+                                                         import_user=None if blocked else self.user.id)
+                except zlibrary_catalog.CatalogError:
+                    pass  # The unfiltered page already succeeded.
+                else:
+                    books = [b for b in translated["books"] if b not in books] + books
         return [
             dict(
                 kind="external", import_block=blocked, description=(b.get("description") or "")[:1000],
@@ -335,5 +369,5 @@ class ReaderTools:
                     if k in b
                 },
             )
-            for b in result["books"][:limit]
+            for b in books[:limit]
         ]

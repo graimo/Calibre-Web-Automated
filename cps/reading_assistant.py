@@ -2,6 +2,7 @@
 """CWA authorizes and executes every lookup proposed by the stateless model."""
 
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 import json
 import re
 import os
@@ -28,12 +29,13 @@ TOOLS = {
     "similar": {"book_id"},
     "book": {"book_id"},
     "passages": {"query", "book_id"},
+    "expand_passage": {"reference", "direction"},
     "notes": {"query", "limit", "mode", "title", "author", "chapter", "favorite", "start_date", "end_date"},
     "activity": {"period"},
     "search_zlibrary": {"query", "format", "language"},
 }
 SOURCE_TOOLS = {
-    "library": {"library", "book", "similar", "passages", "activity"},
+    "library": {"library", "book", "similar", "passages", "expand_passage", "activity"},
     "notes": {"notes"},
     "external": {"search_zlibrary"},
 }
@@ -67,6 +69,7 @@ def valid_payload(p):
             "sources",
             "book_id",
             "uuid",
+            "book_only",
             "through",
             "edition",
             "selection",
@@ -83,6 +86,8 @@ def valid_payload(p):
                 and all(isinstance(s, str) and s in SOURCE_TOOLS for s in p["sources"])
                 and len(set(p["sources"])) == len(p["sources"]))
         )
+        and ("book_only" not in p or (p["book_only"] is True and "through" in p and p.get("sources") == ["library"]
+                                      and "selection" not in p))
         and ("selection" not in p or _text(p["selection"], 2000))
         and ("selection_chapter" not in p or ("selection" in p and _text(p["selection_chapter"], 160)))
         and (
@@ -127,7 +132,7 @@ def _catalog_query(payload, query, bibliography):
     return term.strip()
 
 
-def _invoke(tools, name, args, allowed, bibliography, lookups, local_first):
+def _invoke(tools, name, args, allowed, bibliography, lookups, local_first, anchors):
     if (
         not isinstance(name, str)
         or name not in allowed
@@ -156,6 +161,12 @@ def _invoke(tools, name, args, allowed, bibliography, lookups, local_first):
         "unread",
     ):
         raise ValueError("Invalid filter")
+    if name == "expand_passage":
+        ref, direction = args.get("reference"), args.get("direction", "around")
+        if ref not in anchors or direction not in ("around", "before", "after"):
+            raise ValueError("Unknown passage reference or direction")
+        hits = tools.expand_passage(anchors[ref], direction)
+        return hits, dict(tool=name, status="found" if hits else "boundary_or_unavailable")
     if name == "query_data":
         if not _text(args.get("sql"), 4000):
             raise ValueError("Missing query")
@@ -185,8 +196,17 @@ def _invoke(tools, name, args, allowed, bibliography, lookups, local_first):
     return getattr(tools, name)(**args), lookup
 
 
+def _remember_passage(card, anchors):
+    locator = {k: card[k] for k in ("book_id", "uuid", "edition", "section", "offset", "chunk") if k in card}
+    if "offset" in locator:
+        locator["end"] = locator["offset"] + len(card["text"])
+    ref = sha256(json.dumps(locator, sort_keys=True).encode()).hexdigest()[:16]
+    anchors[ref] = dict(locator, title=card["title"], chapter=card["chapter"], preview=card["text"][:100])
+    card["passage_ref"] = ref
+
+
 def _evidence(card):
-    return {k: v for k, v in card.items() if k not in ("uuid", "import_token", "import_block", "document", "key", "page", "description")}
+    return {k: v for k, v in card.items() if k not in ("uuid", "import_token", "import_block", "document", "key", "page", "description", "offset", "chunk", "edition")}
 
 
 def converse(tools, history, trace, renew, include_transcript=False):
@@ -201,7 +221,10 @@ def converse(tools, history, trace, renew, include_transcript=False):
     local_first = not catalog_requested and "library" in sources and "external" in sources and "external" not in p
     focus = {"sources": sorted(sources), "library_first": local_first, "catalog_requested": catalog_requested}
     tables = reader_query.tables_for(sources, p)
-    if tables:
+    if p.get("book_only"):
+        permitted = {"passages", "expand_passage"}
+        focus["book_only"] = True
+    elif tables:
         permitted.add("query_data")
         focus["query_tables"] = {t: reader_query.SCHEMA[t] for t in sorted(tables)}
     cards = []
@@ -230,15 +253,19 @@ def converse(tools, history, trace, renew, include_transcript=False):
         tools.query_catalog_scopes.update(scopes)
     if "book_id" in p:
         editions.add((p["book_id"], p["uuid"], False))
+    anchors = {ref: anchor for turn in history for ref, anchor in turn.get("anchors", {}).items()} if "library" in sources else {}
+    if anchors:
+        focus["recent_passages"] = [dict(reference=ref, title=a["title"], chapter=a["chapter"], preview=a["preview"])
+                                    for ref, a in anchors.items()]
     transcript = {}
     if include_transcript:
         transcript["previous_turns"] = [dict(question=t["question"], answer=t["answer"], sources=t.get("sources", []),
-                                             catalog_results=t.get("catalog_results", []))
+                                             catalog_results=t.get("catalog_results", []), catalog_groups=t.get("catalog_groups", []))
                                         for t in history]
-    # The reader can reopen full sources. The model only needs bibliographic references from earlier turns.
+    # Preserve compact source references so a follow-up can reopen the same passage.
     previous_titles = [book for turn in history for book in turn.get("suggested_books", [])]
     history = [dict(question=t["question"], answer=t["answer"][:1400], sources=[
-        {k: c[k] for k in ("number", "kind", "title", "chapter", "authors", "author", "book_id") if k in c}
+        {k: c[k] for k in ("number", "kind", "title", "chapter", "authors", "author", "book_id", "passage_ref") if k in c}
         for c in t.get("sources", [])]) for t in history]
     previous_titles += _bibliography(c for turn in history for c in turn.get("sources", []))
     packet = dict(question=p["question"], focus=focus, history=history, lookups=[])
@@ -246,6 +273,7 @@ def converse(tools, history, trace, renew, include_transcript=False):
     if resolve_suggestions:
         focus["resolve_suggestions"] = True
     # A recommendation made on the final step still gets one synthesis with the verified editions.
+    extra_editions = []
     for step in range(7):
         trace.update(stage="model", step=step + 1, tool="-")
         allowed = permitted.copy()
@@ -264,7 +292,7 @@ def converse(tools, history, trace, renew, include_transcript=False):
         if name == "external":  # Earlier inference gateways use this name.
             name = "search_zlibrary"
         trace["tool"] = name if isinstance(name, str) and (name == "answer" or name in TOOLS) else "unknown"
-        if name == "answer" and isinstance(args, dict) and _text(args.get("text"), 5000):
+        if name == "answer" and isinstance(args, dict) and _text(args.get("text"), 12000):
             if len(tools.query_catalog_scopes) > 1:
                 return {"state": "unavailable_book"}
             answer = args["text"].strip()
@@ -277,7 +305,7 @@ def converse(tools, history, trace, renew, include_transcript=False):
                                                          private_context=bool(history or cards or packet["lookups"]))
                 if books:
                     focus["recommendation_results"] = reader_recommendations.resolve(
-                        tools, books, cards, check_library="library" in sources, trace_ref=trace["ref"])
+                        tools, books, cards, check_library="library" in sources, trace_ref=trace["ref"], extra_editions=extra_editions)
                     continue
             if (catalog_requested and not cards and "recommendation_results" not in focus and packet["lookups"]
                     and all(item.get("problem") for item in packet["lookups"])):
@@ -296,14 +324,25 @@ def converse(tools, history, trace, renew, include_transcript=False):
             if "recommendation_results" in focus:
                 edition_numbers = dict.fromkeys(i for item in focus["recommendation_results"]
                                                 for i in item["numbers"] if cards[i - 1]["kind"] == "external")
+            catalog = [dict(number=i, **cards[i - 1]) for i in edition_numbers]
+            included = {card["number"] for card in catalog}
+            for extra in extra_editions:
+                if extra not in cards:
+                    cards.append(extra)
+                number = cards.index(extra) + 1
+                if number not in included:
+                    catalog.append(dict(number=number, **extra))
+                    included.add(number)
+            groups = reader_recommendations.group_editions(tools.user, catalog, focus.get("recommendation_results", []))
             return dict(
                 state="ready",
+                anchors={c["passage_ref"]: anchors[c["passage_ref"]] for c in cards if c.get("passage_ref")},
                 answer=answer,
                 suggested_books=[dict(title=b["title"], author=b["author"]) for b in focus.get("recommendation_results", [])],
                 editions=sorted(editions),
                 catalog_scope=next(iter(tools.query_catalog_scopes), None),
                 sources=[dict(number=i, **cards[i - 1]) for i in cited],
-                catalog_results=[dict(number=i, **cards[i - 1]) for i in edition_numbers],
+                catalog_results=catalog, catalog_groups=groups,
                 **transcript,
             )
         if packet["finish"]:
@@ -312,10 +351,12 @@ def converse(tools, history, trace, renew, include_transcript=False):
         started = monotonic()
         try:
             hits, result = _invoke(
-                tools, name, args, allowed, previous_titles + _bibliography(cards), packet["lookups"], local_first
+                tools, name, args, allowed, previous_titles + _bibliography(cards), packet["lookups"], local_first, anchors
             )
             indexes = []
             for card in hits:
+                if card.get("kind") == "passage" and card.get("edition"):
+                    _remember_passage(card, anchors)
                 if card not in cards and len(cards) < 24:
                     cards.append(card)
                 if card in cards:
@@ -405,7 +446,7 @@ def _work(app, user_id, channel, rid, lease):
 
 
 def _history(old, payload):
-    boundary = ("conversation", "book_id", "uuid", "through", "edition", "selection", "selection_chapter")
+    boundary = ("book_only", "conversation", "book_id", "uuid", "through", "edition", "selection", "selection_chapter")
     if not old or any(old.payload.get(k) != payload.get(k) for k in boundary):
         return []
     if (payload.get("book_id") or payload.get("selection")) and _notes_in_book(old.payload) and not _notes_in_book(payload):
@@ -418,6 +459,8 @@ def _history(old, payload):
                 answer=old.result["answer"],
                 sources=old.result.get("sources", []),
                 catalog_results=old.result.get("catalog_results", []),
+                anchors=old.result.get("anchors", {}),
+                catalog_groups=old.result.get("catalog_groups", []),
                 suggested_books=old.result.get("suggested_books", []),
                 editions=old.result.get("editions", []),
                 catalog_scope=old.result.get("catalog_scope"),
@@ -444,6 +487,7 @@ def response(user, channel, rid):
             abort(400)
     state = lookup(user.id, channel, rid, payload)
     state.pop("suggested_books", None)
+    state.pop("anchors", None)
     editions = state.pop("editions", [])
     scope = state.pop("catalog_scope", None)
     if editions or scope:
@@ -466,6 +510,7 @@ def response(user, channel, rid):
         state["previous_turns"] = [dict(question=t["question"], answer=t["answer"]) for t in state["previous_turns"]]
     if not rich:
         state.pop("catalog_results", None)
+        state.pop("catalog_groups", None)
     if channel == "connector":
         for card in state.get("sources", []):
             card.pop("import_token", None)

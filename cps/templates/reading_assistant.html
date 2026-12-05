@@ -3,6 +3,7 @@
 {% block body %}
 <section class="reading-assistant" id="reading-assistant" data-turn="{{ url_for('reading_notebook.assistant_turn', rid='RID') }}"
   data-account="{{ current_user.id }}" data-sources="{{ sources|join(',') }}" data-book="{{ book.id if book else '' }}" data-uuid="{{ book.uuid if book else '' }}"
+  data-catalog="{{ url_for('zlibrary_catalog.browse') }}" data-more-editions="{{ _('Search all results for this title') }}"
   data-selection-key="{{ selection_key }}" data-selection-chapter="{{ selection_chapter }}"
   data-discuss="{{ _('Discuss this book') }}" data-book-chat="{{ url_for('reading_notebook.assistant') }}" data-limit="{{ _('You have reached the hourly question limit. Try again later.') }}" data-source="{{ url_for('reading_notebook.assistant_source', book_id=0) }}" data-import="{{ url_for('zlibrary_catalog.import_from_browser') }}"
   data-activity="{{ url_for('reading_notebook.activity') }}" data-thinking="{{ _('Consulting your library…') }}"

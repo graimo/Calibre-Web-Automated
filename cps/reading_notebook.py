@@ -522,10 +522,10 @@ def assistant_sections(user, book_id, uuid=None):
     payload = dict(book_id=book_id, uuid=uuid or request.args.get('uuid', ''))
     tools = reader_tools.ReaderTools(ub.session, calibre_db, user, payload)
     try:
-        edition, sections = tools.sections()
+        edition, sections, checksum = tools.sections(locations=request.args.get("locations") == "1")
     except (OSError, reader_epub.Unavailable):
         abort(404)
-    response = jsonify(version=1, uuid=payload['uuid'], edition=edition, sections=sections)
+    response = jsonify(version=1, uuid=payload['uuid'], edition=edition, sections=sections, checksum=checksum)
     response.headers["Cache-Control"] = "private, no-store"
     return response
 

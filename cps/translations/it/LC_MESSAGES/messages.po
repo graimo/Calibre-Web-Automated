@@ -7878,3 +7878,24 @@ msgstr "Z-Library ha limitato il numero di ricerche. Riprova più tardi."
 
 msgid "Z-Library did not return a usable response this time. Try again later."
 msgstr "Non sono riuscito a verificare le edizioni su Z-Library. Riprova tra poco."
+
+msgid "EPUB vector indexing"
+msgstr "Indicizzazione vettoriale degli EPUB"
+
+msgid "%(n)s passages indexed in this book"
+msgstr "%(n)s passaggi indicizzati in questo libro"
+
+msgid "%(n)s unreadable EPUBs"
+msgstr "EPUB illeggibili: %(n)s"
+
+msgid "Search all results for this title"
+msgstr "Cerca tutti i risultati per questo titolo"
+
+msgid "Paused"
+msgstr "In pausa"
+
+msgid "Indexing paused. CWA will retry automatically."
+msgstr "Indicizzazione in pausa. CWA riproverà automaticamente."
+
+msgid "System"
+msgstr "Sistema"

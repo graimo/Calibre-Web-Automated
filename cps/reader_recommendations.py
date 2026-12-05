@@ -3,7 +3,9 @@
 import re
 import unicodedata
 
-from . import notebook_semantic, zlibrary_catalog
+from babel import Locale
+
+from . import isoLanguages, notebook_semantic, zlibrary_catalog
 
 MAX_BOOKS = 3
 CATALOG_PROBLEMS = {
@@ -82,7 +84,34 @@ def shortlist(question, proposed, bibliography, private_context):
     return _candidates(args.get('recommendations')) if reply.get('tool') == 'answer' and isinstance(args, dict) else []
 
 
-def resolve(tools, books, cards, check_library, trace_ref):
+def preferred_language(user):
+    code = (user.default_language or 'all').lower()
+    if code == 'all':
+        code = re.split('[-_]', user.locale or 'en')[0].lower()
+    english = Locale('en')
+    return (english.languages.get(code) or isoLanguages.get_language_names(english).get(code) or code).casefold()
+
+
+def _edition_rank(user, card):
+    language = (card.get('language') or '').casefold()
+    if len(language) in (2, 3):
+        english = Locale('en')
+        language = (english.languages.get(language) or isoLanguages.get_language_names(english).get(language) or language).casefold()
+    return (not card.get('import_token'), language != preferred_language(user),
+            (card.get('format') or '').lower() not in zlibrary_catalog.DEFAULT_FORMATS)
+
+
+def group_editions(user, catalog, works):
+    groups = {}
+    for card in catalog:
+        work = next((w for w in works if _matches(w, card)), card)
+        key = (_key(work['title']), _key(work.get('author') or ''))
+        groups.setdefault(key, (work['title'], []))[1].append(card)
+    return [dict(title=title, numbers=[c['number'] for c in sorted(choices, key=lambda c: _edition_rank(user, c))])
+            for title, choices in groups.values()]
+
+
+def resolve(tools, books, cards, check_library, trace_ref, extra_editions):
     """Keep one or two verified editions per work and distinguish misses from service failures."""
     results = []
     service_problem = None
@@ -105,7 +134,8 @@ def resolve(tools, books, cards, check_library, trace_ref):
                     if error.code in CATALOG_PROBLEMS:
                         service_problem = problem
             outcome = 'Matching Z-Library editions.' if hits else problem or 'No matching EPUB edition found.'
-            hits.sort(key=lambda c: not c.get('import_token'))
+            hits.sort(key=lambda c: _edition_rank(tools.user, c))
+            extra_editions.extend(hits[2:])
         numbers = []
         for card in hits[:2]:
             if card not in cards:

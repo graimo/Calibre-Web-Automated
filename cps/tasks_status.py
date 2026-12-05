@@ -4,6 +4,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # See CONTRIBUTORS for full list of authors.
 
+from datetime import datetime
+
 from markupsafe import escape
 
 from flask import Blueprint, jsonify
@@ -77,6 +79,26 @@ def render_task_status(tasklist):
 
             rendered_tasklist.append(ret)
 
+    if current_user.role_admin():
+        from .reader_epub_index import status
+        scan = status()
+        if scan.get('started') and scan['state'] != 'unconfigured':
+            active = scan['state'] == 'scanning'
+            done = scan['ready'] + scan['errors']
+            total = scan.get('total', 0)
+            label = _('EPUB vector indexing')
+            if active and scan.get('title'):
+                label += ' · ' + escape(scan['title'])
+            message = _('%(n)s passages indexed in this book', n=scan['passages']) if active else ''
+            if scan['state'] == 'retry':
+                message = _('Indexing paused. CWA will retry automatically.')
+            elif scan['errors']:
+                message = _('%(n)s unreadable EPUBs', n=scan['errors'])
+            state = {'scanning': _('Started'), 'retry': _('Paused'), 'stopped': _('Ended')}.get(scan['state'], _('Finished'))
+            rendered_tasklist.append(dict(taskMessage=label, status=state, progress=f'{done} / {total}',
+                runtime=format_runtime((scan.get('ended') or datetime.now()) - scan['started']),
+                starttime=format_datetime(scan['started'], format="yyyy-MM-dd HH:mm"), error=message,
+                user=_('System'), is_cancellable=False))
     return rendered_tasklist
 
 

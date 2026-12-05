@@ -38,7 +38,7 @@ function SearchDialog:updateModes(requested)
             updateButton(button, available[choice.id])
         end
     else
-        updateButton(self.button_table:getButtonById("submit"), available.auto)
+        updateButton(self.button_table:getButtonById("submit"), available.auto and not self.no_boundary)
     end
     updateButton(self.button_table:getButtonById("last"), available.auto)
     if changed and self.dimen then UIManager:setDirty(self, "ui", self.dimen) end
@@ -143,7 +143,8 @@ openChat = function(plugin, key, config, chat, previous)
             UIManager:show(TextViewer:new{title = card.title, text = ChatPage.describe(card), show_menu = false})
         end
         local function showTurn(question, content, buttons, historical, on_close)
-            local html, cards, editions = ChatPage.render(question, content, chat.context)
+            local choices = {}
+            local html, cards, editions = ChatPage.render(question, content, chat.context, choices)
             local function source(card)
                 if not plugin.closed and account(plugin) == key then openSource(card, historical) end
             end
@@ -157,22 +158,52 @@ openChat = function(plugin, key, config, chat, previous)
                     list(_("Sources"), items)
                 end}
             end
-            if #editions > 0 then
-                buttons[#buttons+1] = {{text = _("Editions on Z-Library") .. " (" .. #editions .. ")", callback = function()
-                    local items = {}
-                    for _, card in ipairs(editions) do
+            local groups = content.catalog_groups or {}
+            if #groups == 0 then
+                groups = {}
+                for _, card in ipairs(editions) do groups[#groups+1] = {title=card.title, numbers={card.number}} end
+            end
+            local page, tapped
+            local function pick(index)
+                local group, items = groups[index], {}
+                if not group then return end
+                for _, number in ipairs(group.numbers) do
+                    local card = cards[number]
+                    if card then
                         local label = {card.title}
-                        for _, field in ipairs({"author", "language", "year", "format"}) do
-                            if type(card[field]) == "string" and card[field] ~= "" then label[#label+1] = card[field] end
+                        for _, field in ipairs({"author", "language", "format", "year", "publisher", "size", "isbn"}) do
+                            if card[field] and card[field] ~= "" then label[#label+1] = tostring(card[field]) end
                         end
-                        items[#items+1] = {text = table.concat(label, " · "), callback = function() source(card) end}
+                        local selected = (choices[index] or group.numbers[1]) == number
+                        items[#items+1] = {text = (selected and "✓ " or "") .. table.concat(label, " · "), callback = function()
+                            choices[index] = number
+                            page.text = ChatPage.render(question, content, chat.context, choices)
+                            page:reinit()
+                            page.box_widget.html_link_tapped_callback = tapped
+                            source(card)
+                        end}
+                    end
+                end
+                items[#items+1] = {text = _("Search all results for this title"), callback = function()
+                    require("CWACatalog").searchZLibrary(plugin, group.title)
+                end}
+                list(group.title, items)
+            end
+            if #groups > 0 then
+                buttons[#buttons+1] = {{text = _("Editions on Z-Library"), callback = function()
+                    if #groups == 1 then return pick(1) end
+                    local items = {}
+                    for i, group in ipairs(groups) do
+                        items[i] = {text=group.title, callback=function() pick(i) end}
                     end
                     list(_("Editions on Z-Library"), items)
                 end}}
             end
-            local page = TextViewer:new{title = chat.title or _("Reading assistant"), text = html, text_format = "html",
+            page = TextViewer:new{title = chat.title or _("Reading assistant"), text = html, text_format = "html",
                 buttons_table = buttons, show_menu = false, close_callback = on_close}
-            page.box_widget.html_link_tapped_callback = function(link)
+            tapped = function(link)
+                local group = tonumber((link.uri or ""):match("^cwa%-editions:(%d+)$"))
+                if group then return pick(group) end
                 if link.uri == "cwa-quote:selection" and chat.context.selection then
                     return UIManager:show(TextViewer:new{title = chat.context.selection_chapter or _("Selected passage"),
                         text = chat.context.selection, show_menu = false})
@@ -180,6 +211,7 @@ openChat = function(plugin, key, config, chat, previous)
                 local number = tonumber((link.uri or ""):match("^cwa%-source:(%d+)$"))
                 if cards[number] then source(cards[number]) end
             end
+            page.box_widget.html_link_tapped_callback = tapped
             return page
         end
         local buttons = {{{text = _("Close"), callback = close}}}
@@ -205,7 +237,7 @@ openChat = function(plugin, key, config, chat, previous)
             buttons[1][2] = {text = _("Retry"), callback = function() openChat(plugin, key, config, chat, history) end}
         elseif retry == false then
             buttons[1][2] = {text = _("New question"), callback = function()
-                close(); prompt(plugin, key, config, {conversation = freshId(), context = chat.context, title = chat.title})
+                close(); prompt(plugin, key, config, {conversation = freshId(), context = chat.context, title = chat.title, book_scope = chat.book_scope})
             end}
         end
         if plugin.reader_view then UIManager:close(plugin.reader_view) end
@@ -248,6 +280,8 @@ end
 prompt = function(plugin, key, config, chat, mode, draft, on_submit, previous, answer)
     local dialog
     local general = not on_submit and not chat.context.book_id and not chat.context.selection and chat.context.scope ~= "notes"
+    local book_scope = chat.book_scope
+    local whole = book_scope and book_scope.whole or false
     local function submit()
         local question = dialog:getInputText():match("^%s*(.-)%s*$")
         if question == "" then return end
@@ -264,6 +298,15 @@ prompt = function(plugin, key, config, chat, mode, draft, on_submit, previous, a
         end
         if not key or key ~= account(plugin) or dialog.disconnecting or not NetworkMgr:isConnected() then return end
         if #question:gsub("[\128-\191]", "") > 500 then return notify(_("Use up to 500 characters.")) end
+        if book_scope then
+            local boundary = whole and book_scope.last or book_scope.current
+            if not boundary then return notify(_("The current section could not be verified.")) end
+            if chat.rid and chat.context.through ~= boundary.index then
+                chat.conversation, previous, answer = freshId(), {}, nil
+            end
+            book_scope.whole = whole
+            chat.context.through = boundary.index
+        end
         local payload = {conversation = chat.conversation, question = question}
         for k, v in pairs(chat.context) do if k ~= "scope" then payload[k] = v end end
         if chat.context.scope == "notes" then payload.sources = {"notes"} end
@@ -271,7 +314,7 @@ prompt = function(plugin, key, config, chat, mode, draft, on_submit, previous, a
         if on_submit then on_submit() end
         local history = {}
         for _, turn in ipairs(previous or {}) do history[#history+1] = turn end
-        if answer then history[#history+1] = {question = chat.question, answer = answer.answer, blocks = answer.blocks, sources = answer.sources, catalog_results = answer.catalog_results} end
+        if answer then history[#history+1] = {question = chat.question, answer = answer.answer, blocks = answer.blocks, sources = answer.sources, catalog_results = answer.catalog_results, catalog_groups = answer.catalog_groups} end
         chat.question, chat.rid, chat.pending = question, freshId(), payload
         plugin.settings.reader_chats[key] = chat
         save(plugin)
@@ -290,12 +333,33 @@ prompt = function(plugin, key, config, chat, mode, draft, on_submit, previous, a
         end}}
     end
     local description = chat.title
+    if book_scope then
+        local function choose(all)
+            whole = all
+            dialog.no_boundary = not all and not book_scope.current
+            dialog:updateModes()
+            for index, id in ipairs({"current", "whole"}) do
+                local button = dialog.button_table:getButtonById(id)
+                local active = (index == 2) == all
+                local label = index == 2 and _("Whole book") or _("Through current section")
+                button:setText((active and "✓ " or "") .. label, button.width)
+            end
+            UIManager:setDirty(dialog, "ui", dialog.dimen)
+        end
+        buttons[#buttons+1] = {
+            {id="current", text=(not whole and book_scope.current and "✓ " or "") .. _("Through current section"), enabled=book_scope.current ~= nil,
+                callback=function() choose(false) end},
+            {id="whole", text=(whole and "✓ " or "") .. _("Whole book"), callback=function() choose(true) end},
+        }
+        description = chat.title .. " · " .. (book_scope.current and book_scope.current.title or _("The current section could not be verified."))
+    end
     if chat.context.selection then
         local excerpt, more = ChatPage.excerpt(chat.context.selection, 100)
         description = table.concat({chat.context.selection_chapter or description or _("Selected passage"),
             "“" .. excerpt .. (more and "…" or "") .. "”"}, "\n")
     end
     dialog = SearchDialog:new{title = general and _("Search") or _("Reading assistant"), description = description,
+        no_boundary = book_scope and not whole and not book_scope.current,
         input = draft, input_hint = general and _("Title or question") or _("Your message"), mode = mode or "auto", general_search = general,
         has_ai = key ~= nil, has_catalog = require("CWACatalog").isConfigured(plugin), buttons = buttons}
     UIManager:show(dialog); dialog:onShowKeyboard()
@@ -338,7 +402,33 @@ function Assistant.show(plugin, book, selection, scope, chapter)
     list(_("Reading assistant"), items)
 end
 
+function Assistant.fromReader(plugin)
+    local book = require("CWACatalog").activeBook(plugin)
+    if not book then return notify(_("This book is not linked to your CWA library.")) end
+    local key, config = account(plugin)
+    if not key then return notify(_("Set your HTTPS CWA server and login first.")) end
+    local ui, path = plugin.ui, plugin.ui.document.file
+    request(plugin, key, function() return Client.assistantSections(config, book, true) end, function(result)
+        if not ui.document or ui.document.file ~= path or result.uuid ~= book.uuid then return end
+        local sections = result.sections or {}
+        if #sections == 0 then return notify(_("No EPUB sections available.")) end
+        local hashed, checksum = pcall(require("util").partialMD5, path)
+        local ok, current = pcall(require("CWAReaderContext").current, ui, result, hashed and checksum)
+        current = ok and current or nil
+        plugin.settings.reader_chats = plugin.settings.reader_chats or {}
+        local last = plugin.settings.reader_chats[key]
+        if current and last and last.book_scope and not last.book_scope.whole and last.context.uuid == book.uuid
+            and last.context.edition == result.edition and last.context.through == current.index then
+            return openChat(plugin, key, config, last)
+        end
+        prompt(plugin, key, config, {conversation=freshId(), title=book.title,
+            context={book_only=true, sources={"library"}, book_id=book.id, uuid=book.uuid, edition=result.edition},
+            book_scope={current=current, last=sections[#sections]}})
+    end)
+end
+
 function Assistant.install(plugin)
+    require("CWAReaderContext").install(plugin, Assistant.fromReader)
     local highlight = plugin.ui.highlight
     if not highlight or not highlight.addToHighlightDialog then return end
     highlight:addToHighlightDialog("03_cwa_reading_assistant", function(reader)
@@ -364,6 +454,7 @@ function Assistant.install(plugin)
 end
 
 function Assistant.close(plugin)
+    if plugin.ui.menu then plugin.ui.menu._cwa_open_chat = nil end
     stopPolling(plugin)
     if plugin.reader_view then UIManager:close(plugin.reader_view); plugin.reader_view = nil end
     local highlight = plugin.ui.highlight

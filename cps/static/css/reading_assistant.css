@@ -94,3 +94,10 @@ body.blur #reading-assistant {
 .reader-edition form { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-top: 8px; }
 .reader-edition :is(button,a) { color: var(--accent); background: var(--wash); border: 0; border-radius: 4px; padding: 8px 12px; min-height: 44px; }
 .reader-edition [role=status] { color: var(--muted); }
+
+.reader-edition-picker { margin: 4px 0 8px; }
+.reader-edition-picker summary { cursor: pointer; width: fit-content; padding: 8px 0; color: var(--accent); }
+.reader-edition-picker label { display: flex; gap: .65em; align-items: baseline; padding: 8px 0; font-weight: normal; cursor: pointer; overflow-wrap: anywhere; }
+.reader-edition-picker input { flex: none; accent-color: var(--accent); }
+.reader-edition-picker a { display: inline-block; margin-bottom: 8px; }
+.reader-source-detail blockquote { white-space: pre-line; }

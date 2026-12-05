@@ -3,6 +3,7 @@
 
 from collections import OrderedDict
 from contextlib import closing, ExitStack
+from datetime import datetime
 from hashlib import sha256
 from heapq import heappush, heapreplace
 from itertools import groupby, islice
@@ -134,6 +135,7 @@ def _build(source, stamp, dest, provider, keep_running):
                     disk.executemany('INSERT INTO passages VALUES (?,?,?)',
                                      ((next_seq+i, title, body) for i, (_, title, body) in enumerate(batch)))
                 next_seq += len(batch)
+                _progress["passages"] = next_seq
         with disk:
             disk.execute('DELETE FROM book_info')
             disk.execute('INSERT INTO book_info VALUES (?)', (len(reader_epub.read(source)),))
@@ -148,12 +150,13 @@ def _build(source, stamp, dest, provider, keep_running):
 def _catalog_pages(root):
     # Release the metadata.db read transaction before processing a batch of books.
     with closing(sqlite3.connect((root / 'metadata.db').as_uri() + '?mode=ro', uri=True)) as db:
+        eligible = """FROM data d JOIN books b ON b.id=d.book WHERE upper(d.format)='EPUB' AND NOT EXISTS
+                      (SELECT 1 FROM identifiers i WHERE i.book=b.id AND i.type COLLATE NOCASE=?)"""
+        _progress['total'], = db.execute('SELECT count(*) ' + eligible, (ZLIBRARY_PENDING_IDENTIFIER,)).fetchone()
         after = 0
         while True:
-            rows = db.execute('''SELECT d.id, b.uuid, b.path, d.name FROM data d JOIN books b ON b.id=d.book
-                WHERE d.id>? AND upper(d.format)='EPUB' AND NOT EXISTS
-                (SELECT 1 FROM identifiers i WHERE i.book=b.id AND i.type COLLATE NOCASE=?) ORDER BY d.id LIMIT 32''',
-                              (after, ZLIBRARY_PENDING_IDENTIFIER)).fetchall()
+            rows = db.execute('SELECT d.id,b.uuid,b.path,d.name,b.title ' + eligible +
+                              ' AND d.id>? ORDER BY d.id LIMIT 32', (ZLIBRARY_PENDING_IDENTIFIER, after)).fetchall()
             if not rows:
                 return
             yield from rows
@@ -161,7 +164,7 @@ def _catalog_pages(root):
 
 
 def _scan_library(root, provider, folder):
-    _progress.update(state='scanning', ready=0, errors=0)
+    _progress.update(state='scanning', ready=0, errors=0, total=0, title='', passages=0, started=datetime.now(), ended=None)
     live = set()
     retry = set()
 
@@ -170,10 +173,12 @@ def _scan_library(root, provider, folder):
                 and config.config_calibre_dir and Path(config.config_calibre_dir).resolve() == root)
 
     failures = 0
-    for format_id, uuid, directory, name in _catalog_pages(root):
+    for format_id, uuid, directory, name, title in _catalog_pages(root):
         if not active():
+            _progress.update(state="stopped")
             return
         try:
+            _progress.update(title=title, passages=0)
             path = reader_epub.local_path(root, directory, name)
             stamp = reader_epub.edition_stamp(path)
             dest = _index_path(path, uuid, stamp, provider)
@@ -197,16 +202,19 @@ def _scan_library(root, provider, folder):
             if failures >= 3:
                 _progress.update(state='retry')
                 return
-    if active():
-        for f in folder.iterdir():
-            if (f.suffix in ('.part', '.sqlite') and len(f.stem) == 64
-                    and f.stem not in live and f.stem[:32] not in retry):
-                f.unlink(missing_ok=True)
+    if not active():
+        _progress.update(state='stopped')
+        return
+    for f in folder.iterdir():
+        if (f.suffix in ('.part', '.sqlite') and len(f.stem) == 64
+                and f.stem not in live and f.stem[:32] not in retry):
+            f.unlink(missing_ok=True)
 
 
 def _scan():
     try:
         if not settings()[0]:
+            _progress.update(state="idle", started=None)
             return
         provider = notebook_semantic.configuration()
         if not provider or not config.config_calibre_dir:
@@ -227,6 +235,7 @@ def _scan():
         _progress.update(state='retry')
         log.warning('EPUB index paused (%s)', type(exc).__name__)
     finally:
+        _progress.update(ended=datetime.now(), title='')
         if _progress['state'] == 'scanning':
             _progress.update(state='idle')
         _worker.release()
@@ -274,7 +283,8 @@ def search(path, uuid, stamp, through, query):
             found = []
             for _, seq, section in sorted(best, reverse=True):
                 title, body = disk.execute('SELECT title,body FROM passages WHERE seq=?', (seq,)).fetchone()
-                found.append(dict(section=section, chapter=title, text=body))
+                first, = disk.execute('SELECT min(first) FROM blocks WHERE section=?', (section,)).fetchone()
+                found.append(dict(section=section, chapter=title, text=body, chunk=seq-first))
             return found
     except (OSError, ValueError, sqlite3.Error, RequestException):
         log.warning('EPUB vector search unavailable; using local passages')

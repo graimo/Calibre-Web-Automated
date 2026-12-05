@@ -35,6 +35,29 @@ def scan():
     index._scan()
 
 
+def test_index_appears_in_task_queue_while_it_is_embedding(backend, monkeypatch):
+    from types import SimpleNamespace
+    from cps import tasks_status, usermanagement
+    client, state, _, _ = backend
+    user = state.get(ub.User, 1)
+    user.role |= constants.ROLE_ADMIN
+    state.commit()
+    client.application.register_blueprint(tasks_status.tasks)
+    monkeypatch.setattr(usermanagement, 'config', SimpleNamespace(config_allow_reverse_proxy_header_login=False))
+    monkeypatch.setattr(tasks_status.WorkerThread, 'get_instance', lambda: SimpleNamespace(tasks=[]))
+    embed = notebook_semantic._embed
+    def inspect_task(*args, **kwargs):
+        visible, = client.get('/ajax/emailstat', headers={'X-Test-User':'1'}).json
+        assert visible['progress'] == '0 / 1' and 'Ocean' in visible['taskMessage'] and visible['status'] == 'Started'
+        assert client.get('/ajax/emailstat', headers={'X-Test-User':'2'}).json == []
+        return embed(*args, **kwargs)
+    monkeypatch.setattr(notebook_semantic, '_embed', inspect_task)
+    index.save(True, 0)
+    scan()
+    done, = client.get('/ajax/emailstat', headers={'X-Test-User':'1'}).json
+    assert done['status'] == 'Finished' and done['progress'] == '1 / 1'
+
+
 def test_admin_cache_limit_and_persistent_index_used_by_kindle(backend, monkeypatch):
     client, state, epub, calls = backend
     user = state.get(ub.User, 1)

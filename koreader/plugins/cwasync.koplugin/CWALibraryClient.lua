@@ -139,9 +139,10 @@ function Client.assistantTurn(config, rid, payload)
     return requestJson(config, "/kosync/assistant/" .. rid .. "?format=rich", 1024 * 1024, payload and Json.encode(payload), 10)
 end
 
-function Client.assistantSections(config, book)
+function Client.assistantSections(config, book, locations)
     if config.server:sub(1, 8) ~= "https://" then return nil, "HTTPS required" end
-    return requestJson(config, "/kosync/assistant/book/" .. book.id .. "/sections?uuid=" .. url.escape(book.uuid), 1024 * 1024)
+    return requestJson(config, "/kosync/assistant/book/" .. book.id .. "/sections?uuid=" .. url.escape(book.uuid)
+        .. (locations and "&locations=1" or ""), 1024 * 1024)
 end
 
 function Client.sharedHighlights(config, hash, after, change)

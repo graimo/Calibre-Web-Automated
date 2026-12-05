@@ -140,36 +140,70 @@
         }
         return references;
     }
-    function catalogEditions(parent, editions) {
+    function catalogEditions(parent, editions, groups, turnId) {
         if (!editions.length) return;
-        const group = element(parent, 'section'); group.className = 'reader-editions';
-        element(group, 'h3', d.editions + ' (' + editions.length + ')');
-        for (const book of editions) {
-            const tile = element(group, 'div'); tile.className = 'reader-edition';
-            element(tile, 'h4', book.title);
-            if (book.author) element(tile, 'p', book.author);
-            const facts = [book.format, book.language, book.year, book.publisher, book.size, book.isbn];
-            if (facts.some(Boolean)) element(tile, 'small', facts.filter(Boolean).join(' · '));
-            if (book.description) {
-                const detail = element(tile, 'details');
-                element(detail, 'summary', d.description);
-                element(detail, 'p', book.description);
+        const shelf = element(parent, 'section'); shelf.className = 'reader-editions';
+        element(shelf, 'h3', d.editions);
+        const byNumber = new Map(editions.map(book => [book.number, book]));
+        const works = groups && groups.length ? groups : editions.map(b => ({title:b.title, numbers:[b.number]}));
+        for (const [index, work] of works.entries()) {
+            const books = work.numbers.map(n => byNumber.get(n)).filter(Boolean);
+            if (!books.length) continue;
+            const tile = element(shelf, 'section'); tile.className = 'reader-edition';
+            element(tile, 'h4', work.title);
+            const picker = element(tile, 'details'); picker.className = 'reader-edition-picker';
+            const toggle = element(picker, 'summary');
+            const views = [], radios = [];
+            const name = turnId + '-edition-' + index;
+            const select = (book, remember) => {
+                toggle.textContent = ['Z-Library', book.language, book.format].filter(Boolean).join(' · ') + ' (' + books.length + ')';
+                for (let n = 0; n < books.length; n++) {
+                    radios[n].checked = books[n] === book;
+                    views[n].hidden = books[n] !== book;
+                }
+                if (remember) {
+                    chat.editions = Object.assign(chat.editions || {}, {[name]:book.number}); save();
+                    picker.open = false; toggle.focus();
+                }
+            };
+            for (const book of books) {
+                const choice = element(picker, 'label');
+                const radio = element(choice, 'input'); radio.type = 'radio'; radio.name = name;
+                radios.push(radio);
+                element(choice, 'span', [book.title, book.author, book.language, book.format, book.year, book.publisher, book.size, book.isbn].filter(Boolean).join(' · '));
+                radio.addEventListener('change', () => select(book, true));
+                const view = element(tile, 'div'); views.push(view);
+                editionDetails(view, book, work.title);
             }
-            if (!book.import_token) {
-                const reason = ({upload_forbidden:d.uploadBlock, epub_upload_disabled:d.epubBlock})[book.import_block];
-                element(tile, 'p', reason || (book.format && book.format.toLowerCase() !== 'epub' ? d.formatBlock : d.missingEdition));
-                continue;
-            }
-            const action = element(tile, 'form'); action.className = 'zlc-import';
-            action.method = 'post'; action.action = d.import;
-            Object.assign(action.dataset, {starting:d.starting, failure:d.importError, open:d.open});
-            for (const [name, value] of Object.entries({csrf_token:token, token:book.import_token, start:'1', q:book.title})) {
-                const field = element(action, 'input'); field.type = 'hidden'; field.name = name; field.value = value;
-            }
-            const button = element(action, 'button', d.add);
-            button.setAttribute('aria-label', d.add + ' · ' + book.title);
-            element(action, 'span').setAttribute('role', 'status');
+            if (d.catalog) link(picker, d.moreEditions, d.catalog + '?q=' + encodeURIComponent(work.title));
+            const saved = chat.editions && chat.editions[name];
+            select(books.find(b => b.number === saved) || books[0], false);
         }
+    }
+    function editionDetails(tile, book, title) {
+        if (book.title !== title) element(tile, 'strong', book.title);
+        if (book.author) element(tile, 'p', book.author);
+        const facts = [book.format, book.language, book.year, book.publisher, book.size, book.isbn];
+        if (facts.some(Boolean)) element(tile, 'small', facts.filter(Boolean).join(' · '));
+        if (book.description) {
+            const detail = element(tile, 'details');
+            element(detail, 'summary', d.description);
+            element(detail, 'p', book.description);
+        }
+        if (!book.import_token) {
+            const reason = ({upload_forbidden:d.uploadBlock, epub_upload_disabled:d.epubBlock})[book.import_block];
+            element(tile, 'p', reason || (book.format && book.format.toLowerCase() !== 'epub' ? d.formatBlock : d.missingEdition));
+            return;
+        }
+        const action = element(tile, 'form'); action.className = 'zlc-import';
+        action.method = 'post'; action.action = d.import;
+        Object.assign(action.dataset, {starting:d.starting, failure:d.importError, open:d.open});
+        for (const [name, value] of Object.entries({csrf_token:token, token:book.import_token, start:'1', q:book.title})) {
+            const field = element(action, 'input'); field.type = 'hidden'; field.name = name; field.value = value;
+        }
+        const button = element(action, 'button', d.add);
+        button.setAttribute('aria-label', d.add + ' · ' + book.title);
+        element(action, 'span').setAttribute('role', 'status');
     }
     function message(article, role, label) {
         const box = element(article, 'div'); box.className = 'reader-message reader-message-' + role;
@@ -182,7 +216,7 @@
         const answer = message(article, 'answer', turns.dataset.assistant);
         if (data) {
             const body = element(answer, 'div'); body.className = 'reader-body';
-            catalogEditions(answer, data.catalog_results || (data.sources || []).filter(s => s.kind === 'external'));
+            catalogEditions(answer, data.catalog_results || (data.sources || []).filter(s => s.kind === 'external'), data.catalog_groups, turnId);
             const references = sourceCards(answer, data.sources || [], turnId);
             richText(body, data.blocks && data.blocks.length ? data.blocks : plainReply(data.answer), references);
         }

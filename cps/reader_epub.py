@@ -2,7 +2,7 @@
 """Bounded, read-only extraction from the spine of a local EPUB selected by the reader."""
 
 from hashlib import sha256
-from itertools import groupby
+from itertools import groupby, islice
 from pathlib import Path
 from posixpath import dirname, join, normpath
 from urllib.parse import unquote, urlsplit
@@ -47,7 +47,7 @@ def _xml(archive, name, budget):
     return etree.fromstring(archive.read(info), parser=parser)
 
 
-def _spine(archive, budget):
+def _spine(archive, budget, locations=None):
     root = _xml(archive, "META-INF/container.xml", budget)
     path = _member("", root.xpath('string(//*[local-name()="rootfile"]/@full-path)'))
     package = _xml(archive, path, budget)
@@ -83,15 +83,22 @@ def _spine(archive, budget):
                 except Unavailable:
                     continue
     sections = []
-    for ref in package.xpath('//*[local-name()="spine"]/*[local-name()="itemref"]'):
+    refs = package.xpath('//*[local-name()="spine"]/*[local-name()="itemref"]')
+    fragment = -1
+    for spine, ref in enumerate(refs, 1):
         item = items.get(ref.get("idref"))
-        if item is None or item.get("media-type") not in ("application/xhtml+xml", "text/html"):
+        if item is None:
+            continue
+        fragment += 1  # CREngine numbers resolved spine entries, including non-XHTML items.
+        if item.get("media-type") not in ("application/xhtml+xml", "text/html"):
             continue
         member = _member(path, item.get("href", ""))
         entries = list(labels.get(member, {"": Path(member).stem}).items())
         for index, (start, title) in enumerate(entries):
             stop = entries[index + 1][0] if index + 1 < len(entries) else None
             sections.append((member, title, start, stop))
+            if locations is not None:
+                locations.append(dict(spine=spine, idref=item.get("id"), fragment=fragment))
     return sections
 
 
@@ -120,39 +127,52 @@ def _text_positions(node):
     return pieces, positions
 
 
-def read(path, through=None, terms=()):
+def read(path, through=None, terms=(), *, locations=False):
     """`through` is a one-based section that the reader explicitly marked as completed."""
     try:
         if path.stat().st_size > 128 * 1024 * 1024:
             raise Unavailable("EPUB exceeds reading limit")
         with ZipFile(path) as archive:
             budget = [16 * 1024 * 1024]
-            sections = _spine(archive, budget)
+            positions = [] if locations else None
+            sections = _spine(archive, budget, positions)
             if len(sections) > 1500:
                 raise Unavailable("Too many EPUB sections")
             if through is None:
-                return [dict(index=i, title=title) for i, (_, title, _, _) in enumerate(sections, 1)]
+                return [dict(index=i, title=title, **(positions[i-1] if locations else {}))
+                        for i, (member, title, start, _) in enumerate(sections, 1)]
             if not 1 <= through <= len(sections):
                 raise Unavailable("Unknown EPUB section")
             matches = []
             for i, title, section_text in _section_texts(archive, budget, sections[:through]):
-                for paragraph in section_text.splitlines():
-                    text = " ".join(paragraph.split())[:1400]
+                offset = 0
+                for paragraph in _paragraphs(section_text):
+                    text = paragraph[:1400]
                     if text:
                         score = sum(word in text.casefold() for word in terms)
-                        matches.append((score, i, title, text))
+                        matches.append((score, i, title, text, offset))
+                    offset += len(paragraph) + 1
                 matches.sort(key=lambda row: (row[0], row[1]), reverse=True)
                 del matches[5:]
-            return [dict(section=i, chapter=title, text=text) for _, i, title, text in matches]
+            return [dict(section=i, chapter=title, text=text, offset=offset) for _, i, title, text, offset in matches]
     except (OSError, BadZipFile, KeyError, RuntimeError, etree.XMLSyntaxError, ValueError) as exc:
         raise Unavailable("EPUB sections unavailable") from exc
 
 
-def _section_texts(archive, budget, sections):
+def _paragraphs(text):
+    return filter(None, (" ".join(line.split()) for line in text.splitlines()))
+
+
+def _section_texts(archive, budget, sections, only=None):
     numbered = enumerate(sections, 1)
     for filename, group in groupby(numbered, key=lambda pair: pair[1][0]):
+        group = list(group)
+        if only is not None and not group[0][0] <= only <= group[-1][0]:
+            continue
         pieces, positions = _text_positions(_xml(archive, filename, budget))
         for offset, (i, (_, title, start, stop)) in enumerate(group):
+            if only is not None and i != only:
+                continue
             begin = positions.get(start, -1)
             end = positions.get(stop, -1) if stop is not None else len(pieces)
             if begin < 0 or end < begin:
@@ -173,18 +193,67 @@ def passages_for_index(path):
                 raise Unavailable("Invalid EPUB spine")
             for section, title, text in _section_texts(archive, budget, sections):
                 text = " ".join(text.split())
-                start = 0
-                while start < len(text):
-                    end = min(start + 2200, len(text))
-                    if end < len(text):
-                        space = text.rfind(" ", start + 1400, end + 1)
-                        if space >= 0:
-                            end = space
+                for start, end in _chunks(text):
                     yield section, title, text[start:end]
-                    if end == len(text):
-                        break
-                    # Keep sentence context across neighboring chunks without crossing a section.
-                    overlap = text.find(" ", end - 320, end)
-                    start = overlap + 1 if overlap >= 0 else end
     except (OSError, BadZipFile, KeyError, RuntimeError, etree.XMLSyntaxError, ValueError) as exc:
         raise Unavailable("EPUB cannot be indexed") from exc
+
+
+def _chunks(text):
+    start = 0
+    while start < len(text):
+        end = min(start + 2200, len(text))
+        if end < len(text):
+            space = text.rfind(" ", start + 1400, end + 1)
+            if space >= 0:
+                end = space
+        yield start, end
+        if end == len(text):
+            break
+        # Keep sentence context across neighboring chunks without crossing a section.
+        overlap = text.find(" ", end - 320, end)
+        start = overlap + 1 if overlap >= 0 else end
+
+
+def expand(path, section, anchor, direction):
+    """Read a contiguous window in the same section without running a new search."""
+    try:
+        if path.stat().st_size > 128 * 1024 * 1024:
+            raise Unavailable("EPUB exceeds reading limit")
+        with ZipFile(path) as archive:
+            budget = [16 * 1024 * 1024]
+            sections = _spine(archive, budget)
+            if not 1 <= section <= len(sections) <= 1500:
+                raise Unavailable("Unknown section")
+            _, chapter, raw = next(_section_texts(archive, budget, sections, only=section))
+        text = "\n".join(_paragraphs(raw))
+        if 'chunk' in anchor:
+            span = next(islice(_chunks(text.replace('\n', ' ')), anchor['chunk'], None), None)
+            if not span:
+                raise Unavailable("Unknown passage")
+            start, end = span
+        else:
+            start, end = anchor['offset'], anchor['end']
+        if not 0 <= start < end <= len(text):
+            raise Unavailable("Unknown passage")
+        if direction == 'before':
+            start, end = max(0, start - 4500), start
+        elif direction == 'after':
+            start, end = end, min(len(text), end + 4500)
+        else:
+            start, end = max(0, start - 1600), min(len(text), end + 1600)
+            if end - start > 8000:
+                raise Unavailable("Use before or after to continue this passage")
+        if start == end:
+            return None
+        # Keep complete words at the edges, including when continuing in either direction.
+        while start > 0 and not text[start-1].isspace() and not text[start].isspace():
+            start -= 1
+        while end < len(text) and not text[end].isspace() and not text[end-1].isspace():
+            end += 1
+        if end - start > 8400:
+            raise Unavailable("Passage exceeds reading limit")
+        return dict(section=section, chapter=chapter, text=text[start:end], offset=start,
+                    has_before=start > 0, has_after=end < len(text))
+    except (OSError, BadZipFile, KeyError, RuntimeError, etree.XMLSyntaxError, ValueError) as exc:
+        raise Unavailable("Cannot reopen this passage") from exc

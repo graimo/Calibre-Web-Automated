@@ -541,10 +541,63 @@ def test_epub_chapters_sharing_one_file_do_not_leak_later_text(tmp_path):
     write("two")
     assert reader_epub.read(path) == [{"index": 1, "title": "Arrival"}, {"index": 2, "title": "Departure"}]
     assert [r["text"] for r in reader_epub.read(path, 1)] == ["A new ship."]
+    assert reader_epub.expand(path, 1, {"offset": 0, "end": 3}, "around")["text"] == "A new ship."
     assert reader_epub.read(path, 2, ["secret"])[0]["text"] == "Secret ending."
     write("missing")
     with pytest.raises(reader_epub.Unavailable):
         reader_epub.read(path, 1)
+
+
+def test_book_chat_reopens_the_cited_passage_on_followup(library, monkeypatch):
+    from cps import reader_epub
+    client, _, path = library
+    with ZipFile(path) as source:
+        members = {f: source.read(f) for f in source.namelist()}
+    with ZipFile(path, 'w') as source:
+        members['one.xhtml'] = '<html><body><p>The boat leaves.</p><p>A storm arrives.</p><p>It passes.</p></body></html>'
+        for name, data in members.items():
+            source.writestr(name, data)
+    locations = client.get('/kosync/assistant/book/1/sections?uuid=edition-1&locations=1', headers=device(1)).json
+    assert len(locations['checksum']) == 32 and [s['fragment'] for s in locations['sections']] == [0, 1]
+    scope = dict(book_id=1, uuid='edition-1', book_only=True, sources=['library'], through=1, edition=locations['edition'])
+
+    def infer(_, packet, timeout):
+        assert sorted(packet['focus']['tools']) == ['expand_passage', 'passages']
+        assert 'Secret ending' not in json.dumps(packet)
+        if not packet['lookups']:
+            if packet['question'] == 'Find the storm':
+                return dict(tool='passages', arguments={'query':'storm'})
+            reference = packet['history'][-1]['sources'][0]['passage_ref']
+            return dict(tool='expand_passage', arguments={'reference':reference, 'direction':'around'})
+        hit = next(c for c in packet['evidence'] if c['kind'] == 'passage')
+        return dict(tool='answer', arguments={'text':f"See [{hit['number']}]."})
+
+    monkeypatch.setattr(notebook_semantic, 'gateway_request', infer)
+    assert turn(client, 'c', dict(scope, question='Find the storm'))['sources'][0]['text'] == 'A storm arrives.'
+    expanded = turn(client, 'd', dict(scope, question='Show the whole passage'))['sources'][0]
+    assert expanded['text'] == "The boat leaves.\nA storm arrives.\nIt passes."
+    assert reader_epub.expand(path, 1, dict(chunk=0), 'around')['text'] == expanded['text']
+    assert reader_epub.expand(path, 1, dict(offset=0, end=len(expanded['text'])), 'after') is None
+
+
+def test_catalog_groups_preselect_reader_language_and_keep_other_editions(library, monkeypatch):
+    from cps import reader_recommendations, zlibrary_catalog
+    _, state, _ = library
+    user = state.get(ub.User, 1)
+    user.locale, user.default_language = 'en', 'ita'
+    rows = [dict(title='A novel', author='Writer', language=lang, format=fmt, number=n, import_token=token)
+            for n, lang, fmt, token in [(1, 'English', 'EPUB', 'a'), (2, 'Italian', 'PDF', None),
+                                        (3, 'Italian', 'EPUB', 'b')]]
+    assert reader_recommendations.group_editions(user, rows, []) == [dict(title='A novel', numbers=[3, 1, 2])]
+    calls = []
+    def search(_query, **opts):
+        calls.append(opts['languages'])
+        return {'books':[rows[2]] if opts['languages'] else [rows[0]], 'more':not opts['languages']}
+    monkeypatch.setattr(zlibrary_catalog, 'search', search)
+    monkeypatch.setattr(zlibrary_catalog, 'import_block_reason', lambda _: None)
+    tools = reader_tools.ReaderTools(state, calibre_db, user, {})
+    assert [r['import_token'] for r in tools.external('A novel')] == ['b', 'a']
+    assert calls == [(), ('italian',)]
 
 
 def test_cached_answers_and_followups_respect_revocation(library, monkeypatch):

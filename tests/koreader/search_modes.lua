@@ -10,7 +10,7 @@ local function buttons(rows)
     for _, row in ipairs(rows) do
         for _, button in ipairs(row) do
             if button.id then by_id[button.id] = button end
-            button.enabled = true
+            button.enabled = button.enabled ~= false
             button.enableDisable = function(self, enabled) self.enabled = enabled end
             button.setText = function(self, text) self.text = text end
         end
@@ -34,7 +34,11 @@ InputDialog.onShowKeyboard = noop
 package.loaded["ui/widget/inputdialog"] = InputDialog
 package.loaded["ui/widget/buttontable"] = {new = function(_, spec) return buttons(spec.buttons) end}
 package.loaded["ui/widget/menu"] = {new = function(_, spec) return spec end}
-package.loaded["ui/widget/textviewer"] = {new = function(_, spec) spec.box_widget = {}; return spec end}
+package.loaded["ui/widget/textviewer"] = {new = function(_, spec)
+    spec.reinit = function(self) self.box_widget = {} end
+    spec:reinit()
+    return spec
+end}
 package.loaded["ui/widget/notification"] = {notify = noop}
 package.loaded["ui/network/manager"] = {isConnected = function() return connected end}
 package.loaded["ui/uimanager"] = {
@@ -45,6 +49,7 @@ package.loaded["ui/uimanager"] = {
     end,
     scheduleIn = function(_, _, task) assert(not scheduled); scheduled = task end,
     unschedule = function(_, task) assert(task == scheduled); scheduled = nil end,
+    nextTick = function(_, task) task() end,
     setDirty = noop,
 }
 package.loaded["ui/trapper"] = {
@@ -225,16 +230,58 @@ makeAction(reader).callback()
 assert(dialog.description:find("Il mare", 1, true) and dialog.description:find("Capitolo I", 1, true))
 package.loaded.CWALibraryClient.assistantTurn = function(_, _, payload)
     assert(payload.book_id == 7 and payload.uuid == "seven" and payload.selection == "Il mare" and payload.selection_chapter == "Capitolo I")
-    return {state = "ready", answer = "Due edizioni", sources = {}, catalog_results = {
+    return {state = "ready", answer = "Due edizioni", sources = {}, catalog_groups={{title="Un romanzo", numbers={2, 1}}}, catalog_results = {
         {kind = "external", number = 1, title = "Prima", format = "EPUB", language = "IT", import_token = "first"},
         {kind = "external", number = 2, title = "Seconda", format = "EPUB", language = "EN", import_token = "second"}}}
 end
 dialog.input = "Quale edizione?"; submit()
 assert(dialog.text:find("Il mare", 1, true) and dialog.text:find("Download into CWA", 1, true))
 dialog.box_widget.html_link_tapped_callback({uri = "cwa-source:2"}); assert(routed == "Seconda")
-dialog.buttons_table[#dialog.buttons_table][1].callback(); dialog:onMenuSelect(dialog.item_table[1]); assert(routed == "Prima")
+dialog.buttons_table[#dialog.buttons_table][1].callback()
+assert(dialog.item_table[1].text:find("✓ Seconda", 1, true))
+dialog:onMenuSelect(dialog.item_table[2]); assert(routed == "Prima")
+assert(dialog.text:find('href="cwa-source:1"', 1, true) and not dialog.text:find('href="cwa-source:2"', 1, true))
 dialog.box_widget.html_link_tapped_callback({uri = "cwa-quote:selection"}); assert(dialog.text == "Il mare")
 package.loaded["ui/uimanager"]:close(dialog); dialog.buttons_table[1][1].callback()
+
+local hook, closed, through, conversation_id
+package.loaded["infra/sui_menu_hooks"] = {TARGET={READER="reader"}, ORDER={TAB_LAYOUT=10},
+    register=function(value) hook=value end, refresh=function(menu, target) hook.prepare(menu, target) end}
+plugin.ui.menu = {tab_item_table={}, onCloseReaderMenu=function() closed=true end}
+plugin.ui.document = {file="fixture.epub", getXPointer=function() return "current" end,
+    getNextVisibleWordEnd=function() return "next" end, getHTMLFromXPointers=function(_, xp, _, flags, root)
+        assert(xp == "current" and flags == 0x8000 and root)
+        return "", {}, "0\t2\t33\tbody\n9\t3\t449\tDocFragment\t[id=_doc_fragment_1]\n"
+    end}
+local sections = {{index=1, fragment=0, title="Chapter"}, {index=2, fragment=1, title="Chapter"},
+    {index=3, fragment=2, title="Ending"}}
+package.loaded.util = {partialMD5=function() return "matching" end}
+package.loaded.CWALibraryClient.assistantSections = function(_, book, locations)
+    assert(book.id == 7 and locations)
+    return {uuid="seven", edition="same-edition", checksum="matching", sections=sections}
+end
+package.loaded.CWALibraryClient.assistantTurn = function(_, _, payload)
+    assert(payload.book_only and payload.sources[1] == "library" and #payload.sources == 1)
+    assert(payload.through == through and payload.edition == "same-edition" and payload.book_id == 7)
+    if conversation_id then assert(conversation_id ~= payload.conversation) end
+    conversation_id = payload.conversation
+    return {state="ready", answer="A reply.", sources={}}
+end
+assistant.install(plugin); assistant.install(plugin)
+assert(#plugin.ui.menu.tab_item_table == 1)
+plugin.ui.menu.tab_item_table[1].callback()
+assert(closed and not dialog.source_bar and dialog.button_table:getButtonById("current").text == "✓ Through current section")
+through = 2; dialog.input = "Who is speaking?"; submit()
+dialog.buttons_table[1][2].callback(); dialog.input = "Who was it?"
+dialog.button_table:getButtonById("whole").callback()
+assert(dialog.input == "Who was it?" and dialog.button_table:getButtonById("whole").text == "✓ Whole book")
+through = 3; submit(); dialog.buttons_table[1][1].callback()
+package.loaded.util.partialMD5 = function() return "another edition" end
+assistant.fromReader(plugin)
+assert(not dialog.button_table:getButtonById("current").enabled and not dialog.button_table:getButtonById("submit").enabled)
+dialog.button_table:getButtonById("whole").callback()
+assert(dialog.button_table:getButtonById("submit").enabled)
+dialog.buttons[1][1].callback()
 
 plugin.settings.password = nil
 assistant.show(plugin)
