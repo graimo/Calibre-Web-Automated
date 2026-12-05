@@ -6,10 +6,11 @@ from hashlib import sha256
 import unicodedata
 from itertools import islice
 
-from flask import Blueprint, Response, abort, jsonify, redirect, request, stream_with_context, url_for
+from flask import Blueprint, Response, abort, flash, jsonify, redirect, request, stream_with_context, url_for
 from flask_babel import gettext as _
 from sqlalchemy import func, or_
 from sqlalchemy.dialects.sqlite import insert
+from requests import RequestException
 
 from . import csrf, notebook_semantic, reading_activity, ub
 from .cw_login import current_user, login_required
@@ -390,6 +391,42 @@ def export():
     return Response(stream_with_context(stream()), mimetype="text/markdown", headers={
         "Content-Disposition": 'attachment; filename="reading-notebook.md"',
     })
+
+
+@notebook.route("/reading-assistant/settings", methods=["GET", "POST"])
+@login_required
+def assistant_settings():
+    if not current_user.role_admin():
+        abort(403)
+    saved = notebook_semantic.selected_chat_model()
+    service = None
+    tested = None
+    error = None
+    choice = saved
+    if not notebook_semantic.bedrock_enabled():
+        error = _("Set CWA_AWS_REGION and CWA_CHAT_MODEL in the CWA container environment to enable Bedrock.")
+    else:
+        try:
+            service = notebook_semantic.gateway_request("/models", {}, 4)
+        except (OSError, ValueError, RequestException):
+            error = _("Could not reach model settings. Check the inference service version and service token.")
+    if service and request.method == "POST":
+        choice = request.form.get("model")
+        action = request.form.get("action")
+        if choice not in ["", *service["models"]] or action not in ("save", "test"):
+            abort(400)
+        if action == "save":
+            notebook_semantic.save_chat_model(choice)
+            flash(_("Reading assistant model saved."), "success")
+            return redirect(url_for(".assistant_settings"), code=303)
+        try:
+            reply = notebook_semantic.gateway_request("/test", {"chat_model": choice or service["default"]}, 40)
+            tested = reply["model"]
+        except (OSError, ValueError, RequestException):
+            error = _("Bedrock did not complete the test. Check the AWS credentials, region, model permissions and network connection.")
+    return render_title_template("reading_assistant_settings.html", title=_("Reading assistant settings"),
+                                 page="cwa-settings", service=service, saved=saved, choice=choice,
+                                 error=error, tested=tested)
 
 
 @notebook.route("/reading-assistant", methods=["GET", "POST"])

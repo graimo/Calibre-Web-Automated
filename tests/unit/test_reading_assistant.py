@@ -15,6 +15,41 @@ from .test_reading_notebook import app_data, device
 pytestmark = pytest.mark.unit
 
 
+def test_admin_selects_and_tests_chat_model(app_data, tmp_path, monkeypatch):
+    client, state = app_data
+    state.get(ub.User, 1).role = constants.ROLE_ADMIN
+    state.commit()
+    key = tmp_path / "token"
+    key.write_text("t" * 40)
+    monkeypatch.setenv("CWA_INFERENCE_TOKEN_FILE", str(key))
+    calls = []
+    def post(session, url, json, **kwargs):
+        calls.append((url.removeprefix(notebook_semantic.GATEWAY), json))
+        reply = {"default": "first", "models": ["first", "second"]} if url.endswith("/models") else {"model": "second"}
+        return SimpleNamespace(status_code=200, json=lambda: reply)
+    monkeypatch.setattr(notebook_semantic.requests.Session, "post", post)
+    path = "/reading-assistant/settings"
+    admin = {"X-Test-User": "1"}
+    assert client.get(path, headers={"X-Test-User": "2"}).status_code == 403
+    assert calls == []
+    page = client.get(path, headers=admin).text
+    csrf_key = re.search(r'name="csrf_token" value="([^"]+)"', page)[1]
+    assert '<option value="second"' in page
+    form = dict(model="second", action="test", csrf_token=csrf_key)
+    assert client.post(path, headers=admin, data={**form, "csrf_token": ""}).status_code == 400
+    assert "Bedrock responded using second" in client.post(path, headers=admin, data=form).text
+    assert calls[-1] == ("/test", {"chat_model": "second"}) and not notebook_semantic.selected_chat_model()
+    assert client.post(path, headers=admin, data={**form, "model":"unknown", "action":"save"}).status_code == 400
+    assert client.post(path, headers=admin, data={**form, "action":"save"}).status_code == 303
+    assert "second</strong>" in client.get(path, headers=admin).text
+    for operation in ["/reader/step", "/answer", "/embeddings"]:
+        notebook_semantic.gateway_request(operation, {}, 1)
+    assert calls[-3:] == [("/reader/step", {"chat_model":"second"}), ("/answer", {"chat_model":"second"}), ("/embeddings", {})]
+    assert client.post(path, headers=admin, data={**form, "model":"", "action":"save"}).status_code == 303
+    notebook_semantic.gateway_request("/reader/step", {}, 1)
+    assert calls[-1] == ("/reader/step", {})
+
+
 @pytest.fixture
 def library(app_data, tmp_path, monkeypatch):
     client, state = app_data
@@ -392,3 +427,73 @@ def test_cached_answers_and_followups_respect_revocation(library, monkeypatch):
         "state": "unavailable_book",
     }
     assert turn(client, "d", {"question": "And now?"})["answer"] == "Which book?"
+
+
+@pytest.fixture
+def direct_bedrock(monkeypatch):
+    from botocore.stub import Stubber
+    from cps import reader_bedrock
+
+    monkeypatch.delenv('CWA_INFERENCE_TOKEN_FILE', raising=False)
+    monkeypatch.setenv('CWA_AWS_REGION', 'eu-central-1')
+    monkeypatch.setenv('AWS_ACCESS_KEY_ID', 'test-id')
+    monkeypatch.setenv('AWS_SECRET_ACCESS_KEY', 'test-secret')
+    monkeypatch.setenv('CWA_CHAT_MODEL', 'default-model')
+    monkeypatch.setenv('CWA_CHAT_MODELS', 'second-model, default-model')
+    client = reader_bedrock._client(5)
+    assert client.meta.endpoint_url == 'https://bedrock-runtime.eu-central-1.amazonaws.com'
+    monkeypatch.setattr(reader_bedrock, '_client', lambda timeout: client)
+    monkeypatch.setattr(notebook_semantic.requests.Session, 'post', lambda *a, **kw: pytest.fail('Unexpected HTTP gateway call'))
+    with Stubber(client) as stub:
+        yield stub
+        stub.assert_no_pending_responses()
+
+
+def bedrock_reply(block):
+    return {'output': {'message': {'role': 'assistant', 'content': [block]}},
+            'stopReason': 'tool_use' if 'toolUse' in block else 'end_turn',
+            'usage': {'inputTokens': 10, 'outputTokens': 8, 'totalTokens': 18}, 'metrics': {'latencyMs': 1}}
+
+
+def test_direct_model_for_admin_and_kindle(library, direct_bedrock):
+    from botocore.stub import ANY
+
+    client, state, _ = library
+    state.get(ub.User, 1).role |= constants.ROLE_ADMIN
+    state.commit()
+    path, admin = '/reading-assistant/settings', {'X-Test-User': '1'}
+    page = client.get(path, headers=admin).text
+    csrf_key = re.search(r'name="csrf_token" value="([^"]+)"', page)[1]
+    assert page.count('value="second-model"') == 1
+    form = dict(csrf_token=csrf_key, model='second-model')
+    expected = dict(modelId='second-model', messages=ANY, system=ANY, inferenceConfig=ANY, toolConfig=ANY)
+    def reply(tool, arguments):
+        direct_bedrock.add_response('converse', bedrock_reply({'toolUse': {
+            'toolUseId': 'test', 'name': tool, 'input': arguments}}), expected)
+    reply('answer', {'text': 'OK'})
+    assert 'Bedrock responded using second-model' in client.post(path, headers=admin, data=dict(form, action='test')).text
+    assert not notebook_semantic.selected_chat_model()
+    assert client.post(path, headers=admin, data=dict(form, action='save')).status_code == 303
+    reply('library', {'query': 'Ocean'})
+    reply('answer', {'text': 'Ocean [1].'})
+    result = turn(client, '7', {'question': 'Which book is Ocean?', 'sources': ['library']})
+    assert result['state'] == 'ready' and result['sources'][0]['book_id'] == 1
+
+
+def test_direct_embeddings_and_highlight_answer(app_data, direct_bedrock):
+    from io import BytesIO
+    from botocore.response import StreamingBody
+    from botocore.stub import ANY
+    from cps import reader_bedrock
+
+    data = b'{"embedding":[0,5]}'
+    direct_bedrock.add_response('invoke_model', {'contentType': 'application/json', 'body': StreamingBody(BytesIO(data), len(data))},
+        {'modelId': reader_bedrock.TITAN, 'accept': 'application/json', 'contentType': 'application/json',
+         'body': json.dumps({'inputText': 'an excerpt', 'dimensions': 1024})})
+    vector, = notebook_semantic._embed(notebook_semantic.configuration(), ['an excerpt'], 4)
+    assert list(vector) == [0., 1.]
+    direct_bedrock.add_response('converse', bedrock_reply({'text': 'A theme [1].'}),
+        dict(modelId='default-model', messages=ANY, system=ANY, inferenceConfig={'maxTokens': 320}))
+    assert notebook_semantic.gateway_request('/answer', dict(question='What theme?', excerpts=['an excerpt']), 4) == {'answer': 'A theme [1].'}
+    with pytest.raises(ValueError, match='Unconfigured Bedrock chat model'):
+        notebook_semantic.gateway_request('/test', {'chat_model': 'outside-allowlist'}, 4)

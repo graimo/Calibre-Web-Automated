@@ -3,6 +3,10 @@ docker-compose.yml
 .git
 .github
 .gitignore
+.env
+.env.*
+secrets/
+inferenza/
 .github/workflows
 .gitattributes
 .po~

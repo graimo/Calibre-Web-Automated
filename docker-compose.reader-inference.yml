@@ -6,8 +6,10 @@ services:
     secrets: [cwa_inference_token]
     networks: [default, reader-inference]
   cwa-inference:
+    image: ${CWA_INFERENCE_IMAGE:-cwa-reader-inference:local}
     build:
-      context: ${CWA_INFERENCE_SOURCE:?Set the path to the standalone inferenza directory}
+      # Used only when building. An image-only deployment uses up --no-build.
+      context: ${CWA_INFERENCE_SOURCE:-./inferenza}
     restart: unless-stopped
     read_only: true
     tmpfs: [/tmp]
@@ -18,6 +20,7 @@ services:
       AWS_EC2_METADATA_DISABLED: 'true'
       AWS_SHARED_CREDENTIALS_FILE: /run/secrets/cwa_bedrock_credentials
       CWA_CHAT_MODEL: ${CWA_CHAT_MODEL:?Set the regional chat model or approved inference profile}
+      CWA_CHAT_MODELS: ${CWA_CHAT_MODELS:-}
     secrets: [cwa_inference_token, cwa_bedrock_credentials]
     networks: [reader-inference, bedrock-egress]
 networks:

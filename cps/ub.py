@@ -899,6 +899,12 @@ class ReadingAssistantAccess(Base):
     digest = Column(String(64), unique=True, nullable=False)
 
 
+class ReadingAssistantSettings(Base):
+    __tablename__ = "reading_assistant_settings"
+    id = Column(Integer, primary_key=True)
+    chat_model = Column(String(2048), nullable=False)
+
+
 class ReadingAssistantQuota(Base):
     __tablename__ = "reading_assistant_quota"
     user_id = Column(Integer, ForeignKey("user.id", ondelete="CASCADE"), primary_key=True)

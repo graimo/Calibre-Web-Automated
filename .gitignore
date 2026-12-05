@@ -159,8 +159,11 @@ celerybeat.pid
 
 # Environments
 *.env
+.env.*
 .venv
 env/
+/secrets/
+/inferenza/
 venv/
 ENV/
 env.bak/

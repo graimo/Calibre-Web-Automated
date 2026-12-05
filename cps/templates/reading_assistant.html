@@ -5,7 +5,7 @@
   data-account="{{ current_user.id }}" data-sources="{{ sources|join(',') }}" data-book="{{ book.id if book else '' }}" data-uuid="{{ book.uuid if book else '' }}"
   data-discuss="{{ _('Discuss this book') }}" data-book-chat="{{ url_for('reading_notebook.assistant') }}" data-limit="{{ _('You have reached the hourly question limit. Try again later.') }}" data-source="{{ url_for('reading_notebook.assistant_source', book_id=0) }}" data-import="{{ url_for('zlibrary_catalog.import_from_browser') }}"
   data-activity="{{ url_for('reading_notebook.activity') }}" data-thinking="{{ _('Consulting your library…') }}"
-  data-error="{{ _('The assistant could not complete this question. Try again.') }}" data-config="{{ _('Your CWA administrator needs to connect the inference service.') }}"
+  data-error="{{ _('The assistant could not complete this question. Try again.') }}" data-config="{{ _('Ask your CWA administrator to configure Bedrock in Reading assistant settings.') }}"
   data-expired="{{ _('This conversation has been replaced. Start a new conversation.') }}" data-open="{{ _('Open book') }}" data-add="{{ _('Import EPUB into CWA') }}"
   data-confirm="{{ _('Import this EPUB into your CWA library?') }}" data-unavailable="{{ _('This book or edition is unavailable.') }}"
   {% if book %}data-sections="{{ url_for('reading_notebook.web_sections', book_id=book.id, uuid=book.uuid) }}"{% endif %}>

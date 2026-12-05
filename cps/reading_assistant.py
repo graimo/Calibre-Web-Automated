@@ -351,10 +351,7 @@ def lookup(user_id, channel, rid, payload):
             payload = old.payload
         elif payload is None:
             return {"state": "missing"}
-        if notebook_semantic.configuration() != (
-            notebook_semantic.GATEWAY + "/embeddings",
-            notebook_semantic.TITAN,
-        ):
+        if not notebook_semantic.bedrock_enabled():
             return {"state": "not_configured"}
         if not _slots.acquire(blocking=False):
             return {"state": "busy"}

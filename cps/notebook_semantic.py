@@ -12,8 +12,9 @@ from urllib.parse import urlsplit
 import requests
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
-from . import logger, ub
+from . import logger, reader_bedrock, ub
 
 log = logger.create()
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="notebook-index")
@@ -24,16 +25,44 @@ _minimum_similarity = 0.35
 
 
 GATEWAY = "http://cwa-inference:8080/v1"
-TITAN = "amazon.titan-embed-text-v2:0"
+TITAN = reader_bedrock.TITAN
+# Keep the same Titan index key for existing installations switching transports.
+BEDROCK_EMBEDDINGS = (GATEWAY + "/embeddings", TITAN)
 
 
 def _token_file():
     return os.getenv("CWA_INFERENCE_TOKEN_FILE", "").strip()
 
 
+def bedrock_enabled():
+    return bool(_token_file() or (reader_bedrock.region() and reader_bedrock.default_model()))
+
+
+def selected_chat_model():
+    with Session(ub.session.get_bind()) as db:
+        settings = db.get(ub.ReadingAssistantSettings, 1)
+        return settings.chat_model if settings else ""
+
+
+def save_chat_model(model):
+    table = ub.ReadingAssistantSettings.__table__
+    with Session(ub.session.get_bind()) as db, db.begin():
+        db.execute(insert(table).values(id=1, chat_model=model).on_conflict_do_update(
+            index_elements=["id"], set_={"chat_model": model}))
+
+
 def gateway_request(operation, payload, timeout):
-    # Address, model and operation are chosen by the server. Never forward cookies or device credentials.
-    token = Path(_token_file()).read_text().strip()
+    # Only CWA's saved administrative preference may change the chat model.
+    if operation in ("/reader/step", "/answer"):
+        model = selected_chat_model()
+        if model:
+            payload = dict(payload, chat_model=model)
+    token_file = _token_file()
+    if not token_file:
+        if not bedrock_enabled():
+            raise ValueError("Bedrock is not configured")
+        return reader_bedrock.request(operation, payload, timeout)
+    token = Path(token_file).read_text().strip()
     if len(token) < 32 or not token.isascii() or any(c.isspace() for c in token):
         raise ValueError("Invalid inference service credential")
     with requests.Session() as session:
@@ -46,8 +75,8 @@ def gateway_request(operation, payload, timeout):
 
 
 def configuration():
-    if _token_file():
-        return GATEWAY + "/embeddings", TITAN
+    if bedrock_enabled():
+        return BEDROCK_EMBEDDINGS
     endpoint = os.getenv("CWA_NOTEBOOK_OLLAMA_URL", "").strip().rstrip("/")
     model = os.getenv("CWA_NOTEBOOK_OLLAMA_MODEL", "bge-m3").strip()
     try:
@@ -69,7 +98,7 @@ def _passage(entry):
 def _embed(provider, inputs, timeout):
     endpoint, model = provider
     payload = {"model": model, "input": inputs}
-    if provider == (GATEWAY + "/embeddings", TITAN):
+    if provider == BEDROCK_EMBEDDINGS:
         result = gateway_request("/embeddings", payload, timeout)
     else:
         with requests.Session() as session:
