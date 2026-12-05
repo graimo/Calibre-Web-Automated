@@ -342,3 +342,13 @@ def test_catalog_preview_only_looks_up_visible_metadata(monkeypatch):
         "languages": ["ita"], "publisher": "Editore", "can_share": False,
     }
     assert library_feed.catalog_details(999, user) is None
+
+
+def test_search_retries_one_transient_response_and_reads_alternate_exact_results(provider, monkeypatch):
+    book = dict(id=11, title='An edition', extension='epub')
+    replies = iter([RemoteResponse(503, {}), RemoteResponse(200, {'books': {}, 'exactMatch': {'books': book}}),
+                    RemoteResponse(200, {'books': {}})])
+    monkeypatch.setattr(zlibrary_catalog.requests, 'post', lambda *a, **kw: next(replies))
+    assert [b['title'] for b in zlibrary_catalog.search('Title')['books']] == ['An edition']
+    assert zlibrary_catalog.search('Missing')['books'] == []
+    assert list(replies) == []

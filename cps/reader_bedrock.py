@@ -142,6 +142,12 @@ _REQUIRED = {
     "search_zlibrary": ["query"],
 }
 _FIELDS = {
+    "recommendations": {
+        "type": "array", "maxItems": 3,
+        "description": "Every book proposed for the reader to read, including unsolicited suggestions. Empty for other answers.",
+        "items": {"type": "object", "properties": {"title": {"type": "string"}, "author": {"type": "string"}},
+                  "required": ["title", "author"]},
+    },
     "mode": {"type": "string", "enum": ["words", "concept", "hybrid"]},
     "favorite": {"type": "boolean"},
     "start_date": {"type": "string", "description": "Inclusive YYYY-MM-DD"},
@@ -239,8 +245,33 @@ def _step(client, model, packet, max_tokens):
         allowed = {"search_zlibrary"}
     needs_lookup = needs_note_lookup or needs_catalog
     if not needs_lookup:
-        specs.insert(0, _tool_spec("answer", ["text"]))
-    content = json.dumps({**packet, "focus": {**focus, "tools": sorted(allowed)}}, ensure_ascii=False)
+        discover = focus.get("resolve_suggestions") and "recommendation_results" not in focus
+        if focus.get("catalog_shortlist"):
+            prompt = ("Pick up to three relevant, real books using only the reader's question and the supplied "
+                      "bibliographic records. Fill recommendations with published titles and author names. "
+                      "Use the reader's language for titles where available. Never include personal details.")
+            specs = []
+            allowed.clear()
+            discover = True
+        elif discover:
+            prompt += (" When proposing a book to read, always use the answer tool and list every suggested title "
+                       "and author in recommendations. CWA searches for these suggestions and checks each edition "
+                       "before delivering your reply. Use search_zlibrary directly for requested catalog searches. "
+                       "Do not ask the reader to search for the books. For other questions or when the reader "
+                       "rules out external search use an empty list.")
+        if "recommendation_results" in focus:
+            prompt += (" Recommend only the books in focus.recommendation_results, give a brief reason for each, "
+                       "and cite its verified edition numbers. Distinguish books already owned, unverified editions and "
+                       "temporary search problems. The reader can open the edition tiles. Never invent an import link.")
+        fields = ["text", "recommendations"] if discover else ["text"]
+        answer = _tool_spec("answer", fields)
+        answer["toolSpec"]["inputSchema"]["json"]["required"] = fields
+        specs.insert(0, answer)
+    prompt += (" Report catalog problems in everyday language. A failed search does not disable the tool. "
+               "Never show internal status codes or ask the reader to retype searches.")
+    if packet["finish"]:
+        prompt += " Lookups are complete for this reply. Use their results; this step accepts only the answer."
+    content = json.dumps(packet, ensure_ascii=False)
     if len(content) > 85000:
         raise ReaderError("context_limit")
     blocks = _chat(

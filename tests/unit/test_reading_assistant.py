@@ -1026,3 +1026,151 @@ def test_older_query_reference_is_presented_as_reader_content(library):
         assert {'tag': 'blockquote', 'children': ['<p>literal</p>']} in source['detail_blocks']
         count = source_for_reader(dict(number=2, kind='analysis', columns=['count(*)'], rows=[[0]]), True)
         assert count['text'] == 'Count · 0'
+
+
+def test_recommendation_turn_resolves_each_new_book_before_reply(library, monkeypatch):
+    from cps import reader_bedrock, zlibrary_catalog
+
+    client, state, _ = library
+    state.get(ub.User, 1).role |= constants.ROLE_UPLOAD
+    state.commit()
+    calibre_db.session.add(db.Authors('George Orwell', 'Orwell, George'))
+    calibre_db.session.flush()
+    author_id = calibre_db.session.query(db.Authors.id).scalar()
+    calibre_db.session.query(db.Books).filter_by(id=1).update(dict(title='1984'))
+    calibre_db.session.execute(db.books_authors_link.insert().values(book=1, author=author_id))
+    calibre_db.session.commit()
+    monkeypatch.setattr(zlibrary_catalog, '_epub_upload_allowed', lambda: True)
+    monkeypatch.delenv('CWA_INFERENCE_TOKEN_FILE')
+    for k, v in [('CWA_CHAT_MODEL', 'model'), ('CWA_AWS_REGION', 'test'), ('AWS_BEARER_TOKEN_BEDROCK', 'fixture')]:
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(reader_bedrock, '_client', lambda _: SimpleNamespace(close=lambda: None))
+    books = [dict(title=t, author=a) for t, a in [('Il problema dei tre corpi', 'Liu Cixin'),
+             ("Il complotto contro l'America", 'Philip Roth'), ('1984', 'George Orwell')]]
+    queries = []
+
+    def search(query, **options):
+        assert options['import_user'] == 1 and options['formats'] == ('epub',)
+        item = books[len(queries)]
+        assert query == item['title'] + ' ' + item['author']
+        queries.append(query)
+        # Wrong author, correct edition far down the results, accented/case variants, no token vs importable.
+        rows = [dict(title=item['title'], author='Different Author', format='EPUB')] * 6
+        rows += [dict(**item, format='EPUB'), dict(**item, format='EPUB', import_token='edition-' + str(len(queries)),
+                                                   description='A spoiler-free synopsis.')]
+        return {'books': rows}
+
+    def model(_, model, system, content, max_tokens, toolConfig):
+        packet = json.loads(content)
+        spec = next(s['toolSpec'] for s in toolConfig['tools'] if s['toolSpec']['name'] == 'answer')
+        if not packet['finish']:
+            assert 'recommendations' in spec['inputSchema']['json']['required']
+            return [{'toolUse': {'name': 'answer', 'input': {'text': 'Una prima scelta.', 'recommendations': books}}}]
+        assert 'search_zlibrary' in packet['focus']['tools']
+        assert len(toolConfig['tools']) == 1 and 'import_token' not in content and 'edition-2' not in content
+        assert 'spoiler-free synopsis' not in content
+        checked = packet['focus']['recommendation_results']
+        assert [r['numbers'] for r in checked] == [[1, 2], [3, 4], [5]]
+        assert checked[-1]['outcome'] == 'In the CWA library.'
+        return [{'text': 'Due scoperte [1] [3]. Hai già 1984 [5].'}]
+
+    monkeypatch.setattr(zlibrary_catalog, 'search', search)
+    monkeypatch.setattr(reader_bedrock, '_chat', model)
+    result = turn(client, 'a', dict(question='Mi consigli tre romanzi?'))
+    assert result['state'] == 'ready' and len(queries) == 2
+    assert [c.get('import_token') for c in result['catalog_results']] == ['edition-1', None, 'edition-2', None]
+    assert result['sources'][-1]['kind'] == 'book' and result['catalog_results'][0]['description']
+    assert 'suggested_books' not in result
+
+
+def test_one_failed_suggestion_preserves_other_tiles_and_keeps_codes_out_of_model(library, monkeypatch, caplog):
+    from cps import zlibrary_catalog
+    client, _, _ = library
+    books = [dict(title=t, author='A. Writer') for t in ('North', 'South', 'East')]
+
+    def search(query, **options):
+        if query.startswith('North'):
+            raise zlibrary_catalog.CatalogError('provider_unavailable', 502, 'http_503')
+        return {'books': [dict(**books[1], format='EPUB')] if query.startswith('South') else []}
+
+    def infer(_, packet, __):
+        if not packet['finish']:
+            return dict(tool='answer', arguments=dict(text='Three novels.', recommendations=books))
+        results = packet['focus']['recommendation_results']
+        assert results[0]['numbers'] == [] and 'Try again later' in results[0]['outcome']
+        assert results[1]['numbers'] == [1] and 'No matching EPUB' in results[2]['outcome']
+        assert 'provider_unavailable' not in json.dumps(packet)
+        return dict(tool='answer', arguments=dict(text='South [1].'))
+
+    monkeypatch.setattr(zlibrary_catalog, 'search', search)
+    monkeypatch.setattr(notebook_semantic, 'gateway_request', infer)
+    result = turn(client, 'b', dict(question='Consigliami tre romanzi'))
+    assert result['state'] == 'ready' and [e['title'] for e in result['catalog_results']] == ['South']
+    assert 'code=provider_unavailable detail=http_503' in caplog.text
+
+
+def test_prose_recommendation_after_private_context_uses_clean_shortlist(library, monkeypatch):
+    from cps import zlibrary_catalog
+    client, _, _ = library
+    private = 'private note disguised as a title'
+    monkeypatch.setattr(reader_tools.ReaderTools, 'notes', lambda self: ([dict(kind='note', title='Notebook', text=private)], {}))
+    queries = []
+
+    def infer(_, packet, __):
+        if packet['focus'].get('catalog_shortlist'):
+            assert private not in json.dumps(packet) and packet['evidence'] == packet['history'] == []
+            return dict(tool='answer', arguments=dict(text='', recommendations=[dict(title='Moonrise', author='A. Writer')]))
+        if not packet['lookups']:
+            return dict(tool='notes', arguments={})
+        if not packet['finish']:
+            return dict(tool='answer', arguments=dict(text='Ti consiglio **' + private + '**.'))
+        return dict(tool='answer', arguments=dict(text='Moonrise [2].'))
+
+    def search(query, **_):
+        queries.append(query)
+        return {'books': [dict(title='Moonrise', author='A. Writer', format='EPUB')]}
+
+    monkeypatch.setattr(zlibrary_catalog, 'search', search)
+    monkeypatch.setattr(notebook_semantic, 'gateway_request', infer)
+    result = turn(client, 'c', dict(question='Consigliami un libro sulla base delle mie sottolineature'))
+    assert result['state'] == 'ready' and result['catalog_results'][0]['title'] == 'Moonrise'
+    assert queries == ['Moonrise A. Writer']
+
+
+def test_library_only_never_sends_recommendations_outside_cwa(library, monkeypatch):
+    client, _, _ = library
+    def model(_, packet, __):
+        assert 'resolve_suggestions' not in packet['focus'] and not packet['external']
+        return dict(tool='answer', arguments=dict(text='Ocean.', recommendations=[dict(title='Ocean', author='A. Writer')]))
+    monkeypatch.setattr(notebook_semantic, 'gateway_request', model)
+    monkeypatch.setattr(reader_tools.ReaderTools, 'external', lambda *a, **kw: pytest.fail('External request'))
+    assert turn(client, 'f', dict(question='Consigliami un libro', sources=['library']))['catalog_results'] == []
+
+
+def test_failed_explicit_search_reports_actual_problem_in_reader_language(library, monkeypatch, tmp_path):
+    from pathlib import Path
+    from babel.messages.mofile import write_mo
+    from babel.messages.pofile import read_po
+    from flask_babel import Babel
+    from cps import zlibrary_catalog
+    client, state, _ = library
+    translations = tmp_path / 'translations'
+    messages = translations / 'it/LC_MESSAGES/messages.mo'
+    messages.parent.mkdir(parents=True)
+    with Path('cps/translations/it/LC_MESSAGES/messages.po').open() as source, messages.open('wb') as target:
+        write_mo(target, read_po(source))
+    Babel(client.application, default_translation_directories=str(translations))
+    state.get(ub.User, 1).locale = 'it'
+    state.commit()
+    def fail(*args, **kwargs):
+        raise zlibrary_catalog.CatalogError('provider_unavailable', 502, 'invalid_json')
+    def model(_, packet, __):
+        if not packet['lookups']:
+            return dict(tool='search_zlibrary', arguments=dict(query='North'))
+        assert 'provider_unavailable' not in json.dumps(packet)
+        return dict(tool='answer', arguments=dict(text='provider_unavailable, tool disabled here'))
+    monkeypatch.setattr(zlibrary_catalog, 'search', fail)
+    monkeypatch.setattr(notebook_semantic, 'gateway_request', model)
+    result = turn(client, 'd', dict(question='Cerca North su Z-Library'))
+    assert result['answer'] == 'Non sono riuscito a verificare le edizioni su Z-Library. Riprova tra poco.'
+    assert result['catalog_results'] == []

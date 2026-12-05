@@ -150,6 +150,11 @@
             if (book.author) element(tile, 'p', book.author);
             const facts = [book.format, book.language, book.year, book.publisher, book.size, book.isbn];
             if (facts.some(Boolean)) element(tile, 'small', facts.filter(Boolean).join(' · '));
+            if (book.description) {
+                const detail = element(tile, 'details');
+                element(detail, 'summary', d.description);
+                element(detail, 'p', book.description);
+            }
             if (!book.import_token) {
                 const reason = ({upload_forbidden:d.uploadBlock, epub_upload_disabled:d.epubBlock})[book.import_block];
                 element(tile, 'p', reason || (book.format && book.format.toLowerCase() !== 'epub' ? d.formatBlock : d.missingEdition));

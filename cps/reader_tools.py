@@ -313,7 +313,7 @@ class ReaderTools:
             )
         ]
 
-    def external(self, query, language="", format="epub"):
+    def external(self, query, language="", format="epub", *, limit=5):
         language, fmt = language.lower(), format.lower()
         if fmt not in zlibrary_catalog.SEARCH_FORMATS:
             raise ValueError("Unknown catalog format")
@@ -328,12 +328,12 @@ class ReaderTools:
         )
         return [
             dict(
-                kind="external", import_block=blocked,
+                kind="external", import_block=blocked, description=(b.get("description") or "")[:1000],
                 **{
                     k: b[k]
-                    for k in ("title", "author", "format", "language", "year", "publisher", "pages", "size", "isbn", "import_token")
+                    for k in ("title", "author", "format", "language", "year", "publisher", "pages", "size", "isbn", "series", "import_token")
                     if k in b
                 },
             )
-            for b in result["books"][:5]
+            for b in result["books"][:limit]
         ]

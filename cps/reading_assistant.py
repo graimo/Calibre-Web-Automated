@@ -9,11 +9,13 @@ from threading import BoundedSemaphore
 from time import monotonic, time
 
 from flask import abort, current_app, g, jsonify, request
+from flask_babel import force_locale, gettext as _
 from sqlalchemy import case
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
 from . import calibre_db, db, logger, notebook_semantic, reader_errors, reader_query, reader_tools, ub, zlibrary_catalog
+from . import reader_recommendations
 from .reader_markup import answer_blocks, source_for_reader
 from .reading_notebook import valid_id
 
@@ -108,8 +110,11 @@ def _catalog_query(payload, query, bibliography):
         return query.strip()
     if "external" in payload:  # Older clients opted in to a literal lookup only.
         raise ValueError("Unknown catalog term")
-    if any(term == value.casefold() for book in bibliography for value in book.values()):
-        return query.strip()
+    for book in bibliography:
+        title = book["title"]
+        author = book.get("authors") or book.get("author") or ""
+        if term in (title.casefold(), author.casefold(), f"{title} {author}".casefold()):
+            return query.strip()
     # For a new recommendation let the model choose a title in a clean context. In particular,
     # the proposed query from the main conversation is deliberately absent from this request.
     packet = dict(question=payload["question"], focus={"catalog_query": True, "titles": bibliography[-16:]},
@@ -181,7 +186,7 @@ def _invoke(tools, name, args, allowed, bibliography, lookups, local_first):
 
 
 def _evidence(card):
-    return {k: v for k, v in card.items() if k not in ("uuid", "import_token", "import_block", "document", "key", "page")}
+    return {k: v for k, v in card.items() if k not in ("uuid", "import_token", "import_block", "document", "key", "page", "description")}
 
 
 def converse(tools, history, trace, renew, include_transcript=False):
@@ -231,18 +236,23 @@ def converse(tools, history, trace, renew, include_transcript=False):
                                              catalog_results=t.get("catalog_results", []))
                                         for t in history]
     # The reader can reopen full sources. The model only needs bibliographic references from earlier turns.
+    previous_titles = [book for turn in history for book in turn.get("suggested_books", [])]
     history = [dict(question=t["question"], answer=t["answer"][:1400], sources=[
         {k: c[k] for k in ("number", "kind", "title", "chapter", "authors", "author", "book_id") if k in c}
         for c in t.get("sources", [])]) for t in history]
-    previous_titles = _bibliography(c for turn in history for c in turn.get("sources", []))
+    previous_titles += _bibliography(c for turn in history for c in turn.get("sources", []))
     packet = dict(question=p["question"], focus=focus, history=history, lookups=[])
-    for step in range(6):
+    resolve_suggestions = "external" in sources and "external" not in p
+    if resolve_suggestions:
+        focus["resolve_suggestions"] = True
+    # A recommendation made on the final step still gets one synthesis with the verified editions.
+    for step in range(7):
         trace.update(stage="model", step=step + 1, tool="-")
         allowed = permitted.copy()
         focus["tools"] = sorted(allowed)
         packet.update(
             evidence=[dict(number=i, **_evidence(c)) for i, c in enumerate(cards, 1)],
-            external="search_zlibrary" in allowed, finish=step == 5
+            external="search_zlibrary" in allowed, finish=step >= 5 or "recommendation_results" in focus
         )
         tools.session.rollback()
         if tools.catalogue.session is not None:
@@ -258,6 +268,21 @@ def converse(tools, history, trace, renew, include_transcript=False):
             if len(tools.query_catalog_scopes) > 1:
                 return {"state": "unavailable_book"}
             answer = args["text"].strip()
+            if (resolve_suggestions and "recommendation_results" not in focus and (
+                args.get("recommendations") or ("recommendations" not in args and not catalog_requested
+                    and reader_recommendations.needs_shortlist(question, answer, cards))
+            )):
+                bibliography = previous_titles + _bibliography(cards)
+                books = reader_recommendations.shortlist(p["question"], args.get("recommendations"), bibliography,
+                                                         private_context=bool(history or cards or packet["lookups"]))
+                if books:
+                    focus["recommendation_results"] = reader_recommendations.resolve(
+                        tools, books, cards, check_library="library" in sources, trace_ref=trace["ref"])
+                    continue
+            if (catalog_requested and not cards and "recommendation_results" not in focus and packet["lookups"]
+                    and all(item.get("problem") for item in packet["lookups"])):
+                with force_locale(tools.user.locale or "en"):
+                    answer = _(packet["lookups"][-1]["problem"])
             cited = list(dict.fromkeys(int(x) for x in re.findall(r"\[(\d{1,3})\]", answer)))
             if any(i < 1 or i > len(cards) for i in cited):
                 if step < 5 and "citation_feedback" not in focus:
@@ -267,16 +292,21 @@ def converse(tools, history, trace, renew, include_transcript=False):
             editions.update(
                 (c["book_id"], c["uuid"], c["kind"] == "passage") for c in cards if c.get("book_id")
             )
+            edition_numbers = (i for i, c in enumerate(cards, 1) if c["kind"] == "external")
+            if "recommendation_results" in focus:
+                edition_numbers = dict.fromkeys(i for item in focus["recommendation_results"]
+                                                for i in item["numbers"] if cards[i - 1]["kind"] == "external")
             return dict(
                 state="ready",
                 answer=answer,
+                suggested_books=[dict(title=b["title"], author=b["author"]) for b in focus.get("recommendation_results", [])],
                 editions=sorted(editions),
                 catalog_scope=next(iter(tools.query_catalog_scopes), None),
                 sources=[dict(number=i, **cards[i - 1]) for i in cited],
-                catalog_results=[dict(number=i, **c) for i, c in enumerate(cards, 1) if c["kind"] == "external"],
+                catalog_results=[dict(number=i, **cards[i - 1]) for i in edition_numbers],
                 **transcript,
             )
-        if step == 5:
+        if packet["finish"]:
             break
         trace["stage"] = "tool"
         started = monotonic()
@@ -298,10 +328,12 @@ def converse(tools, history, trace, renew, include_transcript=False):
                      trace["ref"], step + 1, trace["tool"], result.get("status", "completed"),
                      len(indexes), (monotonic() - started) * 1000)
         except (ValueError, OSError, zlibrary_catalog.CatalogError) as error:
-            reader_errors.record(error=error, **trace)
             failure = dict(tool=trace["tool"], unavailable=True)
             if isinstance(error, zlibrary_catalog.CatalogError):
-                failure["status"] = error.code
+                zlibrary_catalog.log_search_failure(error, trace["ref"])
+                failure["problem"] = reader_recommendations.catalog_problem(error)
+            else:
+                reader_errors.record(error=error, **trace)
             packet["lookups"].append(failure)
     raise reader_errors.ReaderError("lookup_limit")
 
@@ -386,6 +418,7 @@ def _history(old, payload):
                 answer=old.result["answer"],
                 sources=old.result.get("sources", []),
                 catalog_results=old.result.get("catalog_results", []),
+                suggested_books=old.result.get("suggested_books", []),
                 editions=old.result.get("editions", []),
                 catalog_scope=old.result.get("catalog_scope"),
             )
@@ -410,6 +443,7 @@ def response(user, channel, rid):
         if not valid_payload(payload):
             abort(400)
     state = lookup(user.id, channel, rid, payload)
+    state.pop("suggested_books", None)
     editions = state.pop("editions", [])
     scope = state.pop("catalog_scope", None)
     if editions or scope:

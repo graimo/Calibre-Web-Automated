@@ -7866,3 +7866,15 @@ msgstr "Condiviso da"
 
 msgid "Favorite"
 msgstr "Preferito"
+
+msgid "The Z-Library connection has not been set up in CWA. An administrator can connect it in settings."
+msgstr "Per cercare le edizioni, un amministratore deve collegare Z-Library nelle impostazioni di CWA."
+
+msgid "Z-Library refused the saved sign-in. Reconnect the account in CWA settings."
+msgstr "Z-Library non ha accettato l’accesso salvato. Ricollega l’account nelle impostazioni di CWA."
+
+msgid "Z-Library is limiting searches. Try again later."
+msgstr "Z-Library ha limitato il numero di ricerche. Riprova più tardi."
+
+msgid "Z-Library did not return a usable response this time. Try again later."
+msgstr "Non sono riuscito a verificare le edizioni su Z-Library. Riprova tra poco."

@@ -26,7 +26,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from . import config, cw_advocate, ub
+from . import config, cw_advocate, logger, ub
 from .constants import ZLIBRARY_PENDING_IDENTIFIER
 from .cw_advocate.exceptions import UnacceptableAddressException
 from .cw_login import current_user, login_required
@@ -63,10 +63,19 @@ COVER_PATH = re.compile(r"/[a-zA-Z0-9/%_.-]+\.(?:jpe?g|png|webp|avif)\Z", re.IGN
 catalog_web = Blueprint("zlibrary_catalog", __name__)
 
 
+log = logger.create()
+
+
 class CatalogError(Exception):
-    def __init__(self, code, status):
+    def __init__(self, code, status, detail=""):
+        self.detail = detail
         self.code = code
         self.status = status
+
+
+def log_search_failure(error, ref="-"):
+    # Log only fixed categories and HTTP status. Provider bodies can contain session data.
+    log.warning("Z-Library search ref=%s code=%s detail=%s", ref, error.code, error.detail or "-")
 
 
 def _https_origin(value):
@@ -147,12 +156,14 @@ def _provider_json(send, url, headers=None, cookies=None, *, timeout=(4, 12), ti
             for chunk in response.iter_content(16384):
                 body.extend(chunk)
                 if len(body) > MAX_RESPONSE or monotonic() > deadline:
-                    raise CatalogError("provider_unavailable", 502)
+                    raise CatalogError("provider_unavailable", 502, "response_limit")
             document = json.loads(body)
-    except (requests.RequestException, ValueError, RecursionError):
-        raise CatalogError("provider_unavailable", 502) from None
+    except requests.RequestException as error:
+        raise CatalogError("provider_unavailable", 502, type(error).__name__) from None
+    except (ValueError, RecursionError):
+        raise CatalogError("provider_unavailable", 502, "invalid_json") from None
     if not isinstance(document, dict):
-        raise CatalogError("provider_unavailable", 502)
+        raise CatalogError("provider_unavailable", 502, "invalid_document")
     return 200, document
 
 
@@ -165,15 +176,17 @@ def _post_search(configuration, query, page, languages, formats):
     data = {"message": query, "page": page, "limit": PAGE_SIZE}
     for parameter, values in (("languages", languages), ("extensions", formats)):
         data.update((f"{parameter}[{index}]", value) for index, value in enumerate(values))
-    status, document = _post_json(
-        origin + "/eapi/book/search",
-        data=data,
-        cookies={"remix_userid": user, "remix_userkey": key},
-    )
+    for attempt in range(2):
+        status, document = _post_json(
+            origin + "/eapi/book/search", data=data,
+            cookies={"remix_userid": user, "remix_userkey": key},
+        )
+        if attempt or status not in (502, 503, 504):
+            break
     if status in (400, 401, 403):
         raise CatalogError("provider_sign_in", 502)
     if document is None or document.get("error") or document.get("success") == 0:
-        raise CatalogError("provider_unavailable", 502)
+        raise CatalogError("provider_unavailable", 502, f"http_{status}" if status != 200 else "search_rejected")
     return document
 
 
@@ -382,11 +395,15 @@ def search(query, page=1, *, include_covers=False, import_user=None, languages=(
         raise CatalogError("not_configured", 503)
     document = _post_search(configuration, query, page, languages, formats)
     exact = document.get("exactMatch")
-    books = document.get("books", exact.get("books", []) if isinstance(exact, dict) else [])
+    books = document.get("books")
+    if books is None or books == {} or books == []:
+        books = exact.get("books") if isinstance(exact, dict) else []
+    if books is None or books == {}:
+        books = []
     if isinstance(books, dict) and "id" in books:
         books = [books]
     if not isinstance(books, list):
-        raise CatalogError("provider_unavailable", 502)
+        raise CatalogError("provider_unavailable", 502, "invalid_books")
     entries = [item for row in books[:PAGE_SIZE]
                if (item := _safe_entry(row, include_covers, import_user, configuration[0], formats))]
     pagination = document.get("pagination")
