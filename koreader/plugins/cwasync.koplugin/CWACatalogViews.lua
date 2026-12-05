@@ -109,7 +109,7 @@ function Views.install(plugin, callbacks, covers)
     local refs, chooser_refs = {}, {}
     local bridge = { fm = fm }
     local remote, local_books = {}, {}
-    local filter_icon
+    local filter_icon, filter_button
     local function isHome(path, home)
         return home and (path == home or path == (ffiutil.realpath(home) or home))
     end
@@ -125,9 +125,8 @@ function Views.install(plugin, callbacks, covers)
     local function inSeries(fc)
         return fc.item_table and fc.item_table._sg_is_series_view
     end
-    local function updateFilterIcon(active)
-        local button = fm.title_bar and fm.title_bar.right_button
-        local image = active and button and button.image
+    local function updateFilterIcon(button)
+        local image = button and button.image
         if filter_icon and (filter_icon.image ~= image or filter_icon.image.paintTo ~= filter_icon.paint) then
             if filter_icon.image.paintTo == filter_icon.paint then filter_icon.image.paintTo = filter_icon.original end
             filter_icon.glyph:free()
@@ -152,9 +151,63 @@ function Views.install(plugin, callbacks, covers)
         filter_icon = { image = image, original = image.paintTo, paint = paint, glyph = glyph }
         image.paintTo = paint
     end
+    local function filterSlot(tb, button)
+        local strip = fm._titlebar_tab_strip
+        if strip and strip.overlap_offset and strip.width then
+            -- The tabs end just before the slot SimpleUI reserves for the menu.
+            return strip.overlap_offset[1] + strip.width
+        end
+        local screen_w = Screen:getWidth()
+        local offset = button.overlap_offset
+        if not offset or offset[1] < screen_w then return end
+        -- The classic layout can hide the menu in Settings. Place the funnel
+        -- beside any visible controls on the right in that layout.
+        local width, gap = button:getSize().w, Screen:scaleBySize(18)
+        local x = screen_w - width - (tb.button_padding or gap)
+        for _, child in ipairs(tb) do
+            local pos = child.overlap_offset and child.overlap_offset[1]
+            if child.callback and pos and pos >= screen_w / 2 and pos < screen_w then
+                x = math.min(x, pos - width - gap)
+            end
+        end
+        return x
+    end
+    local function updateFilterControl(active)
+        local tb = fm.title_bar
+        local button = active and tb and tb.right_button
+        updateFilterIcon(button)
+        if filter_button and filter_button.button ~= button then
+            local old = filter_button
+            if old.button.callback == callbacks.filters then old.button.callback = old.callback end
+            if old.offset and old.button.overlap_offset == old.offset then
+                old.button.overlap_offset = old.previous_offset
+            end
+            if tb and tb.right_button == old.button then UIManager:setDirty(tb.show_parent or fm, "ui", tb.dimen) end
+            filter_button = nil
+        end
+        if not button then return end
+        if not filter_button then filter_button = { button = button } end
+        local x = filterSlot(tb, button)
+        local changed = button.callback ~= callbacks.filters
+        if changed then
+            filter_button.callback = button.callback
+            button.callback = callbacks.filters
+        end
+        if x and (not button.overlap_offset or button.overlap_offset[1] ~= x) then
+            filter_button.previous_offset = button.overlap_offset
+            filter_button.offset = { x, 0 }
+            button.overlap_offset = filter_button.offset
+            changed = true
+        end
+        if changed then
+            local fc = fm.file_chooser
+            if fc._sui_tb_focus then fc:mergeTitleBarIntoLayout() end
+            UIManager:setDirty(tb.show_parent or fm, "ui", tb.dimen)
+        end
+    end
     local function updateScope(fc)
         local in_catalog = fc and isCatalog(fc.path) and not inSeries(fc)
-        updateFilterIcon(in_catalog and not fm.selected_files)
+        updateFilterControl(in_catalog and not fm.selected_files)
         if not in_catalog then return end
         if callbacks.on_title_update and not fm.selected_files then callbacks.on_title_update() end
         local patches = package.loaded["infra/sui_patches"]
@@ -324,10 +377,18 @@ function Views.install(plugin, callbacks, covers)
             return result
         end, refs)
     end
-    if fm.onShowPlusMenu then
-        wrap(fm, "onShowPlusMenu", function(original, self, ...)
-            if bridge:active() and not inSeries(self.file_chooser) then callbacks.filters(); return true end
-            return original(self, ...)
+    local titlebar = package.loaded["screens/sui_titlebar"]
+    if titlebar and titlebar.apply and titlebar.restore then
+        wrap(titlebar, "restore", function(original, host, ...)
+            if host == fm then updateFilterControl(false) end
+            return original(host, ...)
+        end, refs)
+        wrap(titlebar, "apply", function(original, host, ...)
+            local result = original(host, ...)
+            if host == fm then
+                updateFilterControl(bridge:active() and not inSeries(fm.file_chooser))
+            end
+            return result
         end, refs)
     end
     if fm.onToggleSelectMode then
@@ -354,7 +415,7 @@ function Views.install(plugin, callbacks, covers)
     end
     attach()
     function bridge:close()
-        updateFilterIcon(false)
+        updateFilterControl(false)
         restore(chooser_refs)
         restore(refs)
     end
