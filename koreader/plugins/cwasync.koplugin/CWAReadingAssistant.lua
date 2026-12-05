@@ -1,3 +1,4 @@
+local ChatPage = require("CWAChatPage")
 local Client = require("CWALibraryClient")
 local InputDialog = require("ui/widget/inputdialog")
 local Menu = require("ui/widget/menu")
@@ -130,24 +131,51 @@ openChat = function(plugin, key, config, chat, previous)
     end
     local poll
     local function draw(message, result, retry)
-        local text = {_("You"), chat.question, _("Reading assistant"), message}
-        for i = #history, 1, -1 do
-            local turn = history[i]
-            text[#text+1] = _("You") .. "\n" .. turn.question .. "\n\n" .. _("Reading assistant") .. "\n" .. turn.answer
+        local turn = result or {answer = message}
+        local function openSource(card, historical)
+            if not historical then return require("CWACatalog").assistantSource(plugin, card, key) end
+            UIManager:show(TextViewer:new{title = card.title, text = ChatPage.describe(card), show_menu = false})
+        end
+        local function showTurn(question, content, buttons, historical, on_close)
+            local html, cards = ChatPage.render(question, content)
+            local function source(card)
+                if not plugin.closed and account(plugin) == key then openSource(card, historical) end
+            end
+            if #(content.sources or {}) > 0 then
+                local row = buttons[#buttons]
+                row[#row+1] = {text = _("Sources") .. " (" .. #content.sources .. ")", callback = function()
+                    local items = {}
+                    for _, card in ipairs(content.sources) do
+                        items[#items+1] = {text = "[" .. card.number .. "] " .. card.title, callback = function() source(card) end}
+                    end
+                    list(_("Sources"), items)
+                end}
+            end
+            local page = TextViewer:new{title = chat.title or _("Reading assistant"), text = html, text_format = "html",
+                buttons_table = buttons, show_menu = false, close_callback = on_close}
+            page.box_widget.html_link_tapped_callback = function(link)
+                local number = tonumber((link.uri or ""):match("^cwa%-source:(%d+)$"))
+                if cards[number] then source(cards[number]) end
+            end
+            return page
         end
         local buttons = {{{text = _("Close"), callback = close}}}
         if result then
             buttons[1][2] = {text = _("Reply"), callback = function()
-                prompt(plugin, key, config, chat, nil, nil, function() close() end, history, result.answer)
+                prompt(plugin, key, config, chat, nil, nil, close, history, result)
             end}
-            if #(result.sources or {}) > 0 then
-                buttons[2] = {{text = _("Sources"), callback = function()
+            if #history > 0 then
+                buttons[2] = {{text = _("Earlier messages"), callback = function()
                     local items = {}
-                    for _, card in ipairs(result.sources) do
-                        items[#items+1] = {text = "[" .. card.number .. "] " .. card.title,
-                            callback = function() require("CWACatalog").assistantSource(plugin, card, key) end}
+                    for index, earlier in ipairs(history) do
+                        items[index] = {text = earlier.question, callback = function()
+                            local page
+                            local back = {{ {text = _("Back to conversation"), callback = function() UIManager:close(page) end} }}
+                            page = showTurn(earlier.question, earlier, back, true)
+                            UIManager:show(page)
+                        end}
                     end
-                    list(_("Sources"), items)
+                    list(_("Earlier messages"), items)
                 end}}
             end
         elseif retry then
@@ -158,8 +186,7 @@ openChat = function(plugin, key, config, chat, previous)
             end}
         end
         if plugin.reader_view then UIManager:close(plugin.reader_view) end
-        view = TextViewer:new{title = chat.title or _("Reading assistant"), text = table.concat(text, "\n\n"),
-            buttons_table = buttons, show_menu = false, close_callback = leave}
+        view = showTurn(chat.question, turn, buttons, false, leave)
         plugin.reader_view = view
         UIManager:show(view)
     end
@@ -221,7 +248,7 @@ prompt = function(plugin, key, config, chat, mode, draft, on_submit, previous, a
         if on_submit then on_submit() end
         local history = {}
         for _, turn in ipairs(previous or {}) do history[#history+1] = turn end
-        if answer then history[#history+1] = {question = chat.question, answer = answer} end
+        if answer then history[#history+1] = {question = chat.question, answer = answer.answer, blocks = answer.blocks, sources = answer.sources} end
         chat.question, chat.rid, chat.pending = question, freshId(), payload
         plugin.settings.reader_chats[key] = chat
         save(plugin)

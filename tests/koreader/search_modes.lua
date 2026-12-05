@@ -33,8 +33,8 @@ function InputDialog:getInputText() return self.input or "" end
 InputDialog.onShowKeyboard = noop
 package.loaded["ui/widget/inputdialog"] = InputDialog
 package.loaded["ui/widget/buttontable"] = {new = function(_, spec) return buttons(spec.buttons) end}
-package.loaded["ui/widget/menu"] = {}
-package.loaded["ui/widget/textviewer"] = {new = function(_, spec) return spec end}
+package.loaded["ui/widget/menu"] = {new = function(_, spec) return spec end}
+package.loaded["ui/widget/textviewer"] = {new = function(_, spec) spec.box_widget = {}; return spec end}
 package.loaded["ui/widget/notification"] = {notify = noop}
 package.loaded["ui/network/manager"] = {isConnected = function() return connected end}
 package.loaded["ui/uimanager"] = {
@@ -58,10 +58,13 @@ package.loaded.CWALibraryClient = {
     assistantTurn = function(_, _, payload)
         assert(connected and payload.sources == nil)
         requests = requests + 1
-        return {state = "ready", answer = payload.question}
+        return {state = "ready", answer = "**Ocean** [1]", blocks = {{tag = "p", children = {
+            {tag = "strong", children = {"Ocean"}}, " ", {ref = 1}}}},
+            sources = {{number = 1, kind = "book", title = "Ocean & Tide"}}}
     end,
 }
 package.loaded.CWACatalog = {
+    assistantSource = function(_, card) routed = card.title end,
     isConfigured = function(plugin) return plugin.settings.password ~= nil end,
     searchLocal = function(_, query) routed = "local " .. query end,
     searchZLibrary = function(_, query) assert(connected); routed = "external " .. query end,
@@ -112,7 +115,12 @@ assert(routed == "external city" and requests == 0)
 assistant.show(plugin)
 dialog.input = "What should I read?"
 submit()
-assert(requests == 1 and dialog.text:find("Reading assistant\n\nWhat should I read?", 1, true))
+assert(requests == 1 and dialog.text_format == "html")
+assert(dialog.text:find(">You</b>", 1, true) and dialog.text:find(">Reading assistant</b>", 1, true))
+assert(dialog.text:find("<strong>Ocean</strong>", 1, true) and dialog.text:find("Ocean &amp; Tide", 1, true))
+assert(dialog.text:find('href="cwa-source:1"', 1, true))
+dialog.box_widget.html_link_tapped_callback({uri = "cwa-source:1"})
+assert(routed == "Ocean & Tide")
 dialog.buttons_table[1][1].callback()
 
 assistant.show(plugin)
@@ -175,10 +183,24 @@ dialog.buttons_table[1][2].callback()
 dialog.input = "Why?"
 package.loaded.CWALibraryClient.assistantTurn = function(_, id, payload)
     assert(id ~= rid and payload.conversation == conversation and payload.question == "Why?")
-    return {state = "ready", answer = "Because of the setting."}
+    return {state = "ready", answer = "Because of the setting. [1]", sources = {{number = 1, kind = "book", title = "This source"}},
+        previous_turns = {{question = "search again locally", answer = "Try Tides. [1]", sources = {{number = 1, kind = "note", title = "Earlier source"}}}}}
 end
 submit()
-assert(dialog.text:find("Because of the setting.", 1, true) and dialog.text:find("Try Tides.", 1, true))
+assert(dialog.text:find("Because of the setting.", 1, true))
+local current_turn = dialog
+dialog.buttons_table[2][1].callback()
+dialog:onMenuSelect(dialog.item_table[1])
+assert(dialog.text:find("Try Tides.", 1, true))
+local earlier_turn = dialog
+dialog.box_widget.html_link_tapped_callback({uri = "cwa-source:1"})
+assert(dialog.title == "Earlier source" and dialog.text == "Highlights")
+package.loaded["ui/uimanager"]:close(dialog)
+assert(dialog == earlier_turn)
+dialog.buttons_table[1][1].callback()
+assert(dialog == current_turn)
+dialog.box_widget.html_link_tapped_callback({uri = "cwa-source:1"})
+assert(routed == "This source")
 dialog.buttons_table[1][1].callback()
 
 package.loaded.CWALibraryClient.assistantTurn = function()

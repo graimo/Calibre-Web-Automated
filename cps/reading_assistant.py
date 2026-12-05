@@ -13,6 +13,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
 from . import calibre_db, db, logger, notebook_semantic, reader_errors, reader_query, reader_tools, ub, zlibrary_catalog
+from .reader_markup import answer_blocks
 from .reading_notebook import valid_id
 
 log = logger.create()
@@ -212,7 +213,8 @@ def converse(tools, history, trace, renew, include_transcript=False):
         editions.add((p["book_id"], p["uuid"], False))
     transcript = {}
     if include_transcript:
-        transcript["previous_turns"] = [{"question": turn["question"], "answer": turn["answer"]} for turn in history]
+        transcript["previous_turns"] = [dict(question=t["question"], answer=t["answer"], sources=t.get("sources", []))
+                                        for t in history]
     history = [dict(question=t["question"], answer=t["answer"][:1400], sources=t.get("sources", [])) for t in history]
     previous_titles = _bibliography(c for turn in history for c in turn.get("sources", []))
     packet = dict(question=p["question"], focus=focus, history=history, lookups=[])
@@ -317,7 +319,7 @@ def _work(app, user_id, channel, rid, lease):
                 if db.CalibreDB.session_factory is not None:
                     catalogue.init_session()
                 result = converse(reader_tools.ReaderTools(session, catalogue, user, payload), history, trace, renew,
-                                  include_transcript=channel == "kindle")
+                                  include_transcript=channel in ("web", "kindle"))
                 if result is None:
                     return
             except Exception as exc:
@@ -357,7 +359,7 @@ def _history(old, payload):
     history = list(old.history)
     if old.state == "ready":
         refs = [
-            {k: c[k] for k in ("number", "kind", "title", "authors", "author", "book_id") if k in c}
+            {k: c[k] for k in ("number", "kind", "title", "chapter", "authors", "author", "book_id") if k in c}
             for c in old.result["sources"]
         ]
         history.append(
@@ -400,6 +402,13 @@ def response(user, channel, rid):
                 state = {"state": "unavailable_book"}
         except Exception as exc:
             state = {"state": "failed", "error_code": reader_errors.record(rid[:12], exc, "verify_sources")}
+    rich = channel == "web" or (channel == "kindle" and request.args.get("format") == "rich")
+    if rich and state["state"] == "ready":
+        for turn in [state, *state.get("previous_turns", [])]:
+            turn["blocks"] = answer_blocks(turn["answer"], turn.get("sources", []))
+    elif channel == "kindle" and "previous_turns" in state:
+        # Older plugins have a smaller response limit and display only the transcript.
+        state["previous_turns"] = [dict(question=t["question"], answer=t["answer"]) for t in state["previous_turns"]]
     if channel == "connector":
         for card in state.get("sources", []):
             card.pop("import_token", None)

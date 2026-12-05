@@ -42,25 +42,52 @@
         updateSources(); save();
     });
     updateSources();
-    function display(data) {
-        const article = element(turns, 'article');
-        turns.prepend(article);
-        if (chat.question) element(article, 'h2', chat.question);
-        element(article, 'p', data.answer);
-        for (const source of data.sources) {
-            const details = element(article, 'details');
-            const origin = {book:turns.dataset.library, external:'Z-Library', note:turns.dataset.notes}[source.kind];
-            element(details, 'summary', '[' + source.number + '] ' + [source.title, source.chapter, origin].filter(Boolean).join(' · '));
+    const start = document.getElementById('reader-start');
+    const semantic = new Set('p br hr strong em s del code pre ul ol li blockquote h1 h2 h3 h4 h5 h6 table thead tbody tr th td'.split(' '));
+    function richText(parent, blocks, references) {
+        for (const node of blocks) {
+            if (typeof node === 'string') { parent.append(document.createTextNode(node)); continue; }
+            if (node && references.has(node.ref)) {
+                const detail = references.get(node.ref), anchor = element(parent, 'a', '[' + node.ref + ']');
+                anchor.className = 'reader-ref'; anchor.href = '#' + detail.id;
+                anchor.setAttribute('aria-label', detail.querySelector('summary').textContent);
+                anchor.addEventListener('click', event => {
+                    event.preventDefault(); detail.parentElement.open = true; detail.open = true;
+                    detail.querySelector('summary').focus(); detail.scrollIntoView({block:'nearest'});
+                });
+            } else if (node && semantic.has(node.tag)) {
+                richText(element(parent, node.tag), node.children || [], references);
+            }
+        }
+    }
+    function origin(source) {
+        return ({book:turns.dataset.library, external:'Z-Library', note:turns.dataset.notes,
+            passage:turns.dataset.passage, selection:turns.dataset.selection, activity:turns.dataset.activity,
+            analysis:turns.dataset.analysis})[source.kind];
+    }
+    function sourceCards(parent, sources, turnId) {
+        const references = new Map();
+        if (!sources.length) return references;
+        const shelf = element(parent, 'details'); shelf.className = 'reader-evidence';
+        const summary = element(shelf, 'summary');
+        element(summary, 'strong', turns.dataset.sources + ' (' + sources.length + ')');
+        summary.append(document.createTextNode(' · ' + (sources[0].title || origin(sources[0]) || '')));
+        for (const source of sources) {
+            const details = element(shelf, 'details'); details.className = 'reader-source-detail';
+            details.id = turnId + '-source-' + source.number;
+            references.set(source.number, details);
+            element(details, 'summary', '[' + source.number + '] ' + [source.title, source.chapter, origin(source)].filter(Boolean).join(' · '));
             if (source.text) element(details, 'blockquote', source.text);
             if (source.note) element(details, 'p', source.note);
-            const metadata = [source.authors || source.author, (source.tags || []).join(', '), source.format, source.language];
+            const authors = source.authors || source.author;
+            const metadata = [Array.isArray(authors) ? authors.join(', ') : authors, (source.tags || []).join(', '), source.format, source.language];
             if (metadata.some(Boolean)) element(details, 'p', metadata.filter(Boolean).join(' · '));
-            if (source.book_id) {
+            if (source.book_id && source.uuid) {
                 link(details, d.open, d.source.replace(/0$/, String(source.book_id)) + '?uuid=' + encodeURIComponent(source.uuid));
                 details.appendChild(document.createTextNode(' · '));
                 link(details, d.discuss, d.bookChat + '?book=' + encodeURIComponent(source.book_id));
             }
-            if (source.kind === 'activity') link(details, source.title, d.activity + '?period=' + encodeURIComponent(source.period));
+            if (source.kind === 'activity' && source.period) link(details, source.title, d.activity + '?period=' + encodeURIComponent(source.period));
             if (source.kind === 'external' && source.import_token) {
                 const action = element(details, 'form');
                 action.method = 'post'; action.action = d.import;
@@ -71,10 +98,38 @@
                 action.addEventListener('submit', e => { if (!window.confirm(d.confirm)) e.preventDefault(); });
             }
         }
+        return references;
     }
+    function message(article, role, label) {
+        const box = element(article, 'div'); box.className = 'reader-message reader-message-' + role;
+        element(box, 'span', label).className = 'reader-role';
+        return box;
+    }
+    function display(question, data, turnId) {
+        const article = element(turns, 'article');
+        element(message(article, 'question', turns.dataset.you), 'p', question);
+        const answer = message(article, 'answer', turns.dataset.assistant);
+        if (data) {
+            const body = element(answer, 'div'); body.className = 'reader-body';
+            const references = sourceCards(answer, data.sources || [], turnId);
+            richText(body, data.blocks || [data.answer], references);
+        }
+        return article;
+    }
+    for (const suggestion of start.querySelectorAll('button')) suggestion.addEventListener('click', () => {
+        input.value = suggestion.textContent; input.focus();
+    });
     async function run(rid, payload) {
         send.disabled = true;
-        status.textContent = d.thinking;
+        start.hidden = true;
+        if (turns.contains(status) && status.textContent) {
+            const previousStatus = element(status.parentElement, 'p', status.textContent);
+            previousStatus.className = 'reader-book';
+        }
+        const pending = display(chat.question, null, rid);
+        pending.lastChild.appendChild(status);
+        status.className = ''; status.textContent = d.thinking;
+        if (payload) pending.scrollIntoView({block:'nearest'});
         try {
             let body = payload;
             for (let attempt = 0; attempt < 240 && rid === chat.rid; attempt++) {
@@ -86,12 +141,23 @@
                 }
                 const result = await reply.json();
                 if (rid !== chat.rid) return;
-                if (result.state === 'ready') { display(result); status.textContent = ''; return; }
+                if (result.state === 'ready') {
+                    const wasVisible = pending.getBoundingClientRect().bottom > 0 && pending.getBoundingClientRect().top < window.innerHeight;
+                    form.before(status); status.className = 'sr-only'; status.textContent = d.ready;
+                    if (Array.isArray(result.previous_turns)) {
+                        turns.replaceChildren();
+                        result.previous_turns.forEach((t, i) => display(t.question, t, rid + '-' + i));
+                    } else pending.remove();
+                    const latest = display(chat.question, result, rid);
+                    if (wasVisible) latest.scrollIntoView({block:'start'});
+                    return;
+                }
                 if (result.state === 'failed') {
                     status.textContent = diagnostic(result.message || d.error, result.reference || rid);
                     return;
                 }
                 if (result.state !== 'working' && result.state !== 'busy') {
+                    if (result.state === 'unavailable_book' || result.state === 'missing') turns.replaceChildren(pending);
                     status.textContent = ({not_configured:d.config, limited:d.limit, missing:d.expired, unavailable_book:d.unavailable})[result.state] || d.error;
                     return;
                 }
@@ -118,7 +184,7 @@
         save(); input.value = ''; run(chat.rid, payload);
     });
     document.getElementById('reader-new').addEventListener('click', () => {
-        chat = newChat(); save(); updateSources(); turns.replaceChildren(); status.textContent = ''; input.value = '';
+        chat = newChat(); save(); updateSources(); form.before(status); status.textContent = ''; turns.replaceChildren(); start.hidden = false; input.value = '';
         send.disabled = false; if (section) section.value = ''; input.focus();
     });
     if (submitted) form.requestSubmit();

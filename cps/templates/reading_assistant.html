@@ -5,31 +5,44 @@
   data-account="{{ current_user.id }}" data-sources="{{ sources|join(',') }}" data-book="{{ book.id if book else '' }}" data-uuid="{{ book.uuid if book else '' }}"
   data-discuss="{{ _('Discuss this book') }}" data-book-chat="{{ url_for('reading_notebook.assistant') }}" data-limit="{{ _('You have reached the hourly question limit. Try again later.') }}" data-source="{{ url_for('reading_notebook.assistant_source', book_id=0) }}" data-import="{{ url_for('zlibrary_catalog.import_from_browser') }}"
   data-activity="{{ url_for('reading_notebook.activity') }}" data-thinking="{{ _('Consulting your library…') }}"
-  data-reference="{{ _('Reference') }}" data-connection="{{ _('Could not read the response from CWA. Reload to check this question.') }}"
+  data-ready="{{ _('Reply received.') }}" data-reference="{{ _('Reference') }}" data-connection="{{ _('Could not read the response from CWA. Reload to check this question.') }}"
   data-waiting="{{ _('CWA is still processing this question. Reload to check the result.') }}"
   data-error="{{ _('The assistant could not complete this question. Try again.') }}" data-config="{{ _('Ask your CWA administrator to configure Bedrock in Reading assistant settings.') }}"
   data-expired="{{ _('This conversation has been replaced. Start a new conversation.') }}" data-open="{{ _('Open book') }}" data-add="{{ _('Import EPUB into CWA') }}"
   data-confirm="{{ _('Import this EPUB into your CWA library?') }}" data-unavailable="{{ _('This book or edition is unavailable.') }}"
   {% if book %}data-sections="{{ url_for('reading_notebook.web_sections', book_id=book.id, uuid=book.uuid) }}"{% endif %}>
-  <h1>{{ _('Reading assistant') }}</h1>
-  {% if book %}<h2>{{ book.title }}</h2>{% endif %}
-  <form id="reader-question">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-    <div class="reader-sources" role="group" aria-label="{{ _('Search sources') }}">
-      {% for key, label in [('', _('Auto')), ('library', _('My library')), ('notes', _('Highlights')), ('external', 'Z-Library')] %}
-      <button type="button" class="reader-source" data-source="{{ key }}" aria-pressed="{{ 'true' if key in sources or (not key and not sources) else 'false' }}">{{ label }}</button>
+  <header class="reader-head">
+    <div><h1>{{ _('Reading assistant') }}</h1>{% if book %}<p class="reader-book">{{ book.title }}</p>{% endif %}</div>
+    <button id="reader-new" class="reader-quiet" type="button"><span class="glyphicon glyphicon-plus" aria-hidden="true"></span> {{ _('New conversation') }}</button>
+  </header>
+  <div class="reader-start" id="reader-start">
+    <h2>{{ _('What would you like to explore?') }}</h2>
+    <div class="reader-prompts">
+      {% for prompt in ([_('What themes have emerged so far?'), _('What should I read after this book?')] if book else ([_('Which ideas recur in my highlights?'), _('Find my recent highlights.')] if sources == ['notes'] else [_('Help me choose my next book.'), _('Which ideas recur in my highlights?')])) %}
+      <button type="button" class="reader-suggestion">{{ prompt }}</button>
       {% endfor %}
     </div>
-    {% if book %}<label for="reader-section">{{ _('Read through') }}</label>
-    <select class="form-control" id="reader-section"><option value="">{{ _('Book details only') }}</option></select>{% endif %}
-    <label for="reader-input">{{ _('Your question') }}</label>
-    <textarea class="form-control" id="reader-input" maxlength="500" rows="2" required placeholder="{{ _('What should I read after this book, and why?') if book else (_('Which of my notes discuss belonging?') if sources == ['notes'] else _('Search for a title or ask a reading question…')) }}">{{ question }}</textarea>
-    <div><button class="btn btn-primary" id="reader-send">{{ _('Ask') }}</button>
-    <button class="btn btn-default" id="reader-new" type="button">{{ _('New conversation') }}</button></div>
+  </div>
+  <div id="reader-turns" data-you="{{ _('You') }}" data-assistant="{{ _('Reading assistant') }}" data-sources="{{ _('Sources') }}"
+       data-library="{{ _('My library') }}" data-notes="{{ _('Highlights') }}" data-passage="{{ _('Book passage') }}" data-selection="{{ _('Selected passage') }}"
+       data-activity="{{ _('Reading activity') }}" data-analysis="{{ _('Library analysis') }}"></div>
+  <div id="reader-status" role="status"></div>
+  <form id="reader-question">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label class="sr-only" for="reader-input">{{ _('Your question') }}</label>
+    <textarea id="reader-input" maxlength="500" rows="2" required placeholder="{{ _('Ask about this book…') if book else _('Ask your reading assistant…') }}">{{ question }}</textarea>
+    {% if book %}<div class="reader-boundary"><label for="reader-section">{{ _('Read through') }}</label>
+    <select id="reader-section"><option value="">{{ _('Book details only') }}</option></select></div>{% endif %}
+    <div class="reader-controls">
+      <div class="reader-sources" role="group" aria-label="{{ _('Search sources') }}">
+        {% for key, label in [('', _('Auto')), ('library', _('My library')), ('notes', _('Highlights')), ('external', 'Z-Library')] %}
+        <button type="button" class="reader-source" data-source="{{ key }}" aria-pressed="{{ 'true' if key in sources or (not key and not sources) else 'false' }}">{{ label }}</button>
+        {% endfor %}
+      </div>
+      <button type="submit" id="reader-send">{{ _('Send') }} <span class="glyphicon glyphicon-arrow-up" aria-hidden="true"></span></button>
+    </div>
   </form>
-  <p id="reader-status" role="status"></p>
-  <div id="reader-turns" aria-live="polite" data-library="{{ _('My library') }}" data-notes="{{ _('Highlights') }}"></div>
-  <p><a href="{{ url_for('reading_notebook.connector_access', general=True) }}">{{ _('SynoAI access') }}</a></p>
+  <footer class="reader-footer"><a href="{{ url_for('reading_notebook.connector_access', general=True) }}">{{ _('SynoAI access') }}</a></footer>
 </section>
 {% endblock %}
 {% block js %}<script src="{{ url_for('static', filename='js/reading_assistant.js') }}"></script>{% endblock %}

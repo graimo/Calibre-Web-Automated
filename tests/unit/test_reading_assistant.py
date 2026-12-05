@@ -121,7 +121,7 @@ def library(app_data, tmp_path, monkeypatch):
 
 
 def turn(client, rid, body):
-    path = "/kosync/assistant/" + rid * 32
+    path = "/kosync/assistant/" + rid * 32 + "?format=rich"
     first = client.put(path, headers=device(1), json=dict(conversation="a" * 32, **body))
     assert first.status_code == 200 and first.json["state"] == "working", first.get_data(as_text=True)
     for _ in range(200):
@@ -165,7 +165,12 @@ def test_companion_recommends_compares_and_follows_up(library, monkeypatch):
     assert first["state"] == "ready" and [s["title"] for s in first["sources"]] == ["Ocean", "Tides"]
     follow = turn(client, "c", {"question": "Why the second one?"})
     assert follow["sources"][0]["title"] == "Tides"
-    assert follow["previous_turns"] == [{"question": "What should I read?", "answer": first["answer"]}]
+    earlier, = follow["previous_turns"]
+    assert earlier["question"] == "What should I read?" and earlier["answer"] == first["answer"]
+    assert earlier["blocks"] == first["blocks"] and [c["title"] for c in earlier["sources"]] == ["Ocean", "Tides"]
+    assert {"ref": 1} in follow["blocks"][0]["children"]
+    legacy = client.get("/kosync/assistant/" + "c" * 32, headers=device(1)).json
+    assert "blocks" not in legacy and legacy["previous_turns"] == [{"question": earlier["question"], "answer": earlier["answer"]}]
     assert client.get("/kosync/assistant/" + "c" * 32, headers=device(2)).json["state"] == "missing"
     assert (
         client.put(
@@ -872,3 +877,21 @@ def test_reading_time_joins_only_the_readers_annotated_editions(library, monkeyp
 
     monkeypatch.setattr(notebook_semantic, 'gateway_request', infer)
     assert turn(client, 'e', {'question': 'Time spent on books with my notes?'})['state'] == 'ready'
+
+
+def test_chat_markdown_uses_only_semantic_elements_and_known_citations():
+    from cps.reader_markup import answer_blocks
+
+    blocks = answer_blocks("## Title\n\n- **Bold** *italic* [2] [8]\n- `code [2]`\n\n> Text <b>literal</b>\n\n"
+                           "[Label](https://example.org/private) ![cover](https://example.org/image)", [{"number": 2}])
+    def walk(nodes):
+        for node in nodes:
+            yield node
+            if isinstance(node, dict):
+                yield from walk(node.get("children", []))
+    nodes = list(walk(blocks))
+    assert {"h2", "strong", "em", "ul", "li", "code", "blockquote"} <= {n.get("tag") for n in nodes if isinstance(n, dict)}
+    assert nodes.count({"ref": 2}) == 1 and not any(n == {"ref": 8} for n in nodes)
+    text = "".join(n for n in nodes if isinstance(n, str))
+    assert "[8]" in text and "code [2]" in text and "<b>literal</b>" in text
+    assert "Label" in text and "cover" in text and "example.org" not in text

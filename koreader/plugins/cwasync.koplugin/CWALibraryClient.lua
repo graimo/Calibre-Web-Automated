@@ -136,7 +136,7 @@ end
 
 function Client.assistantTurn(config, rid, payload)
     if config.server:sub(1, 8) ~= "https://" then return nil, "HTTPS required" end
-    return requestJson(config, "/kosync/assistant/" .. rid, 192 * 1024, payload and Json.encode(payload), 10)
+    return requestJson(config, "/kosync/assistant/" .. rid .. "?format=rich", 1024 * 1024, payload and Json.encode(payload), 10)
 end
 
 function Client.assistantSections(config, book)
