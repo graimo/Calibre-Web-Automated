@@ -42,9 +42,28 @@ function ChatPage.describe(card)
     return table.concat(parts, " · ")
 end
 
-function ChatPage.render(question, turn)
+function ChatPage.excerpt(text, limit)
+    local chars = {}
+    for ch in text:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+        if #chars == limit then return table.concat(chars), true end
+        chars[#chars+1] = ch
+    end
+    return table.concat(chars), false
+end
+
+function ChatPage.render(question, turn, context)
     local cards, sources = {}, turn.sources or {}
     for _, card in ipairs(sources) do
+        if type(card.number) == "number" then cards[card.number] = card end
+    end
+    local editions = turn.catalog_results
+    if not editions then
+        editions = {}
+        for _, card in ipairs(sources) do
+            if card.kind == "external" then editions[#editions+1] = card end
+        end
+    end
+    for _, card in ipairs(editions) do
         if type(card.number) == "number" then cards[card.number] = card end
     end
     local out = {
@@ -52,6 +71,12 @@ function ChatPage.render(question, turn)
         '<small><b>' .. escape(_("You")) .. '</b></small><br>' .. lines(question) .. '</div>',
         '<p style="margin:.6em 0 .4em;border-bottom:1px solid #777"><small><b>' .. escape(_("Reading assistant")) .. '</b></small></p>',
     }
+    if context and context.selection then
+        local preview, longer = ChatPage.excerpt(context.selection, 140)
+        table.insert(out, 1, '<p style="border-left:2px solid #777;padding-left:.55em"><small><a href="cwa-quote">'
+            .. escape(context.selection_chapter or _("Selected passage")) .. '</a><br>' .. lines(preview)
+            .. (longer and "…" or "") .. '</small></p>')
+    end
     if turn.blocks then
         markup(out, turn.blocks, cards)
     else
@@ -59,6 +84,20 @@ function ChatPage.render(question, turn)
         out[#out+1] = lines(turn.answer):gsub("%[(%d+)%]", function(n)
             return cards[tonumber(n)] and anchor(n, "[" .. n .. "]") or "[" .. n .. "]"
         end)
+    end
+    if #editions > 0 then
+        out[#out+1] = '<p><small><b>' .. escape(_("Editions on Z-Library")) .. '</b></small></p>'
+        for index, card in ipairs(editions) do
+            if type(card.number) == "number" then
+                local facts = {}
+                for _, field in ipairs({"author", "format", "language", "year", "publisher", "size"}) do
+                    if type(card[field]) == "string" and card[field] ~= "" then facts[#facts+1] = escape(card[field]) end
+                end
+                out[#out+1] = '<div style="margin:.4em 0;padding:.5em;border:1px solid #888"><b>' .. escape(card.title)
+                    .. '</b><br><small>' .. table.concat(facts, " · ") .. '</small><br>'
+                    .. anchor(card.number, escape(card.import_token and _("Download into CWA") or _("View edition"))) .. '</div>'
+            end
+        end
     end
     if #sources > 0 then
         out[#out+1] = '<p style="margin:1em 0 .25em;border-top:1px solid #888"><small><b>' .. escape(_("Sources")) .. ' (' .. #sources .. ')</b></small></p>'
@@ -69,7 +108,7 @@ function ChatPage.render(question, turn)
             end
         end
     end
-    return table.concat(out), cards
+    return table.concat(out), cards, editions
 end
 
 return ChatPage

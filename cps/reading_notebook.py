@@ -484,8 +484,16 @@ def assistant():
         abort(400)
     if request.form.get("catalog_search") == "1":
         return redirect(url_for("search.simple_search", query=question), code=303)
+    selection = request.form.get("selection", "").strip()
+    chapter = request.form.get("selection_chapter", "").strip()
+    if selection and (not book or book.uuid != request.form.get("uuid")):
+        abort(404)
+    if len(selection) > 2000 or len(chapter) > 160 or (chapter and not selection):
+        abort(400)
+    selection_key = sha256((chapter + "\0" + selection).encode()).hexdigest()[:24] if selection else ""
     page = render_title_template("reading_assistant.html", title=_("Reading assistant"), page="reading-assistant",
-                                 book=book, sources=list(dict.fromkeys(sources)), question=question)
+                                 book=book, sources=list(dict.fromkeys(sources)), question=question,
+                                 selection=selection, selection_chapter=chapter, selection_key=selection_key)
     return Response(page, headers={"Cache-Control": "private, no-store"}, mimetype="text/html")
 
 

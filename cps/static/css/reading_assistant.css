@@ -76,3 +76,16 @@ body.blur #reading-assistant {
   .reader-quiet { padding-inline-start: 0; }
   .reader-head { gap: 5px 15px; }
 }
+
+.reader-attachment { margin-block: 16px; color: var(--muted); }
+.reader-attachment summary { cursor: pointer; }
+.reader-attachment blockquote { max-height: 9em; overflow: auto; white-space: pre-wrap; border-inline-start: 2px solid var(--accent); padding: 4px 12px; margin: 8px 0; font: 1.1em/1.45 Georgia, serif; }
+.reader-editions { margin-block: 18px; }
+#reading-assistant .reader-editions h3 { color: var(--muted); font-weight: 600; font-size: 14px; margin: 0 0 8px; }
+.reader-edition { border: 1px solid var(--rule); border-inline-start: 3px solid var(--accent); padding: 12px 15px; margin-bottom: 8px; background: var(--paper); }
+#reading-assistant .reader-edition h4 { color: var(--ink); font: bold 20px/1.2 Georgia, serif; margin: 0 0 5px; }
+.reader-edition p { margin: 4px 0; }
+.reader-edition small { color: var(--muted); }
+.reader-edition form { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-top: 8px; }
+.reader-edition :is(button,a) { color: var(--accent); background: var(--wash); border: 0; border-radius: 4px; padding: 8px 12px; min-height: 44px; }
+.reader-edition [role=status] { color: var(--muted); }

@@ -67,6 +67,7 @@ def valid_payload(p):
             "through",
             "edition",
             "selection",
+            "selection_chapter",
         }
         and _text(p.get("question"), 500)
         and valid_id(p.get("conversation"))
@@ -80,6 +81,7 @@ def valid_payload(p):
                 and len(set(p["sources"])) == len(p["sources"]))
         )
         and ("selection" not in p or _text(p["selection"], 2000))
+        and ("selection_chapter" not in p or ("selection" in p and _text(p["selection_chapter"], 160)))
         and (
             ("book_id" not in p and "uuid" not in p)
             or (_positive(p.get("book_id")) and _text(p.get("uuid"), 128))
@@ -101,12 +103,12 @@ def _bibliography(cards):
 def _catalog_query(payload, query, bibliography):
     # Never relay model-generated text from a context containing private notes, EPUBs or past answers.
     term = query.casefold().strip()
-    if term in payload["question"].casefold() or any(
-        term == value.casefold() for book in bibliography for value in book.values()
-    ):
+    if term in payload["question"].casefold():
         return query.strip()
     if "external" in payload:  # Older clients opted in to a literal lookup only.
         raise ValueError("Unknown catalog term")
+    if any(term == value.casefold() for book in bibliography for value in book.values()):
+        return query.strip()
     # For a new recommendation let the model choose a title in a clean context. In particular,
     # the proposed query from the main conversation is deliberately absent from this request.
     packet = dict(question=payload["question"], focus={"catalog_query": True, "titles": bibliography[-16:]},
@@ -177,15 +179,20 @@ def _invoke(tools, name, args, allowed, bibliography, lookups, local_first):
 
 
 def _evidence(card):
-    return {k: v for k, v in card.items() if k not in ("uuid", "import_token", "document", "key", "page")}
+    return {k: v for k, v in card.items() if k not in ("uuid", "import_token", "import_block", "document", "key", "page")}
 
 
 def converse(tools, history, trace, renew, include_transcript=False):
     p = tools.payload
     sources = _allowed_sources(p)
     permitted = set().union(*(SOURCE_TOOLS[source] for source in sources))
-    local_first = "library" in sources and "external" in sources and "external" not in p
-    focus = {"sources": sorted(sources), "library_first": local_first}
+    question = p["question"].casefold()
+    named_catalog = re.search(r"\bz[ -]?lib(?:rary)?\b", question)
+    search_request = re.search(r"\b(?:cerc\w*|trov\w*|scaric\w*|search|find|look up|download)\b", question)
+    negated = re.search(r"\b(?:non|senza|not|never|without|don't|avoid)\b", question)
+    catalog_requested = "external" in sources and (sources == {"external"} or bool(named_catalog and search_request and not negated))
+    local_first = not catalog_requested and "library" in sources and "external" in sources and "external" not in p
+    focus = {"sources": sorted(sources), "library_first": local_first, "catalog_requested": catalog_requested}
     tables = reader_query.tables_for(sources, p)
     if tables:
         permitted.add("query_data")
@@ -199,7 +206,12 @@ def converse(tools, history, trace, renew, include_transcript=False):
             cards.extend(found)
         focus.update(book_id=p["book_id"], title=found[0]["title"], through_section=p.get("through"))
     if "selection" in p and "library" in sources:
-        cards.extend(tools.passages())
+        passage, = tools.passages()
+        if "book_id" in p:
+            passage.update(title=focus["title"], book_id=p["book_id"], uuid=p["uuid"])
+        if p.get("selection_chapter"):
+            passage["chapter"] = p["selection_chapter"]
+        cards.append(passage)
     # An old answer can contain details of a share that has since been revoked.
     editions = {tuple(ref) for turn in history for ref in turn.get("editions", [])}
     scopes = {turn["catalog_scope"] for turn in history if turn.get("catalog_scope")}
@@ -213,7 +225,8 @@ def converse(tools, history, trace, renew, include_transcript=False):
         editions.add((p["book_id"], p["uuid"], False))
     transcript = {}
     if include_transcript:
-        transcript["previous_turns"] = [dict(question=t["question"], answer=t["answer"], sources=t.get("sources", []))
+        transcript["previous_turns"] = [dict(question=t["question"], answer=t["answer"], sources=t.get("sources", []),
+                                             catalog_results=t.get("catalog_results", []))
                                         for t in history]
     history = [dict(question=t["question"], answer=t["answer"][:1400], sources=t.get("sources", [])) for t in history]
     previous_titles = _bibliography(c for turn in history for c in turn.get("sources", []))
@@ -221,10 +234,6 @@ def converse(tools, history, trace, renew, include_transcript=False):
     for step in range(6):
         trace.update(stage="model", step=step + 1, tool="-")
         allowed = permitted.copy()
-        if local_first and not any(
-            x["tool"] in ("library", "similar") and "numbers" in x for x in packet["lookups"]
-        ):
-            allowed.discard("external")
         focus["tools"] = sorted(allowed)
         packet.update(
             evidence=[dict(number=i, **_evidence(c)) for i, c in enumerate(cards, 1)],
@@ -257,6 +266,7 @@ def converse(tools, history, trace, renew, include_transcript=False):
                 editions=sorted(editions),
                 catalog_scope=next(iter(tools.query_catalog_scopes), None),
                 sources=[dict(number=i, **cards[i - 1]) for i in cited],
+                catalog_results=[dict(number=i, **c) for i, c in enumerate(cards, 1) if c["kind"] == "external"],
                 **transcript,
             )
         if step == 5:
@@ -280,7 +290,10 @@ def converse(tools, history, trace, renew, include_transcript=False):
                      len(indexes), (monotonic() - started) * 1000)
         except (ValueError, OSError, zlibrary_catalog.CatalogError) as error:
             reader_errors.record(error=error, **trace)
-            packet["lookups"].append(dict(tool=trace["tool"], unavailable=True))
+            failure = dict(tool=trace["tool"], unavailable=True)
+            if isinstance(error, zlibrary_catalog.CatalogError):
+                failure["status"] = error.code
+            packet["lookups"].append(failure)
     raise reader_errors.ReaderError("lookup_limit")
 
 
@@ -351,7 +364,7 @@ def _work(app, user_id, channel, rid, lease):
 
 
 def _history(old, payload):
-    boundary = ("conversation", "book_id", "uuid", "through", "edition", "selection")
+    boundary = ("conversation", "book_id", "uuid", "through", "edition", "selection", "selection_chapter")
     if not old or any(old.payload.get(k) != payload.get(k) for k in boundary):
         return []
     if (payload.get("book_id") or payload.get("selection")) and _notes_in_book(old.payload) and not _notes_in_book(payload):
@@ -367,6 +380,7 @@ def _history(old, payload):
                 question=old.payload["question"],
                 answer=old.result["answer"],
                 sources=refs,
+                catalog_results=old.result.get("catalog_results", []),
                 editions=old.result.get("editions", []),
                 catalog_scope=old.result.get("catalog_scope"),
             )
@@ -409,6 +423,8 @@ def response(user, channel, rid):
     elif channel == "kindle" and "previous_turns" in state:
         # Older plugins have a smaller response limit and display only the transcript.
         state["previous_turns"] = [dict(question=t["question"], answer=t["answer"]) for t in state["previous_turns"]]
+    if not rich:
+        state.pop("catalog_results", None)
     if channel == "connector":
         for card in state.get("sources", []):
             card.pop("import_token", None)

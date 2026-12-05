@@ -7,7 +7,8 @@
     const input = document.getElementById('reader-input'), section = document.getElementById('reader-section');
     const buttons = Array.from(form.querySelectorAll('.reader-source')), status = document.getElementById('reader-status');
     const turns = document.getElementById('reader-turns'), send = document.getElementById('reader-send');
-    const key = ['cwa.reader', d.turn, d.account, d.book, d.sources].join('/');
+    const quote = document.getElementById('reader-quote');
+    const key = ['cwa.reader', d.turn, d.account, d.book, d.sources].join('/') + (quote ? '/' + d.selectionKey : '');
     const token = form.elements.csrf_token.value;
     const id = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
     let chat;
@@ -88,17 +89,35 @@
                 link(details, d.discuss, d.bookChat + '?book=' + encodeURIComponent(source.book_id));
             }
             if (source.kind === 'activity' && source.period) link(details, source.title, d.activity + '?period=' + encodeURIComponent(source.period));
-            if (source.kind === 'external' && source.import_token) {
-                const action = element(details, 'form');
-                action.method = 'post'; action.action = d.import;
-                for (const [name, value] of Object.entries({csrf_token: token, token: source.import_token, start: '1', q: source.title})) {
-                    const field = element(action, 'input'); field.type = 'hidden'; field.name = name; field.value = value;
-                }
-                element(action, 'button', d.add).className = 'btn btn-default';
-                action.addEventListener('submit', e => { if (!window.confirm(d.confirm)) e.preventDefault(); });
-            }
+
         }
         return references;
+    }
+    function catalogEditions(parent, editions) {
+        if (!editions.length) return;
+        const group = element(parent, 'section'); group.className = 'reader-editions';
+        element(group, 'h3', d.editions + ' (' + editions.length + ')');
+        for (const book of editions) {
+            const tile = element(group, 'div'); tile.className = 'reader-edition';
+            element(tile, 'h4', book.title);
+            if (book.author) element(tile, 'p', book.author);
+            const facts = [book.format, book.language, book.year, book.publisher, book.size, book.isbn];
+            if (facts.some(Boolean)) element(tile, 'small', facts.filter(Boolean).join(' · '));
+            if (!book.import_token) {
+                const reason = ({upload_forbidden:d.uploadBlock, epub_upload_disabled:d.epubBlock})[book.import_block];
+                element(tile, 'p', reason || (book.format && book.format.toLowerCase() !== 'epub' ? d.formatBlock : d.missingEdition));
+                continue;
+            }
+            const action = element(tile, 'form'); action.className = 'zlc-import';
+            action.method = 'post'; action.action = d.import;
+            Object.assign(action.dataset, {starting:d.starting, failure:d.importError, open:d.open});
+            for (const [name, value] of Object.entries({csrf_token:token, token:book.import_token, start:'1', q:book.title})) {
+                const field = element(action, 'input'); field.type = 'hidden'; field.name = name; field.value = value;
+            }
+            const button = element(action, 'button', d.add);
+            button.setAttribute('aria-label', d.add + ' · ' + book.title);
+            element(action, 'span').setAttribute('role', 'status');
+        }
     }
     function message(article, role, label) {
         const box = element(article, 'div'); box.className = 'reader-message reader-message-' + role;
@@ -111,6 +130,7 @@
         const answer = message(article, 'answer', turns.dataset.assistant);
         if (data) {
             const body = element(answer, 'div'); body.className = 'reader-body';
+            catalogEditions(answer, data.catalog_results || (data.sources || []).filter(s => s.kind === 'external'));
             const references = sourceCards(answer, data.sources || [], turnId);
             richText(body, data.blocks || [data.answer], references);
         }
@@ -179,6 +199,10 @@
         if (send.disabled || !input.value.trim()) return;
         const payload = {conversation:chat.conversation, question:input.value.trim(), sources:[...chat.sources]};
         if (d.book) Object.assign(payload, {book_id:Number(d.book),uuid:d.uuid});
+        if (quote) {
+            payload.selection = quote.textContent;
+            if (d.selectionChapter) payload.selection_chapter = d.selectionChapter;
+        }
         if (section && section.value && edition) Object.assign(payload, {through:Number(section.value), edition});
         Object.assign(chat, {rid:id(), question:payload.question, through:payload.through, edition:payload.edition});
         save(); input.value = ''; run(chat.rid, payload);

@@ -49,6 +49,13 @@
           <ol id="notes"></ol>
         </div-->
     </div>
+    {% if current_user.is_authenticated and not current_user.is_anonymous %}
+    <form id="discuss-selection" hidden method="post" target="_blank" rel="noopener" action="{{ url_for('reading_notebook.assistant', book=bookid) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="uuid" value="{{ book_uuid }}">
+      <input type="hidden" name="selection"><input type="hidden" name="selection_chapter">
+      <button type="submit">{{ _('Ask AI about this passage') }}</button>
+    </form>
+    {% endif %}
     <div id="main">
 
         <div id="titlebar">

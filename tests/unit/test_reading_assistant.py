@@ -280,10 +280,59 @@ def test_legacy_external_opt_in_and_import_is_a_reader_action(library, monkeypat
         )
 
     monkeypatch.setattr(notebook_semantic, "gateway_request", infer)
-    assert turn(client, "4", {"question": "Find Ocean"})["sources"] == []
+    assert turn(client, "4", {"question": "Find Ocean"})["sources"][0]["kind"] == "book"
     assert turn(client, "5", {"question": "Find something", "external": True})["sources"] == []
     card = turn(client, "6", {"question": "Find Ocean", "external": True})["sources"][0]
     assert queries == [("Ocean", 1, ("italian",), ("epub",))] and card["import_token"] == "reader-only"
+
+
+def test_catalog_edition_tiles_keep_uncited_editions_and_target_the_reader(library, monkeypatch):
+    from cps import zlibrary_catalog
+
+    client, state, _ = library
+    state.get(ub.User, 1).role |= constants.ROLE_UPLOAD
+    state.commit()
+    def search(query, **options):
+        assert query == "Ocean" and options["import_user"] == 1
+        return {"books": [dict(title="Ocean", format="EPUB", language=lang, import_token="private-" + lang)
+                          for lang in ("Italian", "English")]}
+
+    def infer(_, packet, __):
+        assert "private-" not in json.dumps(packet)
+        if packet["history"]:
+            return dict(tool="answer", arguments={"text": "See the editions above."})
+        assert packet["focus"]["catalog_requested"]
+        if not packet["lookups"]:
+            return dict(tool="external", arguments={"query": "Ocean"})
+        return dict(tool="answer", arguments={"text": "Ocean [1]"})
+
+    monkeypatch.setattr(zlibrary_catalog, "search", search)
+    monkeypatch.setattr(zlibrary_catalog, "_epub_upload_allowed", lambda: True)
+    monkeypatch.setattr(notebook_semantic, "gateway_request", infer)
+    answer = turn(client, "1", {"question": "Cerca Ocean su Z-Library"})
+    assert [c["number"] for c in answer["sources"]] == [1]
+    assert [c["import_token"] for c in answer["catalog_results"]] == ["private-Italian", "private-English"]
+    followup = turn(client, "2", {"question": "Which edition?"})
+    assert followup["previous_turns"][0]["catalog_results"] == answer["catalog_results"]
+
+
+def test_discuss_selected_passage_identifies_edition_and_chapter(library, monkeypatch):
+    client, _, _ = library
+    hdr = {"X-Test-User": "1"}
+    csrf = re.search(rb'name="csrf_token" value="([^"]+)"', client.get("/reading-assistant", headers=hdr).data)[1].decode()
+    data = dict(selection="Selected <passage>", selection_chapter="Chapter I", uuid="edition-1")
+    form = dict(csrf_token=csrf, **data)
+    page = client.post("/reading-assistant?book=1", headers=hdr, data=form)
+    assert page.status_code == 200 and b'Selected &lt;passage&gt;' in page.data
+    assert client.post("/reading-assistant?book=3", headers=hdr, data=form).status_code == 404
+    assert client.post("/reading-assistant?book=2", headers=hdr, data=form).status_code == 404
+    def infer(_, packet, __):
+        card = packet["evidence"][1]
+        assert (card["kind"], card["title"], card["chapter"], card["text"]) == ("selection", "Ocean", "Chapter I", data["selection"])
+        return dict(tool="answer", arguments={"text": "That passage [2]."})
+    monkeypatch.setattr(notebook_semantic, "gateway_request", infer)
+    answer = turn(client, "1", dict(question="What does this mean?", book_id=1, **data))
+    assert answer["sources"][0]["uuid"] == "edition-1"
 
 
 def test_auto_discovers_missing_book_and_followup_can_focus_on_highlights(library, monkeypatch):
@@ -300,7 +349,7 @@ def test_auto_discovers_missing_book_and_followup_can_focus_on_highlights(librar
         calls = packet["lookups"]
         if packet["question"] == "Find Moonrise":
             if not calls:
-                assert "external" not in packet["focus"]["tools"] and not packet["external"]
+                assert "external" in packet["focus"]["tools"] and packet["external"]
                 return {"tool": "library", "arguments": {"query": "Moonrise"}}
             if len(calls) == 1:
                 assert calls[0]["numbers"] == [] and packet["external"]

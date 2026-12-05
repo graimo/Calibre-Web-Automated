@@ -212,6 +212,27 @@ submit()
 assert(dialog.text:find("Bedrock reached the output limit.", 1, true) and dialog.text:find("abc123def456", 1, true))
 dialog.buttons_table[1][1].callback()
 
+local makeAction
+plugin.ui = {highlight = {addToHighlightDialog = function(_, _, builder) makeAction = builder end}}
+assistant.install(plugin)
+package.loaded.CWACatalog.activeBook = function() return {id = 7, uuid = "seven", title = "A story"} end
+local reader = {ui = {rolling = true}, selected_text = {text = "Il mare", pos0 = "chapter-one"}, onClose = noop,
+    getHighlightChapter = function(_, pos) assert(pos == "chapter-one"); return "Capitolo I" end}
+makeAction(reader).callback()
+assert(dialog.description:find("Il mare", 1, true) and dialog.description:find("Capitolo I", 1, true))
+package.loaded.CWALibraryClient.assistantTurn = function(_, _, payload)
+    assert(payload.book_id == 7 and payload.uuid == "seven" and payload.selection == "Il mare" and payload.selection_chapter == "Capitolo I")
+    return {state = "ready", answer = "Due edizioni", sources = {}, catalog_results = {
+        {kind = "external", number = 1, title = "Prima", format = "EPUB", language = "IT", import_token = "first"},
+        {kind = "external", number = 2, title = "Seconda", format = "EPUB", language = "EN", import_token = "second"}}}
+end
+dialog.input = "Quale edizione?"; submit()
+assert(dialog.text:find("Il mare", 1, true) and dialog.text:find("Download into CWA", 1, true))
+dialog.box_widget.html_link_tapped_callback({uri = "cwa-source:2"}); assert(routed == "Seconda")
+dialog.buttons_table[#dialog.buttons_table][1].callback(); dialog:onMenuSelect(dialog.item_table[1]); assert(routed == "Prima")
+dialog.box_widget.html_link_tapped_callback({uri = "cwa-quote"}); assert(dialog.text == "Il mare")
+package.loaded["ui/uimanager"]:close(dialog); dialog.buttons_table[1][1].callback()
+
 plugin.settings.password = nil
 assistant.show(plugin)
 assert(dialog.mode == "library" and not mode("auto").enabled and not mode("external").enabled)

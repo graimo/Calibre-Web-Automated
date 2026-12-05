@@ -13,6 +13,26 @@ var reader;
         bookmarks: calibre.bookmark ? [calibre.bookmark] : []
     });
 
+    const passageForm = document.getElementById('discuss-selection');
+    if (passageForm && reader.rendition) {
+        reader.rendition.on('selected', (cfi, contents) => {
+            const selected = contents.window.getSelection();
+            const range = selected && !selected.isCollapsed ? selected : contents.range(cfi);
+            const passage = range && range.toString().trim();
+            if (!passage) { passageForm.hidden = true; return; }
+            passageForm.elements.selection.value = Array.from(passage).slice(0, 2000).join('');
+            const section = reader.book.spine.get(contents.sectionIndex);
+            const entry = section && reader.book.navigation.get(section.href);
+            const chapter = (entry && entry.label) || contents.document.title || '';
+            passageForm.elements.selection_chapter.value = Array.from(chapter.trim()).slice(0, 160).join('');
+            passageForm.hidden = false;
+        });
+        reader.rendition.on('relocated', () => { passageForm.hidden = true; });
+        reader.rendition.on('click', (_event, contents) => {
+            if (!contents || contents.window.getSelection().isCollapsed) passageForm.hidden = true;
+        });
+    }
+
     function showReaderError(message, error) {
         try {
             console.error(message, error || "");

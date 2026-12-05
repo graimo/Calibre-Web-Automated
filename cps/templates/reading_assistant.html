@@ -3,18 +3,22 @@
 {% block body %}
 <section class="reading-assistant" id="reading-assistant" data-turn="{{ url_for('reading_notebook.assistant_turn', rid='RID') }}"
   data-account="{{ current_user.id }}" data-sources="{{ sources|join(',') }}" data-book="{{ book.id if book else '' }}" data-uuid="{{ book.uuid if book else '' }}"
+  data-selection-key="{{ selection_key }}" data-selection-chapter="{{ selection_chapter }}"
   data-discuss="{{ _('Discuss this book') }}" data-book-chat="{{ url_for('reading_notebook.assistant') }}" data-limit="{{ _('You have reached the hourly question limit. Try again later.') }}" data-source="{{ url_for('reading_notebook.assistant_source', book_id=0) }}" data-import="{{ url_for('zlibrary_catalog.import_from_browser') }}"
   data-activity="{{ url_for('reading_notebook.activity') }}" data-thinking="{{ _('Consulting your library…') }}"
-  data-ready="{{ _('Reply received.') }}" data-reference="{{ _('Reference') }}" data-connection="{{ _('Could not read the response from CWA. Reload to check this question.') }}"
+  data-ready="{{ _('Reply received.') }}" data-editions="{{ _('Editions on Z-Library') }}" data-starting="{{ _('Downloading into CWA…') }}" data-import-error="{{ _('Could not check the import. Try again.') }}"
+  data-format-block="{{ _('CWA imports EPUB editions.') }}" data-upload-block="{{ _('Your CWA account needs upload permission to import books.') }}"
+  data-epub-block="{{ _('EPUB uploads are disabled in CWA.') }}" data-missing-edition="{{ _('Z-Library did not provide a download reference for this edition.') }}" data-reference="{{ _('Reference') }}" data-connection="{{ _('Could not read the response from CWA. Reload to check this question.') }}"
   data-waiting="{{ _('CWA is still processing this question. Reload to check the result.') }}"
   data-error="{{ _('The assistant could not complete this question. Try again.') }}" data-config="{{ _('Ask your CWA administrator to configure Bedrock in Reading assistant settings.') }}"
-  data-expired="{{ _('This conversation has been replaced. Start a new conversation.') }}" data-open="{{ _('Open book') }}" data-add="{{ _('Import EPUB into CWA') }}"
-  data-confirm="{{ _('Import this EPUB into your CWA library?') }}" data-unavailable="{{ _('This book or edition is unavailable.') }}"
+  data-expired="{{ _('This conversation has been replaced. Start a new conversation.') }}" data-open="{{ _('Open book') }}" data-add="{{ _('Download into CWA') }}"
+  data-unavailable="{{ _('This book or edition is unavailable.') }}"
   {% if book %}data-sections="{{ url_for('reading_notebook.web_sections', book_id=book.id, uuid=book.uuid) }}"{% endif %}>
   <header class="reader-head">
     <div><h1>{{ _('Reading assistant') }}</h1>{% if book %}<p class="reader-book">{{ book.title }}</p>{% endif %}</div>
     <button id="reader-new" class="reader-quiet" type="button"><span class="glyphicon glyphicon-plus" aria-hidden="true"></span> {{ _('New conversation') }}</button>
   </header>
+  {% if selection %}<details class="reader-attachment" open><summary>{{ _('Selected passage') }}{% if selection_chapter %} · {{ selection_chapter }}{% endif %}</summary><blockquote id="reader-quote">{{ selection }}</blockquote></details>{% endif %}
   <div class="reader-start" id="reader-start">
     <h2>{{ _('What would you like to explore?') }}</h2>
     <div class="reader-prompts">
@@ -31,7 +35,7 @@
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <label class="sr-only" for="reader-input">{{ _('Your question') }}</label>
     <textarea id="reader-input" maxlength="500" rows="2" required placeholder="{{ _('Ask about this book…') if book else _('Ask your reading assistant…') }}">{{ question }}</textarea>
-    {% if book %}<div class="reader-boundary"><label for="reader-section">{{ _('Read through') }}</label>
+    {% if book and not selection %}<div class="reader-boundary"><label for="reader-section">{{ _('Read through') }}</label>
     <select id="reader-section"><option value="">{{ _('Book details only') }}</option></select></div>{% endif %}
     <div class="reader-controls">
       <div class="reader-sources" role="group" aria-label="{{ _('Search sources') }}">
@@ -45,4 +49,4 @@
   <footer class="reader-footer"><a href="{{ url_for('reading_notebook.connector_access', general=True) }}">{{ _('SynoAI access') }}</a></footer>
 </section>
 {% endblock %}
-{% block js %}<script src="{{ url_for('static', filename='js/reading_assistant.js') }}"></script>{% endblock %}
+{% block js %}<script src="{{ url_for('static', filename='js/zlibrary-catalog.js') }}"></script><script src="{{ url_for('static', filename='js/reading_assistant.js') }}"></script>{% endblock %}

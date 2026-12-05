@@ -133,11 +133,11 @@ openChat = function(plugin, key, config, chat, previous)
     local function draw(message, result, retry)
         local turn = result or {answer = message}
         local function openSource(card, historical)
-            if not historical then return require("CWACatalog").assistantSource(plugin, card, key) end
+            if not historical or (card.kind == "external" and card.format) then return require("CWACatalog").assistantSource(plugin, card, key) end
             UIManager:show(TextViewer:new{title = card.title, text = ChatPage.describe(card), show_menu = false})
         end
         local function showTurn(question, content, buttons, historical, on_close)
-            local html, cards = ChatPage.render(question, content)
+            local html, cards, editions = ChatPage.render(question, content, chat.context)
             local function source(card)
                 if not plugin.closed and account(plugin) == key then openSource(card, historical) end
             end
@@ -151,9 +151,26 @@ openChat = function(plugin, key, config, chat, previous)
                     list(_("Sources"), items)
                 end}
             end
+            if #editions > 0 then
+                buttons[#buttons+1] = {{text = _("Editions on Z-Library") .. " (" .. #editions .. ")", callback = function()
+                    local items = {}
+                    for _, card in ipairs(editions) do
+                        local label = {card.title}
+                        for _, field in ipairs({"author", "language", "year", "format"}) do
+                            if type(card[field]) == "string" and card[field] ~= "" then label[#label+1] = card[field] end
+                        end
+                        items[#items+1] = {text = table.concat(label, " · "), callback = function() source(card) end}
+                    end
+                    list(_("Editions on Z-Library"), items)
+                end}}
+            end
             local page = TextViewer:new{title = chat.title or _("Reading assistant"), text = html, text_format = "html",
                 buttons_table = buttons, show_menu = false, close_callback = on_close}
             page.box_widget.html_link_tapped_callback = function(link)
+                if link.uri == "cwa-quote" and chat.context.selection then
+                    return UIManager:show(TextViewer:new{title = chat.context.selection_chapter or _("Selected passage"),
+                        text = chat.context.selection, show_menu = false})
+                end
                 local number = tonumber((link.uri or ""):match("^cwa%-source:(%d+)$"))
                 if cards[number] then source(cards[number]) end
             end
@@ -248,7 +265,7 @@ prompt = function(plugin, key, config, chat, mode, draft, on_submit, previous, a
         if on_submit then on_submit() end
         local history = {}
         for _, turn in ipairs(previous or {}) do history[#history+1] = turn end
-        if answer then history[#history+1] = {question = chat.question, answer = answer.answer, blocks = answer.blocks, sources = answer.sources} end
+        if answer then history[#history+1] = {question = chat.question, answer = answer.answer, blocks = answer.blocks, sources = answer.sources, catalog_results = answer.catalog_results} end
         chat.question, chat.rid, chat.pending = question, freshId(), payload
         plugin.settings.reader_chats[key] = chat
         save(plugin)
@@ -266,13 +283,19 @@ prompt = function(plugin, key, config, chat, mode, draft, on_submit, previous, a
             UIManager:close(dialog); openChat(plugin, key, config, last)
         end}}
     end
-    dialog = SearchDialog:new{title = general and _("Search") or _("Reading assistant"), description = chat.title,
+    local description = chat.title
+    if chat.context.selection then
+        local excerpt, more = ChatPage.excerpt(chat.context.selection, 100)
+        description = table.concat({chat.context.selection_chapter or description or _("Selected passage"),
+            "“" .. excerpt .. (more and "…" or "") .. "”"}, "\n")
+    end
+    dialog = SearchDialog:new{title = general and _("Search") or _("Reading assistant"), description = description,
         input = draft, input_hint = general and _("Title or question") or _("Your message"), mode = mode or "auto", general_search = general,
         has_ai = key ~= nil, has_catalog = require("CWACatalog").isConfigured(plugin), buttons = buttons}
     UIManager:show(dialog); dialog:onShowKeyboard()
 end
 
-function Assistant.show(plugin, book, selection, scope)
+function Assistant.show(plugin, book, selection, scope, chapter)
     local key, config = account(plugin)
     if book or selection or scope == "notes" then
         if not key then return notify(_("Set your HTTPS CWA server and login first.")) end
@@ -280,11 +303,11 @@ function Assistant.show(plugin, book, selection, scope)
     end
     plugin.settings.reader_chats = plugin.settings.reader_chats or {}
     local last = plugin.settings.reader_chats[key]
-    local context = {scope = scope or "library", selection = selection}
+    local context = {scope = scope or "library", selection = selection, selection_chapter = chapter}
     if book then context.book_id, context.uuid = book.id, book.uuid end
     local chat = {conversation = freshId(), context = context, title = book and book.title}
-    if not book and not selection then return prompt(plugin, key, config, chat) end
-    local items = {{text = selection and _("Ask about this passage") or (book and _("Ask about this book") or _("New question")),
+    if selection or not book then return prompt(plugin, key, config, chat) end
+    local items = {{text = _("Ask about this book"),
         callback = function() prompt(plugin, key, config, chat) end}}
     if book and not selection then
         items[#items+1] = {text = _("Discuss up to a section I finished"), callback = function()
@@ -312,18 +335,24 @@ end
 function Assistant.install(plugin)
     local highlight = plugin.ui.highlight
     if not highlight or not highlight.addToHighlightDialog then return end
-    highlight:addToHighlightDialog("90_cwa_reading_assistant", function(reader)
-        return {text = _("Ask about this passage"), callback = function()
-            local text = reader.selected_text and reader.selected_text.text
-            if not text or text == "" then return end
-            reader:onClose()
-            -- Match complete UTF-8 characters without cutting a multibyte sequence.
-            local chars = {}
-            for ch in text:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
-                chars[#chars+1] = ch
-                if #chars == 2000 then break end
+    highlight:addToHighlightDialog("03_cwa_reading_assistant", function(reader)
+        return {text = _("Ask AI about this passage"), callback = function()
+            if not reader.selected_text and reader.hold_pos then reader:highlightFromHoldPos() end
+            local selection = reader.selected_text
+            if not selection or type(selection.text) ~= "string" or not selection.text:find("%S") then return end
+            local chapter = selection.chapter
+            if not chapter and selection.pos0 and reader.getHighlightChapter then
+                local anchor = reader.ui.rolling and selection.pos0 or selection.pos0.page
+                if anchor then
+                    local ok, title = pcall(reader.getHighlightChapter, reader, anchor)
+                    if ok then chapter = title end
+                end
             end
-            Assistant.show(plugin, require("CWACatalog").activeBook(plugin), table.concat(chars))
+            chapter = type(chapter) == "string" and chapter:find("%S") and ChatPage.excerpt(chapter, 160) or nil
+            local text = ChatPage.excerpt(selection.text, 2000)
+            local book = require("CWACatalog").activeBook(plugin)
+            reader:onClose()
+            Assistant.show(plugin, book, text, nil, chapter)
         end}
     end)
 end
@@ -332,7 +361,7 @@ function Assistant.close(plugin)
     stopPolling(plugin)
     if plugin.reader_view then UIManager:close(plugin.reader_view); plugin.reader_view = nil end
     local highlight = plugin.ui.highlight
-    if highlight and highlight.removeFromHighlightDialog then highlight:removeFromHighlightDialog("90_cwa_reading_assistant") end
+    if highlight and highlight.removeFromHighlightDialog then highlight:removeFromHighlightDialog("03_cwa_reading_assistant") end
 end
 
 return Assistant

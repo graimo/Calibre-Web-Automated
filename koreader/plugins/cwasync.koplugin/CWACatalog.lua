@@ -1521,7 +1521,7 @@ end
 
 function Catalog.assistantSource(plugin, card, key)
     if card.kind == "external" then
-        return showExternalBook(plugin, card, {import_enabled = card.import_token ~= nil})
+        return showExternalBook(plugin, card, {import_enabled = card.import_block ~= "upload_forbidden", import_block = card.import_block})
     elseif card.kind == "note" then
         local viewer
         viewer = TextViewer:new{title = card.title, text = table.concat({text(card.chapter), text(card.text), text(card.note)}, "\n\n"),

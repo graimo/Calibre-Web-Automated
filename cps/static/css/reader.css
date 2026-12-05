@@ -60,3 +60,5 @@
     font-size: 16px;
     text-align: center;
 }
+#discuss-selection { position: fixed; bottom: 3.2em; inset-inline-end: 1.2em; z-index: 100; }
+#discuss-selection button { padding: .7em 1em; border: 1px solid #81968a; border-radius: 6px; color: white; background: #244936; font: 600 15px/1.4 sans-serif; }

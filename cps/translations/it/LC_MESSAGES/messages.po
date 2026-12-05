@@ -7737,3 +7737,87 @@ msgstr "Mostra sezione Libri letti e Libri da leggere"
 
 #~ msgid "Separate Book Files from Library"
 #~ msgstr "Separa i file dei libri dalla biblioteca"
+
+msgid "Reading assistant"
+msgstr "Assistente di lettura"
+
+msgid "Selected passage"
+msgstr "Passaggio selezionato"
+
+msgid "Ask AI about this passage"
+msgstr "Chiedi all’AI su questo passaggio"
+
+msgid "Editions on Z-Library"
+msgstr "Edizioni su Z-Library"
+
+msgid "Download into CWA"
+msgstr "Scarica in CWA"
+
+msgid "Downloading into CWA…"
+msgstr "Download in CWA…"
+
+msgid "Could not check the import. Try again."
+msgstr "Impossibile verificare l’importazione. Riprova."
+
+msgid "CWA imports EPUB editions."
+msgstr "CWA importa le edizioni in EPUB."
+
+msgid "Your CWA account needs upload permission to import books."
+msgstr "Per importare libri, il tuo account CWA deve avere il permesso di caricamento."
+
+msgid "EPUB uploads are disabled in CWA."
+msgstr "Il caricamento degli EPUB è disattivato in CWA."
+
+msgid "Z-Library did not provide a download reference for this edition."
+msgstr "Z-Library non ha fornito il collegamento per scaricare questa edizione."
+
+msgid "Open book"
+msgstr "Apri libro"
+
+msgid "Book details only"
+msgstr "Solo informazioni sul libro"
+
+msgid "Read through"
+msgstr "Ho letto fino a"
+
+msgid "New conversation"
+msgstr "Nuova conversazione"
+
+msgid "Consulting your library…"
+msgstr "Sto consultando la tua libreria…"
+
+msgid "What would you like to explore?"
+msgstr "Cosa vorresti approfondire?"
+
+msgid "Ask about this book…"
+msgstr "Fai una domanda su questo libro…"
+
+msgid "Ask your reading assistant…"
+msgstr "Chiedi all’assistente di lettura…"
+
+msgid "Discuss this book"
+msgstr "Discuti di questo libro"
+
+msgid "My library"
+msgstr "La mia libreria"
+
+msgid "Sources"
+msgstr "Fonti"
+
+msgid "Reply received."
+msgstr "Risposta ricevuta."
+
+msgid "You"
+msgstr "Tu"
+
+msgid "Help me choose my next book."
+msgstr "Aiutami a scegliere il prossimo libro."
+
+msgid "Which ideas recur in my highlights?"
+msgstr "Quali idee ricorrono nelle mie sottolineature?"
+
+msgid "What themes have emerged so far?"
+msgstr "Quali temi sono emersi finora?"
+
+msgid "What should I read after this book?"
+msgstr "Cosa potrei leggere dopo questo libro?"

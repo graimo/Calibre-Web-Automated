@@ -2893,7 +2893,7 @@ def read_book(book_id, book_format):
     
     if book_format.lower() in ("epub", "kepub"):
         log.debug("Start epub reader for %d (%s)", book_id, book_format.lower())
-        return render_title_template('read.html', bookid=book_id, title=book.title,
+        return render_title_template('read.html', bookid=book_id, book_uuid=book.uuid, title=book.title,
                                      bookmark=bookmark, kosync_progress=kosync_progress,
                                      book_format=book_format.lower())
     elif book_format.lower() == "pdf":

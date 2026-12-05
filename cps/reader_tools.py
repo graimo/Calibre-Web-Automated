@@ -319,18 +319,19 @@ class ReaderTools:
             raise ValueError("Unknown catalog format")
         if language and language not in dict(zlibrary_catalog.filter_options()["languages"]):
             raise ValueError("Unknown catalog language")
+        blocked = zlibrary_catalog.import_block_reason(self.user)
         result = zlibrary_catalog.search(
             query,
             languages=(language,) if language else (),
             formats=(fmt,),
-            import_user=None if zlibrary_catalog.import_block_reason(self.user) else self.user.id,
+            import_user=None if blocked else self.user.id,
         )
         return [
             dict(
-                kind="external",
+                kind="external", import_block=blocked,
                 **{
                     k: b[k]
-                    for k in ("title", "author", "format", "language", "year", "import_token")
+                    for k in ("title", "author", "format", "language", "year", "publisher", "pages", "size", "isbn", "import_token")
                     if k in b
                 },
             )

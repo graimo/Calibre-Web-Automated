@@ -49,7 +49,9 @@ local function metadata(value)
 end
 
 local function readBatch(conn, cursor)
-    if cursor and cursor.rowid > 0 then
+    -- SQLite integers may be LuaJIT cdata, which KOReader cannot write as Lua settings.
+    if cursor and (type(cursor.rowid) ~= "number" or cursor.rowid < 1) then cursor = nil end
+    if cursor then
         local lookup = conn:prepare(PROJECTION .. " WHERE p.rowid = ?")
         local row = lookup:bind(cursor.rowid):step()
         lookup:close()
@@ -77,7 +79,7 @@ local function readBatch(conn, cursor)
     end
     stmt:close()
     return payload, {
-        cursor = last and { rowid = last[1], anchor = fingerprint(last) } or cursor,
+        cursor = last and { rowid = assert(tonumber(last[1])), anchor = fingerprint(last) } or cursor,
         done = scanned < BATCH_SIZE,
         accepted = #payload.pages,
         skipped = skipped,
