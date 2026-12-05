@@ -73,7 +73,7 @@ function ChatPage.render(question, turn, context)
     }
     if context and context.selection then
         local preview, longer = ChatPage.excerpt(context.selection, 140)
-        table.insert(out, 1, '<p style="border-left:2px solid #777;padding-left:.55em"><small><a href="cwa-quote">'
+        table.insert(out, 1, '<p style="border-left:2px solid #777;padding-left:.55em"><small><a href="cwa-quote:selection">'
             .. escape(context.selection_chapter or _("Selected passage")) .. '</a><br>' .. lines(preview)
             .. (longer and "…" or "") .. '</small></p>')
     end

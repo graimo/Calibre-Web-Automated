@@ -230,7 +230,7 @@ dialog.input = "Quale edizione?"; submit()
 assert(dialog.text:find("Il mare", 1, true) and dialog.text:find("Download into CWA", 1, true))
 dialog.box_widget.html_link_tapped_callback({uri = "cwa-source:2"}); assert(routed == "Seconda")
 dialog.buttons_table[#dialog.buttons_table][1].callback(); dialog:onMenuSelect(dialog.item_table[1]); assert(routed == "Prima")
-dialog.box_widget.html_link_tapped_callback({uri = "cwa-quote"}); assert(dialog.text == "Il mare")
+dialog.box_widget.html_link_tapped_callback({uri = "cwa-quote:selection"}); assert(dialog.text == "Il mare")
 package.loaded["ui/uimanager"]:close(dialog); dialog.buttons_table[1][1].callback()
 
 plugin.settings.password = nil

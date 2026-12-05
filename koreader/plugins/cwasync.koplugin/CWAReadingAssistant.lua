@@ -167,7 +167,7 @@ openChat = function(plugin, key, config, chat, previous)
             local page = TextViewer:new{title = chat.title or _("Reading assistant"), text = html, text_format = "html",
                 buttons_table = buttons, show_menu = false, close_callback = on_close}
             page.box_widget.html_link_tapped_callback = function(link)
-                if link.uri == "cwa-quote" and chat.context.selection then
+                if link.uri == "cwa-quote:selection" and chat.context.selection then
                     return UIManager:show(TextViewer:new{title = chat.context.selection_chapter or _("Selected passage"),
                         text = chat.context.selection, show_menu = false})
                 end
