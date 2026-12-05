@@ -1,0 +1,13 @@
+.reading-assistant { max-width: 48em; }
+.reading-assistant h2 { font-size: 1.35em; }
+.reading-assistant form > label { display: block; margin: 1em 0 .4em; }
+.reader-sources { display: flex; flex-wrap: wrap; gap: .45em; margin: 1em 0; }
+.reader-source { font: inherit; color: inherit; background: transparent; border: 1px solid currentColor; border-radius: 1.3em; padding: .3em .9em; }
+.reader-source[aria-pressed="true"] { color: #fff; background: #39485a; border-color: #39485a; font-weight: 600; }
+.reader-source:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+#reader-input { margin-bottom: .8em; }
+#reader-turns article { padding: .75em 0 1em; border-bottom: 1px solid currentColor; }
+#reader-turns article p, #reader-turns blockquote { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+#reader-turns details { padding: .3em 0; }
+#reader-turns summary { cursor: pointer; }
+#reader-status { min-height: 1.5em; margin: .8em 0; }

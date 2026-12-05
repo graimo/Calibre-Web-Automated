@@ -3021,13 +3021,8 @@ def show_book(book_id):
         can_share_book = False
         try:
             from . import owner_library
-            if current_user.is_authenticated and not current_user.is_anonymous \
-                    and owner_library.get_owner_column() is not None:
-                if current_user.role_admin():
-                    can_share_book = True
-                elif owner_library.is_isolation_active(config) \
-                        and int(current_user.id) in owner_library.get_book_owner_ids(entry):
-                    can_share_book = True
+            if current_user.is_authenticated:
+                can_share_book = owner_library.can_manage_sharing(entry, current_user)
         except Exception as e:
             log.debug("owner share-eligibility check failed for book %s: %s", book_id, e)
 

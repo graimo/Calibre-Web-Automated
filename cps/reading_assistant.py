@@ -1,0 +1,411 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""CWA authorizes and executes every lookup proposed by the stateless model."""
+
+from concurrent.futures import ThreadPoolExecutor
+import re
+import os
+from threading import BoundedSemaphore
+from time import time
+
+from flask import abort, current_app, g, jsonify, request
+from sqlalchemy import case
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.orm import Session
+
+from . import calibre_db, db, logger, notebook_semantic, reader_tools, ub, zlibrary_catalog
+from .reading_notebook import valid_id
+
+log = logger.create()
+_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="reading-assistant")
+_slots = BoundedSemaphore(3)
+TOOLS = {
+    "library": {"query", "status", "language", "format", "shelf", "shared_by"},
+    "similar": {"book_id"},
+    "book": {"book_id"},
+    "passages": {"query"},
+    "notes": {"query"},
+    "activity": {"period"},
+    "external": {"query", "format", "language"},
+}
+SOURCE_TOOLS = {
+    "library": {"library", "book", "similar", "passages", "activity"},
+    "notes": {"notes"},
+    "external": {"external"},
+}
+
+
+def _allowed_sources(payload):
+    if "sources" in payload:
+        return set(payload["sources"] or SOURCE_TOOLS)
+    if payload.get("scope") == "notes":
+        return {"notes", "external"} if payload.get("external") else {"notes"}
+    return set(SOURCE_TOOLS) if payload.get("external", True) else {"library", "notes"}
+
+
+def _positive(value):
+    return type(value) is int and 0 < value < 2**63
+
+
+def _text(value, limit):
+    return isinstance(value, str) and 0 < len(value) <= limit and bool(value.strip()) and "\x00" not in value
+
+
+def valid_payload(p):
+    return (
+        isinstance(p, dict)
+        and set(p)
+        <= {
+            "question",
+            "conversation",
+            "external",
+            "scope",
+            "sources",
+            "book_id",
+            "uuid",
+            "through",
+            "edition",
+            "selection",
+        }
+        and _text(p.get("question"), 500)
+        and valid_id(p.get("conversation"))
+        and type(p.get("external", False)) is bool
+        and p.get("scope", "library") in ("library", "notes")
+        and (
+            "sources" not in p
+            or ("scope" not in p and "external" not in p
+                and isinstance(p["sources"], list) and len(p["sources"]) <= len(SOURCE_TOOLS)
+                and all(isinstance(s, str) and s in SOURCE_TOOLS for s in p["sources"])
+                and len(set(p["sources"])) == len(p["sources"]))
+        )
+        and ("selection" not in p or _text(p["selection"], 2000))
+        and (
+            ("book_id" not in p and "uuid" not in p)
+            or (_positive(p.get("book_id")) and _text(p.get("uuid"), 128))
+        )
+        and (
+            ("through" not in p and "edition" not in p)
+            or ("book_id" in p and _positive(p.get("through")) and valid_id(p.get("edition")))
+        )
+    )
+
+
+def _bibliography(cards):
+    return [
+        {k: c[k] for k in ("title", "authors", "author") if c.get(k)}
+        for c in cards if c.get("kind") in ("book", "external") and c.get("title")
+    ]
+
+
+def _catalog_query(payload, query, bibliography):
+    # Never relay model-generated text from a context containing private notes, EPUBs or past answers.
+    term = query.casefold().strip()
+    if term in payload["question"].casefold() or any(
+        term == value.casefold() for book in bibliography for value in book.values()
+    ):
+        return query.strip()
+    if "external" in payload:  # Older clients opted in to a literal lookup only.
+        raise ValueError("Unknown catalog term")
+    # For a new recommendation let the model choose a title in a clean context. In particular,
+    # the proposed query from the main conversation is deliberately absent from this request.
+    packet = dict(question=payload["question"], focus={"catalog_query": True, "titles": bibliography[-16:]},
+                  history=[], evidence=[], lookups=[], external=True, finish=False)
+    reply = notebook_semantic.gateway_request("/reader/step", packet, 42)
+    args = reply.get("arguments")
+    term = args.get("query") if reply.get("tool") == "external" and isinstance(args, dict) else None
+    if not _text(term, 160) or len(term.split()) > 14 or not re.fullmatch(r"[\w\s.,'’&:!?()–—-]+", term):
+        raise ValueError("No bibliographic search term")
+    return term.strip()
+
+
+def _invoke(tools, name, args, allowed, bibliography, lookups, local_first):
+    if (
+        not isinstance(name, str)
+        or name not in allowed
+        or not isinstance(args, dict)
+        or set(args) - TOOLS[name]
+    ):
+        raise ValueError("Unknown operation")
+    for key, value in args.items():
+        if not (_positive(value) if key == "book_id" else _text(value, 200)):
+            raise ValueError("Invalid argument")
+    if (name in ("similar", "book") and "book_id" not in args) or (
+        name in ("external", "notes") and "query" not in args
+    ):
+        raise ValueError("Missing argument")
+    if args.get("period", "month") not in ("month", "year", "all") or args.get("status", "unread") not in (
+        "finished",
+        "in_progress",
+        "unread",
+    ):
+        raise ValueError("Invalid filter")
+    if name == "external":
+        term = _catalog_query(tools.payload, args["query"], bibliography)
+        # A new title suggested after a broad catalog search may already be owned.
+        # Surface that edition first; a subsequent lookup can still request alternatives.
+        checked = any(item.get("tool") == "library" and item.get("query", "").casefold() == term.casefold()
+                      and "numbers" in item for item in lookups)
+        if local_first and not checked:
+            matches = tools.exact_title(term)
+            if matches:
+                return matches, dict(tool="library", query=term, found_before_external=True)
+        return tools.external(**{**args, "query": term}), dict(tool=name, query=term)
+    lookup = {"tool": name}
+    if name == "library" and args.get("query"):
+        lookup["query"] = args["query"]
+    return getattr(tools, name)(**args), lookup
+
+
+def _evidence(card):
+    return {k: v for k, v in card.items() if k not in ("uuid", "import_token", "document", "key", "page")}
+
+
+def converse(tools, history):
+    p = tools.payload
+    sources = _allowed_sources(p)
+    permitted = set().union(*(SOURCE_TOOLS[source] for source in sources))
+    local_first = "library" in sources and "external" in sources and "external" not in p
+    focus = {"sources": sorted(sources), "library_first": local_first}
+    cards = []
+    if "book_id" in p:
+        found = tools.book(p["book_id"])
+        if not found or found[0]["uuid"] != p["uuid"]:
+            return {"state": "unavailable_book"}
+        if "library" in sources:
+            cards.extend(found)
+        focus.update(book_id=p["book_id"], title=found[0]["title"], through_section=p.get("through"))
+    if "selection" in p and "library" in sources:
+        cards.extend(tools.passages())
+    # An old answer can contain details of a share that has since been revoked.
+    editions = {tuple(ref) for turn in history for ref in turn.get("editions", [])}
+    if len(editions) > 96 or not tools.can_revisit(editions):
+        editions.clear()
+        history = []
+    if "book_id" in p:
+        editions.add((p["book_id"], p["uuid"], False))
+    history = [{k: v for k, v in turn.items() if k != "editions"} for turn in history]
+    previous_titles = _bibliography(c for turn in history for c in turn.get("sources", []))
+    packet = dict(question=p["question"], focus=focus, history=history, lookups=[])
+    for step in range(6):
+        allowed = permitted.copy()
+        if local_first and not any(
+            x["tool"] in ("library", "similar") and "numbers" in x for x in packet["lookups"]
+        ):
+            allowed.discard("external")
+        focus["tools"] = sorted(allowed)
+        packet.update(
+            evidence=[dict(number=i, **_evidence(c)) for i, c in enumerate(cards, 1)],
+            external="external" in allowed, finish=step == 5
+        )
+        tools.session.rollback()
+        if tools.catalogue.session is not None:
+            tools.catalogue.session.rollback()
+        reply = notebook_semantic.gateway_request("/reader/step", packet, 42)
+        name, args = reply.get("tool"), reply.get("arguments")
+        if name == "answer" and isinstance(args, dict) and _text(args.get("text"), 5000):
+            answer = args["text"].strip()
+            cited = list(dict.fromkeys(int(x) for x in re.findall(r"\[(\d{1,3})\]", answer)))
+            if any(i < 1 or i > len(cards) for i in cited):
+                raise ValueError("Invalid citation")
+            editions.update(
+                (c["book_id"], c["uuid"], c["kind"] == "passage") for c in cards if c.get("book_id")
+            )
+            return dict(
+                state="ready",
+                answer=answer,
+                editions=sorted(editions),
+                sources=[dict(number=i, **cards[i - 1]) for i in cited],
+            )
+        if step == 5:
+            break
+        try:
+            hits, result = _invoke(
+                tools, name, args, allowed, previous_titles + _bibliography(cards), packet["lookups"], local_first
+            )
+            indexes = []
+            for card in hits:
+                if card not in cards and len(cards) < 24:
+                    cards.append(card)
+                if card in cards:
+                    indexes.append(cards.index(card) + 1)
+            result["numbers"] = indexes
+            packet["lookups"].append(result)
+        except (ValueError, OSError, zlibrary_catalog.CatalogError):
+            packet["lookups"].append(
+                dict(tool=name if isinstance(name, str) and name in TOOLS else "unknown", unavailable=True)
+            )
+    raise ValueError("Assistant exceeded lookup limit")
+
+
+def _work(app, user_id, channel, rid, lease):
+    session = None
+    try:
+        session = ub.init_db_thread()
+        with app.test_request_context():
+            query = session.query(ub.ReadingAssistantSession).filter_by(
+                user_id=user_id, channel=channel, request_id=rid, updated=lease, state="working"
+            )
+            row = query.first()
+            if not row:
+                return
+            payload, history = row.payload, row.history
+            try:
+                user = session.get(ub.User, user_id)
+                if not user or user.role_anonymous():
+                    raise ValueError("Reader unavailable")
+                g.flask_httpauth_user = user
+                catalogue = db.CalibreDB()
+                if db.CalibreDB.session_factory is not None:
+                    catalogue.init_session()
+                result = converse(reader_tools.ReaderTools(session, catalogue, user, payload), history)
+            except Exception as exc:
+                log.warning("Reading assistant unavailable (%s)", type(exc).__name__)
+                result = {"state": "failed"}
+            session.rollback()
+            query.update(
+                dict(state=result.pop("state"), result=result, updated=int(time())), synchronize_session=False
+            )
+            session.commit()
+    finally:
+        if session is not None:
+            session.close()
+            session.bind.dispose()
+        _slots.release()
+
+
+def _history(old, payload):
+    boundary = ("conversation", "book_id", "uuid", "through", "edition", "selection")
+    if not old or any(old.payload.get(k) != payload.get(k) for k in boundary):
+        return []
+    if (payload.get("book_id") or payload.get("selection")) and _notes_in_book(old.payload) and not _notes_in_book(payload):
+        return []
+    history = list(old.history)
+    if old.state == "ready":
+        refs = [
+            {k: c[k] for k in ("number", "kind", "title", "authors", "author", "book_id") if k in c}
+            for c in old.result["sources"]
+        ]
+        history.append(
+            dict(
+                question=old.payload["question"],
+                answer=old.result["answer"][:1400],
+                sources=refs,
+                editions=old.result.get("editions", []),
+            )
+        )
+    return history[-4:]
+
+
+def _notes_in_book(payload):
+    return payload.get("scope") == "notes" or "notes" in (payload.get("sources") or [])
+
+
+def response(user, channel, rid):
+    if user.role_anonymous():
+        abort(403)
+    if not valid_id(rid):
+        abort(400)
+    payload = None
+    if request.method == "PUT":
+        if request.content_length is None or request.content_length > 24000:
+            abort(413)
+        payload = request.get_json(silent=True)
+        if not valid_payload(payload):
+            abort(400)
+    state = lookup(user.id, channel, rid, payload)
+    editions = state.pop("editions", [])
+    if editions:
+        g.flask_httpauth_user = user._get_current_object() if hasattr(user, "_get_current_object") else user
+        calibre_db.ensure_session()
+        if not reader_tools.ReaderTools(ub.session, calibre_db, user, {}).can_revisit(editions):
+            state = {"state": "unavailable_book"}
+    if channel == "connector":
+        for card in state.get("sources", []):
+            card.pop("import_token", None)
+    result = jsonify(version=1, **state)
+    result.headers["Cache-Control"] = "private, no-store"
+    return result
+
+
+def lookup(user_id, channel, rid, payload):
+    table = ub.ReadingAssistantSession
+    now = int(time())
+    with Session(ub.session.get_bind()) as session:
+        old = session.get(table, (user_id, channel))
+        if (
+            channel == "connector"
+            and payload
+            and old
+            and old.payload["conversation"] == payload["conversation"]
+            and "book_id" not in payload
+        ):
+            # SynoAI sends only the new question; keep the explicitly chosen book boundary in CWA.
+            payload = {
+                **{k: old.payload[k] for k in ("book_id", "uuid", "through", "edition") if k in old.payload},
+                **payload,
+            }
+        if old and old.request_id == rid:
+            if payload is not None and old.payload != payload:
+                return {"state": "conflict"}
+            if old.state != "working" or old.updated > now - 600:
+                return dict(state=old.state, **(old.result or {}))
+            payload = old.payload
+        elif payload is None:
+            return {"state": "missing"}
+        if notebook_semantic.configuration() != (
+            notebook_semantic.GATEWAY + "/embeddings",
+            notebook_semantic.TITAN,
+        ):
+            return {"state": "not_configured"}
+        if not _slots.acquire(blocking=False):
+            return {"state": "busy"}
+        submitted = False
+        try:
+            data = dict(
+                request_id=rid,
+                payload=payload,
+                history=_history(old, payload),
+                updated=now,
+                state="working",
+                result=None,
+            )
+            stmt = insert(table).values(user_id=user_id, channel=channel, **data)
+            if old:
+                if old.state == "working" and old.updated > now - 600:
+                    return {"state": "busy"}
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=["user_id", "channel"],
+                    set_=data,
+                    where=(table.request_id == old.request_id)
+                    & (table.updated == old.updated)
+                    & (table.state == old.state),
+                )
+            else:
+                stmt = stmt.on_conflict_do_nothing()
+            changed = session.execute(stmt).rowcount
+            if changed and (old is None or old.request_id != rid):
+                quota = ub.ReadingAssistantQuota
+                hour = now // 3600
+                try:
+                    limit = max(1, int(os.getenv("CWA_READER_QUESTIONS_PER_HOUR", "30")))
+                except ValueError:
+                    limit = 30
+                usage = insert(quota).values(user_id=user_id, hour=hour, count=1)
+                allowed = session.execute(
+                    usage.on_conflict_do_update(
+                        index_elements=["user_id"],
+                        set_={"hour": hour, "count": case((quota.hour == hour, quota.count + 1), else_=1)},
+                        where=(quota.hour != hour) | (quota.count < limit),
+                    )
+                ).rowcount
+                if not allowed:
+                    session.rollback()
+                    return {"state": "limited"}
+            session.commit()
+            if not changed:
+                return {"state": "busy"}
+            _pool.submit(_work, current_app._get_current_object(), user_id, channel, rid, now)
+            submitted = True
+            return {"state": "working"}
+        finally:
+            if not submitted:
+                _slots.release()

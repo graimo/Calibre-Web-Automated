@@ -1,27 +1,74 @@
 {% extends "layout.html" %}
+{% block header %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/reading_notebook.css') }}">
+{% endblock %}
 {% block body %}
 <h1>{{ _('Reading Notebook') }}</h1>
-<p><a href="{{ url_for('reading_notebook.activity') }}">{{ _('My Reading') }}</a></p>
-<form method="get" action="{{ url_for('reading_notebook.index') }}" class="form-inline" role="search">
-  <div class="form-group">
-    <label for="notebook-search" class="sr-only">{{ _('Search annotations') }}</label>
-    <input type="search" class="form-control" id="notebook-search" name="q" value="{{ filters.q }}" maxlength="250"
-           placeholder="{{ _('Search annotations') }}">
+<p><a href="{{ url_for('reading_notebook.assistant', scope='notes') }}">{{ _('Ask about my notes') }}</a> · <a href="{{ url_for('reading_notebook.activity') }}">{{ _('My Reading') }}</a> · <a href="{{ url_for('reading_notebook.connector_access') }}">{{ _('SynoAI access') }}</a></p>
+<form method="get" action="{{ url_for('reading_notebook.index') }}" role="search">
+  <div class="notebook-query">
+    <div class="notebook-phrase">
+      <label for="notebook-search" class="sr-only">{{ _('Search annotations') }}</label>
+      <input type="search" class="form-control" id="notebook-search" name="q" value="{{ filters.q }}" maxlength="250"
+             placeholder="{{ _('Search annotations') }}">
+    </div>
+    {% if concept_search %}
+    <div>
+      <label for="notebook-mode" class="sr-only">{{ _('Search type') }}</label>
+      <select class="form-control" id="notebook-mode" name="mode">
+        <option value="words">{{ _('Exact text') }}</option>
+        <option value="concept" {% if filters.mode == 'concept' %}selected{% endif %}>{{ _('By concept') }}</option>
+      </select>
+    </div>
+    {% endif %}
+    <button type="submit" class="btn btn-primary">{{ _('Search') }}</button>
   </div>
-  {% if filters.document %}<input type="hidden" name="document" value="{{ filters.document }}">{% endif %}
-  <div class="checkbox">
-    <label><input type="checkbox" name="favorites" value="1" {% if filters.favorites %}checked{% endif %}> {{ _('Favorites only') }}</label>
+  <div class="notebook-scope">
+    <div class="notebook-scope-select">
+      <label for="notebook-book" class="sr-only">{{ _('Book') }}</label>
+      <select class="form-control" id="notebook-book" name="document">
+        <option value="">{{ _('All books') }}</option>
+        {% for book in books %}
+          <option value="{{ book.document }}" {% if book.document == filters.document %}selected{% endif %}>{{ book.title }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    {% if chapters %}
+    <div class="notebook-scope-select">
+      <label for="notebook-chapter" class="sr-only">{{ _('Chapter') }}</label>
+      <input type="hidden" name="chapter_document" value="{{ filters.document }}">
+      <select class="form-control" id="notebook-chapter" name="chapter_scope">
+        <option value="">{{ _('All chapters') }}</option>
+        {% for chapter in chapters %}
+          <option value=":{{ chapter }}" {% if (chapter and filters.chapter == chapter) or (not chapter and filters.untitled) %}selected{% endif %}>
+            {{ chapter or _('Without a chapter') }}
+          </option>
+        {% endfor %}
+      </select>
+    </div>
+    {% endif %}
+    <div class="checkbox">
+      <label><input type="checkbox" name="favorites" value="1" {% if filters.favorites %}checked{% endif %}> {{ _('Favorites only') }}</label>
+    </div>
+    {% if entries %}
+      <a class="btn btn-default btn-sm notebook-export" href="{{ url_for('reading_notebook.export', **filters) }}">{{ _('Export Markdown') }}</a>
+    {% endif %}
   </div>
-  <button type="submit" class="btn btn-primary">{{ _('Search') }}</button>
-  {% if filters.document %}
-    <a class="btn btn-default" href="{{ url_for('reading_notebook.index', q=filters.q, favorites=filters.favorites|default(none)) }}">{{ _('All books') }}</a>
-  {% endif %}
-  {% if entries %}
-    <a class="btn btn-default" href="{{ url_for('reading_notebook.export', **filters) }}">{{ _('Export Markdown') }}</a>
-  {% endif %}
 </form>
 <p id="notebook-copy-status" role="status" aria-live="polite" class="sr-only"></p>
 <hr>
+{% if search_state %}
+  <div class="alert {{ 'alert-warning' if search_state == 'unavailable' else 'alert-info' }}" role="status">
+    {% if search_state == 'unavailable' %}
+      {{ _('Search by concept is unavailable. Try exact text search or try again in a moment.') }}
+    {% elif search_state == 'busy' %}
+      {{ _('The search index is busy. Try again in a moment.') }}
+    {% else %}
+      {{ _('CWA is indexing your highlights. The first search can take a few minutes.') }}
+    {% endif %}
+    <a class="alert-link" href="{{ url_for('reading_notebook.index', **filters) }}">{{ _('Check again') }}</a>
+  </div>
+{% endif %}
 {% for entry in entries %}
   {% set annotation = entry.annotation %}
   <article class="panel panel-default" aria-labelledby="notebook-title-{{ entry.id }}">
@@ -30,7 +77,12 @@
         <a href="{{ url_for('reading_notebook.index', document=entry.document) }}">{{ entry.title }}</a>
       </h2>
       {% if entry.authors or annotation.chapter %}
-        <small>{{ [entry.authors, annotation.chapter]|select|join(' · ') }}</small>
+        <small>
+          {{ entry.authors }}{% if entry.authors and annotation.chapter %} · {% endif %}
+          {% if annotation.chapter %}
+            <a href="{{ url_for('reading_notebook.index', document=entry.document, chapter=annotation.chapter) }}">{{ annotation.chapter }}</a>
+          {% endif %}
+        </small>
       {% endif %}
     </div>
     <div class="panel-body">
@@ -50,12 +102,13 @@
       </form>
     </div>
   </article>
-{% else %}
+{% else %}{% if not search_state %}
   {% if filters.q or filters.favorites or filters.document %}
     <p>{{ _('No annotations match these filters.') }}</p>
   {% else %}
     <p>{{ _('Import your existing highlights from the Reading Notebook menu in KOReader.') }}</p>
   {% endif %}
+{% endif %}
 {% endfor %}
 {% if current_page > 1 or has_next %}
   <nav aria-label="{{ _('Pages') }}">

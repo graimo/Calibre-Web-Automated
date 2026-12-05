@@ -114,8 +114,7 @@ def share_book_owners(book_id):
     if not is_owner_admin and int(current_user.id) not in current_owner_ids:
         abort(403)
 
-    valid_users = [u for u in ub.session.query(ub.User).order_by(ub.User.name).all()
-                   if not u.role_anonymous()]
+    valid_users = owner_library.sharing_users()
     valid_ids = {u.id for u in valid_users}
 
     if request.method == 'POST':

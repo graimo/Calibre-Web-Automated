@@ -128,6 +128,22 @@ function Client.notebook(config, query, body)
     return requestJson(config, "/kosync/notebook" .. (query or ""), 12 * 1024 * 1024, body)
 end
 
+function Client.searchNotebook(config, request_id, question)
+    if config.server:sub(1, 8) ~= "https://" then return nil, "HTTPS required" end
+    return requestJson(config, "/kosync/notebook/search/" .. request_id, 128 * 1024,
+        question and Json.encode{ question = question }, 10)
+end
+
+function Client.assistantTurn(config, rid, payload)
+    if config.server:sub(1, 8) ~= "https://" then return nil, "HTTPS required" end
+    return requestJson(config, "/kosync/assistant/" .. rid, 192 * 1024, payload and Json.encode(payload), 10)
+end
+
+function Client.assistantSections(config, book)
+    if config.server:sub(1, 8) ~= "https://" then return nil, "HTTPS required" end
+    return requestJson(config, "/kosync/assistant/book/" .. book.id .. "/sections?uuid=" .. url.escape(book.uuid), 1024 * 1024)
+end
+
 function Client.sharedHighlights(config, hash, after, change)
     local path = "/kosync/notebook/shared?document=" .. hash .. "&after=" .. after
     return requestJson(config, path, 2 * 1024 * 1024, change and Json.encode(change))
@@ -148,6 +164,14 @@ end
 function Client.catalogShelves(config, book_id, change)
     return requestJson(config, "/kosync/library/" .. book_id .. "/shelves", 128 * 1024,
         change and Json.encode(change))
+end
+
+function Client.catalogShare(config, book_id, uuid, recipient_id)
+    local path = "/kosync/library/" .. book_id .. "/share"
+    if recipient_id then
+        return requestJson(config, path, 2048, Json.encode{ uuid = uuid, recipient_id = recipient_id })
+    end
+    return requestJson(config, path .. "?uuid=" .. url.escape(uuid), 128 * 1024)
 end
 
 function Client.libraryCover(config, book_id)

@@ -76,10 +76,11 @@ def save_pages(user_id, payload):
     return len(events)
 
 
-def activity(user_id, period, day_page, book_page, today=None):
+def activity(user_id, period, day_page, book_page, today=None, *, session=None):
+    session = ub.session if session is None else session
     today = today or date.today()
     book, page = ub.ReadingActivityBook, ub.ReadingActivityPage
-    query = ub.session.query(page).join(book, book.id == page.book_id).filter(book.user_id == user_id)
+    query = session.query(page).join(book, book.id == page.book_id).filter(book.user_id == user_id)
     if period == "month":
         query = query.filter(page.day >= (today - timedelta(days=29)).isoformat())
     elif period == "year":
@@ -89,10 +90,10 @@ def activity(user_id, period, day_page, book_page, today=None):
     by_day = (query.with_entities(page.day, func.sum(page.seconds).label("seconds"),
                                   func.count(func.distinct(count_page)).label("pages"))
               .group_by(page.day).subquery())
-    total_seconds, total_pages, active_days = ub.session.query(
+    total_seconds, total_pages, active_days = session.query(
         func.coalesce(func.sum(by_day.c.seconds), 0), func.coalesce(func.sum(by_day.c.pages), 0), func.count(),
     ).select_from(by_day).one()
-    days = (ub.session.query(by_day).order_by(by_day.c.day.desc()).offset((day_page - 1) * PAGE_SIZE)
+    days = (session.query(by_day).order_by(by_day.c.day.desc()).offset((day_page - 1) * PAGE_SIZE)
             .limit(PAGE_SIZE + 1).all())
     # Count a revised copy with the same title/author together in the reading report.
     by_book = (query.with_entities(book.title, book.authors, func.sum(page.seconds).label("seconds"),
@@ -106,16 +107,16 @@ def activity(user_id, period, day_page, book_page, today=None):
             order_by=(page.started_at, page.id), rows=(None, -1),
         ).label("previous_end"),
     ).subquery()
-    sessions = ub.session.query(func.coalesce(func.sum(case(
+    sessions = session.query(func.coalesce(func.sum(case(
         (timeline.c.previous_end.is_(None), 1),
         (timeline.c.started_at - timeline.c.previous_end >= 30 * 60, 1),
         else_=0,
     )), 0)).scalar()
-    islands = ub.session.query(
+    islands = session.query(
         (func.julianday(by_day.c.day) - func.row_number().over(order_by=by_day.c.day)).label("island"),
     ).subquery()
-    lengths = ub.session.query(func.count().label("days")).select_from(islands).group_by(islands.c.island).subquery()
-    streak = ub.session.query(func.coalesce(func.max(lengths.c.days), 0)).scalar()
+    lengths = session.query(func.count().label("days")).select_from(islands).group_by(islands.c.island).subquery()
+    streak = session.query(func.coalesce(func.max(lengths.c.days), 0)).scalar()
     return dict(seconds=total_seconds, pages=total_pages, active_days=active_days, sessions=sessions, streak=streak,
                 days=days[:PAGE_SIZE], more_days=len(days) > PAGE_SIZE,
                 books=by_book[:PAGE_SIZE], more_books=len(by_book) > PAGE_SIZE)

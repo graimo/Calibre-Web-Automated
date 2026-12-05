@@ -405,6 +405,7 @@ def render_title_template(*args, **kwargs):
         return render_template(instance=config.config_calibre_web_title, sidebar=sidebar, simple=simple,
                        accept=config.config_upload_formats.split(','),
                        magic_shelf_routes=magic_shelf_routes,
+                       reader_search=bool(os.getenv("CWA_INFERENCE_TOKEN_FILE", "").strip()),
                        duplicate_notification=duplicate_notification,
                        book_sharers=book_sharers,
                        *args, **kwargs)

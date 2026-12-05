@@ -2,12 +2,14 @@ local Client = require("CWALibraryClient")
 local Index = require("CWACatalogIndex")
 local Views = require("CWACatalogViews")
 local Library = require("CWALibrary")
+local Notebook = require("CWANotebook")
 local Collections = require("CWALibraryCollections")
 local Status = require("CWALibraryStatus")
 local Blitbuffer = require("ffi/blitbuffer")
 local Button = require("ui/widget/button")
 local ButtonDialog = require("ui/widget/buttondialog")
 local CenterContainer = require("ui/widget/container/centercontainer")
+local ConfirmBox = require("ui/widget/confirmbox")
 local DataStorage = require("datastorage")
 local Device = require("device")
 local Geom = require("ui/geometry")
@@ -121,7 +123,7 @@ local function background(task, callback)
         local ok, completed, result, err, status, code = pcall(Trapper.dismissableRunInSubprocess,
             Trapper, task, {})
         fetching = nil
-        callback(ok and completed and result or nil, err, status, code)
+        callback(ok and completed and result or nil, err, status, code, ok and not completed)
     end)
 end
 
@@ -210,6 +212,56 @@ local function editFinished(plugin, book, changed)
     end)
 end
 
+local function shareBook(plugin, book, selected)
+    local config, key = configuration(plugin)
+    if not config or not NetworkMgr:isConnected() then
+        notify(_("Connect to Wi-Fi to share a CWA book."))
+        return
+    end
+    background(function()
+        return Client.catalogShare(config, book.id, book.uuid, selected and selected.id)
+    end, function(result, _error, status, _code, cancelled)
+        local _config, current_key = configuration(plugin)
+        if plugin.closed or current_key ~= key or cancelled then return end
+        if type(result) ~= "table" or result.uuid ~= book.uuid then
+            if status == 403 or status == 404 then
+                notify(_("Sharing is unavailable for this book."))
+            else
+                notify(selected and _("Could not share the book in CWA.")
+                    or _("Could not load CWA users."))
+            end
+            return
+        end
+        if selected then
+            notify(result.recipient_id == selected.id and T(_("Shared with %1."), selected.name)
+                or _("Could not share the book in CWA."))
+            return
+        end
+        local rows, picker = {}, nil
+        for _index, account in ipairs(type(result.recipients) == "table" and result.recipients or {}) do
+            if type(account.id) == "number" and text(account.name) ~= "" then
+                rows[#rows + 1] = { text = account.name, callback = function()
+                    UIManager:show(ConfirmBox:new{
+                        text = T(_("Share “%1” with %2?"), text(book.title), account.name),
+                        ok_text = _("Share book"),
+                        ok_callback = function()
+                            local _current, confirm_key = configuration(plugin)
+                            if plugin.closed or confirm_key ~= key then return end
+                            UIManager:close(picker)
+                            shareBook(plugin, book, account)
+                        end,
+                    })
+                end }
+            end
+        end
+        if #rows == 0 then
+            notify(_("There are no other CWA users to share this book with."))
+            return
+        end
+        picker = menu(_("Share with"), rows)
+    end)
+end
+
 local function showBook(plugin, book, details, changed, local_path)
     local path = local_path or Library.localPath(plugin, book)
     local edition = format(book)
@@ -255,14 +307,39 @@ local function showBook(plugin, book, details, changed, local_path)
             end,
         }
     end
+    if path then
+        buttons[2] = {{
+            text = _("Highlights"),
+            callback = function() UIManager:close(viewer); Notebook.showPassages(plugin, path) end,
+        }}
+    end
     if NetworkMgr:isConnected() then
-        buttons[2] = {
-            { text = book.read_status == "finished" and _("Mark as unread") or _("Mark as read"),
-                callback = function() UIManager:close(viewer); editFinished(plugin, book, changed) end },
-            { text = _("CWA shelves"),
-                callback = function() UIManager:close(viewer); editShelves(plugin, book, changed) end },
+        buttons[2] = buttons[2] or {}
+        buttons[2][#buttons[2] + 1] = {
+            text = _("CWA actions"),
+            callback = function()
+                local function action(fn)
+                    return function() UIManager:close(viewer); fn(plugin, book, changed) end
+                end
+                local choices = {
+                    { book.read_status == "finished" and _("Mark as unread") or _("Mark as read"),
+                        action(editFinished) },
+                    { _("CWA shelves"), action(editShelves) },
+                }
+                if details and details.can_share == true then
+                    choices[#choices + 1] = { _("Share book"), function()
+                        UIManager:close(viewer)
+                        shareBook(plugin, book)
+                    end }
+                end
+                choose(_("CWA actions"), choices)
+            end,
         }
     end
+    buttons[#buttons + 1] = {{text = _("Ask about this book"), callback = function()
+        UIManager:close(viewer)
+        require("CWAReadingAssistant").show(plugin, book)
+    end}}
     viewer = TextViewer:new{
         title = text(book.title),
         title_multilines = true,
@@ -276,19 +353,22 @@ end
 local function detailsFor(plugin, catalog, book, changed, local_path)
     catalog.details = catalog.details or {}
     local previous = catalog.details[book.uuid]
-    local config = configuration(plugin)
-    if previous or not config or not NetworkMgr:isConnected() then
+    local config, key = configuration(plugin)
+    local fresh = previous and os.time() - (previous.checked_at or 0) < CATALOG_REFRESH_INTERVAL
+    if fresh or not config or not NetworkMgr:isConnected() then
         showBook(plugin, book, previous, changed, local_path)
         return
     end
-    background(function() return Client.catalogDetails(config, book.id) end, function(details)
-        if plugin.closed then return end
+    background(function() return Client.catalogDetails(config, book.id) end, function(details, _error, _status, _code, cancelled)
+        local _config, current_key = configuration(plugin)
+        if plugin.closed or current_key ~= key or cancelled then return end
         if type(details) == "table" and details.uuid == book.uuid then
             details.modified = text(book.last_modified)
+            details.checked_at = os.time()
             catalog.details[book.uuid] = details
             storage:flush()
         else
-            details = nil
+            details = previous
         end
         showBook(plugin, book, details, changed, local_path)
     end)
@@ -599,10 +679,7 @@ local function searchZ(plugin, filters, query, page, previous)
     local config = configuration(plugin)
     if not config then notify(_("Log in to CWA to search Z-Library.")); return end
     if not NetworkMgr:isConnected() then
-        NetworkMgr:runWhenOnline(function()
-            if NetworkMgr:isConnected() then searchZ(plugin, filters, query, page, previous) end
-        end)
-        return
+        return notify(_("Connect to Wi-Fi to search Z-Library."))
     end
     background(function() return Client.searchZLibrary(config, query, page, filters) end, function(results, _error, status, code)
         if plugin.closed then return end
@@ -743,8 +820,10 @@ openZSearch = function(plugin, query, current, previous)
     dialog:onShowKeyboard()
 end
 
-function Catalog.searchZLibrary(plugin)
-    openZSearch(plugin, "", plugin.zlibrary_search_filters or { languages = {}, formats = {"epub"} })
+function Catalog.searchZLibrary(plugin, query)
+    local filters = plugin.zlibrary_search_filters or { languages = {}, formats = {"epub"} }
+    if query and query ~= "" then return searchZ(plugin, filters, query, 1) end
+    openZSearch(plugin, "", filters)
 end
 
 local function shelfSection(shelf, name, label)
@@ -1009,7 +1088,14 @@ local function catalogRows(plugin, state, getView)
         local view = getView()
         if shown(state, view) then list(plugin, state, view, keep_page and view.page) end
     end
-    for _index, entry in ipairs(Index.merge(plugin, state.catalog.books or {}, local_files or {})) do
+    local books, files = state.catalog.books or {}, local_files or {}
+    local entries
+    if state.local_search then
+        entries = Index.localEntries(plugin, books, files, (plugin.settings.library_accounts or {})[state.key])
+    else
+        entries = Index.merge(plugin, books, files)
+    end
+    for _index, entry in ipairs(entries) do
         local book, path = entry.book, entry.local_path
         local title, author, series = text(book.title), authors(book), text(book.series)
         local reading = Status.bookInfo(book, path)
@@ -1053,6 +1139,10 @@ local function catalogRows(plugin, state, getView)
                 return active
             end
             local function details()
+                if state.local_search then
+                    local cached = state.catalog.details and state.catalog.details[book.uuid]
+                    return showBook(plugin, book, cached, function() redraw(true) end, path)
+                end
                 detailsFor(plugin, state.catalog, book, function() redraw(true) end, path)
             end
             row.hold = details
@@ -1083,6 +1173,7 @@ local function catalogRows(plugin, state, getView)
 end
 
 local function emptyLibrary(state)
+    if state.local_search then return _("No matching books on this Kindle.") end
     return state.loading and _("Loading your library…")
         or (not state.catalog.books and not NetworkMgr:isConnected() and _("Connect to Wi-Fi to load the CWA catalog."))
         or _("No books match this view.")
@@ -1121,7 +1212,7 @@ list = function(plugin, state, previous, page)
     end
     if state.sharer then summary[#summary + 1] = state.sharer == true and _("Shared with me") or state.sharer end
     if state.query ~= "" then summary[#summary + 1] = state.query end
-    if state.cached then summary[#summary + 1] = _("Saved catalog") end
+    if state.cached and not state.local_search then summary[#summary + 1] = _("Saved catalog") end
     local options = {
         name = "cwasync_catalog", items_max_lines = 3,
         subtitle = table.concat(summary, " · "),
@@ -1173,7 +1264,7 @@ loadLibrary = function(plugin, state, view, explicit)
         end)
         return
     end
-    local online = config and NetworkMgr:isConnected()
+    local online = not state.local_search and config and NetworkMgr:isConnected()
     state.fetching = true
     background(function()
         local body, _error, status
@@ -1234,13 +1325,29 @@ function Catalog.connected(plugin)
     end
 end
 
-function Catalog.searchLibrary(plugin, query, previous)
-    searchPrompt(_("Search my library"), query or "", function(value)
+function Catalog.searchLibrary(plugin, query, previous, submitted)
+    local function search(value)
         if plugin.closed or value == "" then return end
         local state = newState(plugin)
         state.query, state.search_only = value, true
         openCatalogView(plugin, state, previous)
-    end)
+    end
+    if submitted and query and query ~= "" then return search(query) end
+    searchPrompt(_("Search my library"), query or "", search)
+end
+
+function Catalog.searchLocal(plugin, query)
+    if plugin.closed or query == "" then return end
+    local state = newState(plugin)
+    state.query, state.search_only, state.local_search = query, true, true
+    state.availability, state.loading = "local", false
+    local view = list(plugin, state)
+    -- Linked and downloaded copies already have paths. A cold index also needs
+    -- to recognize other local copies by their checksums, without fetching the feed.
+    if not local_files and state.catalog.books and #state.catalog.books > 0 then
+        UIManager:nextTick(function() loadLibrary(plugin, state, view) end)
+    end
+    return view
 end
 
 function Catalog.refresh(plugin, on_refreshed, imported_uuid)
@@ -1389,30 +1496,10 @@ function Catalog.installSearch(plugin)
             local original = instance_method or getmetatable(self).onShowFileSearch
             return original(self, search_string)
         end
-        if plugin.closed or search_string ~= nil or (plugin.cwa_library and not configuration(plugin)) then
+        if plugin.closed or search_string ~= nil then
             return searchFiles()
         end
-        local dialog
-        local function choose(action)
-            UIManager:close(dialog)
-            action()
-        end
-        local buttons = {
-            {{ text = _("Search my library"), callback = function()
-                choose(function() Catalog.searchLibrary(plugin) end)
-            end }},
-            {{ text = _("Search Z-Library"), callback = function()
-                choose(function() Catalog.searchZLibrary(plugin) end)
-            end }},
-        }
-        if not plugin.cwa_library then
-            buttons[#buttons + 1] = {{ text = _("Search files"), callback = function() choose(searchFiles) end }}
-        end
-        dialog = ButtonDialog:new{
-            title = _("Search"),
-            buttons = buttons,
-        }
-        UIManager:show(dialog)
+        require("CWAReadingAssistant").show(plugin)
         return true
     end
     searcher.onShowFileSearch = showSearch
@@ -1421,6 +1508,44 @@ function Catalog.installSearch(plugin)
             searcher.onShowFileSearch = instance_method
         end
     end
+end
+
+function Catalog.activeBook(plugin)
+    local path = plugin.ui.document and plugin.ui.document.file
+    if not path then return end
+    local state = newState(plugin)
+    for _, book in ipairs(state.catalog.books or {}) do
+        if Library.localPath(plugin, book) == path then return book end
+    end
+end
+
+function Catalog.assistantSource(plugin, card, key)
+    if card.kind == "external" then
+        return showExternalBook(plugin, card, {import_enabled = card.import_token ~= nil})
+    elseif card.kind == "note" then
+        local viewer
+        viewer = TextViewer:new{title = card.title, text = table.concat({text(card.chapter), text(card.text), text(card.note)}, "\n\n"),
+            buttons_table = {{{text = _("Close"), callback = function() UIManager:close(viewer) end},
+                {text = _("Open highlight"), callback = function() UIManager:close(viewer); Notebook.showSource(plugin, card, key) end}}}}
+        return UIManager:show(viewer)
+    elseif card.book_id then
+        local function open(catalog)
+            for _, book in ipairs(catalog.books or {}) do
+                if book.id == card.book_id and book.uuid == card.uuid then return detailsFor(plugin, catalog, book) end
+            end
+            notify(_("This book is no longer available."))
+        end
+        if card.text then
+            local viewer
+            viewer = TextViewer:new{title = card.chapter or card.title, text = card.text, buttons_table = {{
+                {text = _("Close"), callback = function() UIManager:close(viewer) end},
+                {text = _("Book details"), callback = function() UIManager:close(viewer); Catalog.refresh(plugin, open) end}}}}
+            return UIManager:show(viewer)
+        end
+        return Catalog.refresh(plugin, open)
+    end
+    UIManager:show(TextViewer:new{title = card.title, text = card.text or
+        T(_("%1 minutes · %2 active days · %3 pages"), card.minutes or 0, card.active_days or 0, card.pages or 0)})
 end
 
 return Catalog

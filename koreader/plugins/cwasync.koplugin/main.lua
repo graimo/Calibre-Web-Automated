@@ -31,7 +31,7 @@ end
 local CWASync = WidgetContainer:extend{
     name = "cwasync",
     title = _("Login to CWA Server"),
-    version = "1.17.5",  -- Plugin version
+    version = "1.23.0",  -- Plugin version
 
     push_timestamp = nil,
     pull_timestamp = nil,
@@ -237,6 +237,7 @@ end
 
 function CWASync:onReaderReady()
     self.reader_ready = true
+    require("CWAReadingAssistant").install(self)
     if self.ui.document and self.ui.document.file then CWALibrary.bookOpened(self, self.ui.document.file) end
     if self.settings.auto_sync then
         UIManager:nextTick(function()
@@ -447,6 +448,7 @@ If set to 0, updating progress based on page turns will be disabled.]]),
                 callback = function() CWACatalog.show(self) end,
             },
             CWALibrary.menu(self),
+            { text = _("Reading assistant"), callback = function() require("CWAReadingAssistant").show(self, CWACatalog.activeBook(self)) end },
             CWANotebook.menu(self),
             CWAReadingActivity.menu(self),
             CWASharedHighlights.menu(self),
@@ -1120,6 +1122,7 @@ end
 
 function CWASync:onCloseWidget()
     self.closed = true
+    require("CWAReadingAssistant").close(self)
     CWALibrary.stopWatchingStatus(self)
     if self.restore_home_search then
         self.restore_home_search()

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import base64
+from array import array
 from datetime import date, datetime, timezone
 from importlib import import_module
 from pathlib import Path
@@ -14,7 +15,7 @@ from jinja2 import ChoiceLoader, DictLoader, FileSystemLoader
 from sqlalchemy.orm import Session
 from werkzeug.security import generate_password_hash
 
-from cps import constants, csrf, reading_activity, reading_notebook, ub, zlibrary_catalog
+from cps import constants, csrf, notebook_semantic, reading_activity, reading_notebook, ub, zlibrary_catalog
 from cps.config_sql import ConfigSQL
 from cps.cw_login import LoginManager
 
@@ -89,6 +90,48 @@ def put(client, entries, user=1):
         "version": 1, "document": DOCUMENT, "title": "Libro di prova", "authors": "Autore",
         "entries": entries,
     })
+
+
+def test_notebook_browses_private_chapters_and_searches_by_concept(app_data, monkeypatch):
+    client, db = app_data
+    first = annotation(text="Luce del giorno sul balcone", note="", chapter="Mattina")
+    second = annotation("c" * 32, text="Un paese in lontananza", note="", chapter="Viaggio")
+    other = annotation(text="Nota privata di un altro lettore", chapter="Privato")
+    assert put(client, [first, second]).status_code == 200
+    assert put(client, [other], user=2).status_code == 200
+    own = {"X-Test-User": "1"}
+    path = "/reading-notebook"
+    filtered = client.get(path, headers=own, query_string={"document": DOCUMENT, "chapter": "Mattina"}).text
+    assert first["text"] in filtered
+    assert second["text"] not in filtered and other["chapter"] not in filtered
+    assert 'id="notebook-mode"' not in filtered
+
+    monkeypatch.setenv("CWA_NOTEBOOK_OLLAMA_URL", "http://ollama.example.test")
+    monkeypatch.setattr(notebook_semantic, "_job", None)
+    monkeypatch.setattr(ub, "init_db_thread", lambda: Session(ub._create_app_db_engine(db.bind.url.database)))
+    seen = []
+    phrase = "svegliarsi all’alba"
+
+    def embed(provider, inputs, timeout):
+        assert provider == ("http://ollama.example.test/api/embed", "bge-m3")
+        seen.extend(inputs)
+        return [array("f", [1, 0] if value in {first["text"], phrase} else [0, 1]) for value in inputs]
+
+    monkeypatch.setattr(notebook_semantic, "_embed", embed)
+    filters = {"mode": "concept", "q": phrase, "document": DOCUMENT, "chapter": "Mattina"}
+    assert "CWA is indexing your highlights" in client.get(path, headers=own, query_string=filters).text
+    notebook_semantic._job[2].result(timeout=5)
+    assert db.query(ub.ReadingNotebookEmbedding).count() == 2
+    results = client.get(path, headers=own, query_string=filters).text
+    assert first["text"] in results and second["text"] not in results
+    assert phrase in seen and other["text"] not in seen
+
+    edited = dict(first, text="Nuovo testo", datetime_updated="2026-12-05 09:00:00")
+    assert put(client, [edited]).status_code == 200
+    assert "CWA is indexing your highlights" in client.get(path, headers=own, query_string=filters).text
+    notebook_semantic._job[2].result(timeout=5)
+    results = client.get(path, headers=own, query_string=filters).text
+    assert "No annotations match" in results and edited["text"] in seen
 
 
 def test_reading_activity_deduplicates_imports_and_keeps_accounts_private(app_data):
@@ -360,3 +403,84 @@ def test_zlibrary_settings_admin_csrf_and_encrypted_session(app_data, monkeypatc
     db.expire_all()
     assert db.get(ub.ZLibraryConnection, 1) is None
     assert b"configured in the server environment" in client.get(path, headers=admin).data
+
+
+def test_kindle_and_connector_use_same_private_resumable_search(app_data, monkeypatch, tmp_path):
+    from time import monotonic, sleep
+    from cps import notebook_assistant
+
+    client, db = app_data
+    token_file = tmp_path / 'inference-key'
+    token_file.write_text('test-key-' * 8)
+    monkeypatch.setenv('CWA_INFERENCE_TOKEN_FILE', str(token_file))
+    monkeypatch.setattr(ub, 'init_db_thread', lambda: Session(ub._create_app_db_engine(db.bind.url.database)))
+    calls = []
+
+    def gateway(operation, payload, timeout):
+        calls.append((operation, payload))
+        if operation == '/embeddings':
+            return {'embeddings': [[1., 0.] for text in payload['input']]}
+        return {'answer': 'A private example [1].'}
+
+    monkeypatch.setattr(notebook_semantic, 'gateway_request', gateway)
+    def wait(path, headers):
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            db.expire_all()
+            result = client.get(path, headers=headers).json
+            if result['state'] == 'ready':
+                return result
+            assert result['state'] == 'working', result
+            sleep(.02)
+        pytest.fail('Search did not finish')
+
+    needle = 'a paraphrase'
+    assert put(client, [annotation(text='First reader only')]).status_code == 200
+    assert put(client, [annotation(text='Second reader secret')], user=2).status_code == 200
+    path = '/kosync/notebook/search/' + 'a' * 32
+    assert client.put(path, json={'question': needle}).status_code == 401
+    assert client.put(path, headers=device(1), json={'question': needle, 'user_id': 2}).status_code == 400
+    assert client.put(path, headers=device(1), json={'question': needle}).json['state'] == 'working'
+    result = wait(path, device(1))
+    assert result['sources'][0]['text'] == 'First reader only' and result['answer'].endswith('[1].')
+    assert client.get(path, headers=device(2)).json['state'] == 'missing'
+    assert client.put(path, headers=device(1), json={'question': needle}).json == result
+    assert client.put(path, headers=device(1), json={'question': 'different'}).json['state'] == 'conflict'
+    assert [name for name, _ in calls].count('/answer') == 1
+
+    access = '/reading-notebook/access'
+    browser = {'X-Test-User': '1'}
+    csrf_key = re.search(rb'name="csrf_token" value="([^"]+)"', client.get(access, headers=browser).data)[1].decode()
+    assert client.post(access, headers=browser, data={'action': 'create'}).status_code == 400
+    created = client.post(access, headers=browser, data={'action': 'create', 'csrf_token': csrf_key})
+    token = re.search(rb'<pre>([A-Za-z0-9_-]{43})</pre>', created.data)[1].decode()
+    assert token not in client.get(access, headers=browser).text
+    bearer = {'Authorization': 'Bearer ' + token}
+    connector = '/reading-notebook/connector/search/' + 'b' * 32
+    assert client.put(connector, headers=browser, json={'question': needle}).status_code == 401
+    assert client.get(path, headers=bearer).status_code == 401
+    assert client.put(connector, headers=bearer, json={'question': needle}).json['state'] == 'working'
+    assert wait(connector, bearer) == result
+    assert 'Second reader secret' not in repr(calls)
+    assert client.post(access, headers=browser, data={'action': 'revoke', 'csrf_token': csrf_key}).status_code == 200
+    assert client.get(connector, headers=bearer).status_code == 401
+
+
+def test_gateway_uses_only_dedicated_credentials(monkeypatch, tmp_path):
+    token = tmp_path / 'secret'
+    token.write_text('x' * 40)
+    monkeypatch.setenv('CWA_INFERENCE_TOKEN_FILE', str(token))
+    monkeypatch.setenv('CWA_NOTEBOOK_OLLAMA_URL', 'http://ignored.invalid')
+    captured = []
+
+    def post(self, address, **kwargs):
+        assert self.trust_env is False
+        captured.append((address, kwargs))
+        return SimpleNamespace(status_code=200, json=lambda: {'embeddings': [[0., 3.]]})
+
+    monkeypatch.setattr(notebook_semantic.requests.Session, 'post', post)
+    vector, = notebook_semantic._embed(notebook_semantic.configuration(), ['query'], 2)
+    assert list(vector) == [0., 1.]
+    address, kwargs = captured[0]
+    assert address == 'http://cwa-inference:8080/v1/embeddings' and kwargs['allow_redirects'] is False
+    assert kwargs['headers'] == {'Authorization': 'Bearer ' + 'x' * 40}

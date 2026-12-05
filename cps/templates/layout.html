@@ -108,15 +108,25 @@
             <div class="home-btn"><a class="home-btn-tooltip" href="{{url_for("web.index",page=1)}}" data-toggle="tooltip" title="" data-placement="bottom" data-original-title="Home"></a></div>
             <div class="plexBack"><a href="{{url_for('web.index')}}"></a></div>
         {% endif %}
-        {% if current_user.is_authenticated or g.allow_anonymous %}
-          <form class="navbar-form navbar-left" role="search" action="{{url_for('search.simple_search')}}" method="GET">
+        {% if (current_user.is_authenticated or g.allow_anonymous) and page != "reading-assistant" %}
+          {% set ask_reader = reader_search and current_user.is_authenticated and not current_user.role_anonymous() %}
+          <form class="navbar-form navbar-left{% if ask_reader %} reader-nav-search{% endif %}" role="search" action="{{ url_for('reading_notebook.assistant') if ask_reader else url_for('search.simple_search') }}" method="{{ 'POST' if ask_reader else 'GET' }}">
+            {% if ask_reader %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% endif %}
             <div class="form-group input-group input-group-sm">
               <label for="query" class="sr-only">{{_('Search')}}</label>
-              <input type="text" class="form-control" id="query" name="query" placeholder="{{_('Search Library')}}" value="{{searchterm}}">
+              <input type="text" class="form-control" id="query" name="query" {% if ask_reader %}maxlength="500"{% endif %} placeholder="{{ _('Search or ask a question') if ask_reader else _('Search Library') }}" value="{{searchterm}}">
               <span class="input-group-btn">
                 <button type="submit" id="query_submit" class="btn btn-default">{{_('Search')}}</button>
               </span>
             </div>
+            {% if ask_reader %}
+            <fieldset class="reader-nav-sources dropdown-menu">
+              <legend>{{ _('Limit search to') }}</legend>
+              {% for key, label in [('library', _('My library')), ('notes', _('Highlights')), ('external', 'Z-Library')] %}
+              <label><input type="checkbox" name="source" value="{{ key }}"> {{ label }}</label>
+              {% endfor %}
+            </fieldset>
+            {% endif %}
           </form>
         {% endif %}
         <div class="navbar-collapse collapse">
@@ -314,6 +324,9 @@
                 {% endif %}
               {% endfor %}
               {% if current_user.is_authenticated %}
+                <li id="nav_reading_assistant" {% if page == "reading-assistant" %}class="active"{% endif %}>
+                  <a href="{{ url_for('reading_notebook.assistant') }}"><span class="glyphicon glyphicon-comment"></span> {{ _('Reading assistant') }}</a>
+                </li>
                 <li id="nav_reading_notebook" {% if page == "reading-notebook" %}class="active"{% endif %}>
                   <a href="{{ url_for('reading_notebook.index') }}"><span class="glyphicon glyphicon-pencil"></span> {{ _('Reading Notebook') }}</a>
                 </li>

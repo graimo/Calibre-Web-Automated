@@ -2,10 +2,12 @@ local Client = require("CWALibraryClient")
 local Device = require("device")
 local DocSettings = require("docsettings")
 local Event = require("ui/event")
+local InputDialog = require("ui/widget/inputdialog")
 local Json = require("json")
 local Menu = require("ui/widget/menu")
 local NetworkMgr = require("ui/network/manager")
 local Notification = require("ui/widget/notification")
+local TextViewer = require("ui/widget/textviewer")
 local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
 local logger = require("logger")
@@ -111,7 +113,7 @@ local function legacyAnnotations(settings)
     return annotations
 end
 
-local function readBook(plugin, path)
+local function readAnnotations(plugin, path)
     local document = activeDocument(plugin)
     local doc_settings, annotations, props
     if document and document.file == path then
@@ -123,8 +125,22 @@ local function readBook(plugin, path)
         annotations = doc_settings:readSetting("annotations") or legacyAnnotations(doc_settings)
         props = doc_settings:readSetting("doc_props")
     end
+    return annotations, props or {}, doc_settings
+end
+
+local function isPassage(item)
+    local note = asText(item.note):find("%S")
+    return validPosition(item.page) and (item.drawer or note) and (note or asText(item.text):find("%S"))
+end
+
+local function bookTitle(path, props)
+    local title = asText(props.title)
+    return title:find("%S") and title or path:match("[^/]+$") or _("Unknown book")
+end
+
+local function readBook(plugin, path)
+    local annotations, props, doc_settings = readAnnotations(plugin, path)
     if not annotations or #annotations == 0 then return end
-    props = props or {}
     local entries, signatures, seen = {}, {}, {}
     local skipped = 0
     for _, item in ipairs(annotations) do
@@ -144,8 +160,7 @@ local function readBook(plugin, path)
     if type(checksum) ~= "string" or #checksum ~= 32 or not checksum:match("^%x+$") then
         return nil, #entries + skipped
     end
-    local title = asText(props.title)
-    if not title:find("%S") then title = path:match("[^/]+$") or _("Unknown book") end
+    local title = bookTitle(path, props)
     local authors = asText(props.authors)
     local book = { document = checksum:lower(), title = title, authors = authors, entries = entries }
     return book, skipped, md5(Json.encode({ book.document, title, authors, signatures }))
@@ -325,49 +340,285 @@ function Notebook.close(plugin)
     end
 end
 
-function Notebook.showPassages(plugin)
-    if not activeDocument(plugin) then return end
+local function jumpToPassage(plugin, item)
     local ui = plugin.ui
-    local items = {}
-    if plugin.notebook_return then
-        items[1] = {
-            text = _("Return to my reading position"),
-            callback = function() Notebook.returnToReading(plugin) end,
-        }
+    if not plugin.notebook_return then plugin.notebook_return = ui.link:getCurrentLocation() end
+    ui.link:addCurrentLocationToStack()
+    ui.bookmark:gotoBookmark(item.page, item.pos0)
+end
+
+local function openPassage(plugin, path, item)
+    local document = activeDocument(plugin)
+    if document and document.file == path then return jumpToPassage(plugin, item) end
+    local function opened(reader)
+        if reader.cwasync then jumpToPassage(reader.cwasync, item) end
     end
-    local annotations = ui.annotation.annotations
-    for index = 1, #annotations do
-        local item = annotations[index]
-        local text, note = asText(item.text), asText(item.note)
-        if (item.drawer or note:find("%S")) and (text:find("%S") or note:find("%S")) then
-            local title = item.chapter
-            if not title or title == "" then title = T(_("Page %1"), ui.bookmark:getBookmarkPageString(item.page)) end
-            items[#items + 1] = {
-                text = title .. "\n" .. (text ~= "" and text or note),
-                callback = function()
-                    if not plugin.notebook_return then plugin.notebook_return = ui.link:getCurrentLocation() end
-                    ui.link:addCurrentLocationToStack()
-                    ui.bookmark:gotoBookmark(item.page, item.pos0)
-                end,
-            }
-        end
+    if document then
+        plugin.ui:switchDocument(path, nil, opened)
+    else
+        require("apps/reader/readerui"):showReader(path, nil, nil, nil, opened)
     end
-    if #items == 0 then
-        notify(_("There are no passages in this book yet."))
-        return
+end
+
+local function searchPrompt(callback, cloud, last)
+    local dialog
+    local function submit(action, lower)
+        local text = dialog:getInputText():match("^%s*(.-)%s*$")
+        if text == "" then return end
+        UIManager:close(dialog)
+        action(lower and util.stringLower(text) or text)
     end
-    local menu = Menu:new{
-        title = _("Book passages"),
-        item_table = items,
+    local buttons = {{
+        { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
+        { text = cloud and _("Search Kindle") or _("Search"), is_enter_default = true,
+          callback = function() submit(callback, true) end },
+    }}
+    if cloud then
+        local online = {{ text = _("Ask my CWA highlights"), callback = function() submit(cloud) end }}
+        if last then online[#online + 1] = { text = _("Last CWA result"), callback = function()
+            UIManager:close(dialog); last()
+        end } end
+        buttons[#buttons + 1] = online
+    end
+    dialog = InputDialog:new{
+        title = _("Search highlights"), buttons = buttons,
+        description = cloud and _("Search this Kindle by word, or ask CWA about your backed-up highlights.")
+            or _("Words from a passage, note, or chapter"),
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+local function passageMenu(title, rows, trail, search)
+    local view = Menu:new{
+        title = title,
+        title_bar_left_icon = search and "appbar.search" or nil,
+        onLeftButtonTap = search,
+        item_table = rows,
         width = Device.screen:getWidth(),
         height = Device.screen:getHeight(),
         covers_fullscreen = true,
         is_borderless = true,
         is_popout = false,
         items_max_lines = 4,
+        onMenuSelect = function(_, item)
+            if item.callback then item.callback() end
+            return true
+        end,
+        onMenuHold = function(_, item)
+            if item.hold then item.hold() end
+            return true
+        end,
     }
-    menu.close_callback = function() UIManager:close(menu) end
-    UIManager:show(menu)
+    trail[#trail + 1] = view
+    view.close_callback = function() table.remove(trail) end
+    UIManager:show(view)
+end
+
+local function passages(plugin, books, title, trail, chapter, query)
+    local rows = {}
+    for _book_index, book in ipairs(books) do
+        for _item_index, item in ipairs(book.items) do
+            local text, note, name = asText(item.text), asText(item.note), asText(item.chapter)
+            if (chapter == nil or name == chapter)
+                    and (not query or util.stringLower(table.concat({ book.title, name, text, note }, "\n"))
+                        :find(query, 1, true)) then
+                local label = name
+                if name == "" and activeDocument(plugin) and plugin.ui.document.file == book.path then
+                    label = T(_("Page %1"), plugin.ui.bookmark:getBookmarkPageString(item.page))
+                end
+                if #books > 1 or query then label = label ~= "" and (book.title .. " · " .. label) or book.title end
+                local excerpt = text:find("%S") and text or note
+                local function jump()
+                    for index = #trail, 1, -1 do UIManager:close(table.remove(trail)) end
+                    openPassage(plugin, book.path, item)
+                end
+                rows[#rows + 1] = {
+                    text = (label ~= "" and (label .. "\n") or "") .. excerpt,
+                    callback = jump,
+                    hold = function()
+                        local preview
+                        preview = TextViewer:new{
+                            title = book.title,
+                            title_multilines = true,
+                            text = (name ~= "" and (name .. "\n\n") or "") .. text
+                                .. (note ~= "" and ("\n\n" .. T(_("Note: %1"), note)) or ""),
+                            buttons_table = {{
+                                { text = _("Close"), callback = function() UIManager:close(preview) end },
+                                { text = _("Go to passage"),
+                                    callback = function() UIManager:close(preview); jump() end },
+                            }},
+                        }
+                        UIManager:show(preview)
+                    end,
+                }
+            end
+        end
+    end
+    if #rows == 0 then rows[1] = { text = _("No highlights match your search.") } end
+    passageMenu(title, rows, trail)
+end
+
+local function localBook(plugin, path)
+    local annotations, props = readAnnotations(plugin, path)
+    local items = {}
+    for _, item in ipairs(annotations or {}) do
+        if isPassage(item) then items[#items + 1] = item end
+    end
+    if #items > 0 then return { path = path, title = bookTitle(path, props), items = items } end
+end
+
+local function chapters(plugin, book, trail)
+    local rows, counts = {}, {}
+    local function search()
+        searchPrompt(function(query) passages(plugin, { book }, _("Search results"), trail, nil, query) end)
+    end
+    for _index, item in ipairs(book.items) do
+        local chapter = asText(item.chapter)
+        if not counts[chapter] then
+            counts[chapter] = 0
+            rows[#rows + 1] = {
+                text = chapter ~= "" and chapter or _("Without a chapter"),
+                callback = function()
+                    passages(plugin, {book}, chapter ~= "" and chapter or _("Without a chapter"), trail, chapter)
+                end,
+                chapter = chapter,
+            }
+        end
+        counts[chapter] = counts[chapter] + 1
+    end
+    for _, row in ipairs(rows) do row.mandatory = tostring(counts[row.chapter]) end
+    table.insert(rows, 1, {
+        text = _("All highlights"), mandatory = tostring(#book.items),
+        callback = function() passages(plugin, {book}, book.title, trail) end,
+    })
+    if plugin.notebook_return and activeDocument(plugin) and plugin.ui.document.file == book.path then
+        table.insert(rows, 1, {
+            text = _("Return to my reading position"),
+            callback = function()
+                for index = #trail, 1, -1 do UIManager:close(table.remove(trail)) end
+                Notebook.returnToReading(plugin)
+            end,
+        })
+    end
+    passageMenu(book.title, rows, trail, search)
+end
+
+function Notebook.showPassages(plugin, path)
+    local document = activeDocument(plugin)
+    path = path or (document and document.file)
+    if not path then return end
+    local book = localBook(plugin, path)
+    if book then chapters(plugin, book, {})
+    else notify(_("There are no highlights in this book on this Kindle.")) end
+end
+
+function Notebook.showSource(plugin, source, account_key, trail)
+    trail = trail or {}
+    Trapper:wrap(function()
+        for index, path in ipairs(paths(plugin, true, account_key)) do
+            if plugin.closed then return end
+            if Client.checksum(path) == source.document and validPosition(source.page) then
+                local item = { page = source.page }
+                -- Keep the precise local selection when available, including coordinates in PDFs.
+                for _, candidate in ipairs(readAnnotations(plugin, path) or {}) do
+                    local local_entry = entry(candidate)
+                    if local_entry and local_entry.key == source.key then item = candidate; break end
+                end
+                if trail[1] then UIManager:close(trail[1]) end
+                return openPassage(plugin, path, item)
+            end
+            if index % 4 == 0 then waitForInput() end
+        end
+        notify(_("This edition is not on this Kindle."))
+    end)
+end
+
+local function showCloudResults(plugin, result, account_key)
+    local rows, trail = {}, {}
+    if type(result.answer) == "string" and result.answer ~= "" then
+        rows[#rows + 1] = { text = result.answer, callback = function()
+            UIManager:show(TextViewer:new{ title = _("Answer"), text = result.answer })
+        end }
+    end
+    for index, source in ipairs(result.sources or {}) do
+        rows[#rows + 1] = { text = "[" .. index .. "] " .. asText(source.title)
+            .. (asText(source.chapter) ~= "" and (" · " .. source.chapter) or "") .. "\n"
+            .. (asText(source.text) ~= "" and source.text or asText(source.note)),
+            callback = function() Notebook.showSource(plugin, source, account_key, trail) end,
+            hold = function() UIManager:show(TextViewer:new{ title = source.title,
+                text = asText(source.text) .. "\n\n" .. asText(source.note) }) end }
+    end
+    if #rows == 0 then return notify(_("No matching backed-up highlights.")) end
+    passageMenu(result.mode == "words" and _("CWA highlights · exact text") or _("CWA highlights"), rows, trail)
+end
+
+local function cloudSearch(plugin, config, account_key, question)
+    if not NetworkMgr:isConnected() then return notify(_("Connect to Wi-Fi to search CWA highlights.")) end
+    local searches = plugin.settings.notebook_searches or {}
+    plugin.settings.notebook_searches = searches
+    if question then
+        searches[account_key] = { id = md5(tostring(os.time()) .. tostring({}) .. question), question = question }
+        save(plugin)
+    end
+    local pending = searches[account_key]
+    if not pending then return end
+    Trapper:wrap(function()
+        local completed, response, _err, status = Trapper:dismissableRunInSubprocess(function()
+            return Client.searchNotebook(config, pending.id, question or (not pending.accepted and pending.question))
+        end, {})
+        if not completed or plugin.closed or searches[account_key] ~= pending then return end
+        if not response then return notify(status == 400 and _("Use a question of up to 250 characters.") or message(status)) end
+        if response.state == "ready" then return showCloudResults(plugin, response, account_key) end
+        if response.state == "missing" then
+            pending.accepted = nil; save(plugin)
+            return notify(_("The saved search has expired. Open Last CWA result to run it again."))
+        end
+        if response.state == "working" then
+            pending.accepted = true; save(plugin)
+            return notify(_("CWA is searching. You can keep reading and open Last CWA result later."))
+        end
+        notify(response.state == "busy" and _("CWA is busy. Open Last CWA result to retry.")
+            or _("CWA could not complete this search. Try a new search."))
+    end)
+end
+
+function Notebook.showLibrary(plugin, search_first, query)
+    local config = configuration(plugin)
+    local key = config and md5(config.server .. "\n" .. config.username)
+    local function show(query)
+        Trapper:wrap(function()
+            local books, rows, trail = {}, {}, {}
+            for index, path in ipairs(paths(plugin, true, key)) do
+                if plugin.closed then return end
+                local book = localBook(plugin, path)
+                if book then books[#books + 1] = book end
+                if index % 8 == 0 then waitForInput() end
+            end
+            if plugin.closed then return end
+            if query then return passages(plugin, books, _("Search results"), trail, nil, query) end
+            if #books == 0 then return notify(_("There are no highlights on this Kindle yet.")) end
+            table.sort(books, function(a, b) return util.stringLower(a.title) < util.stringLower(b.title) end)
+            for _, book in ipairs(books) do
+                rows[#rows + 1] = { text = book.title, mandatory = tostring(#book.items),
+                    callback = function() chapters(plugin, book, trail) end }
+            end
+            passageMenu(_("Browse highlights"), rows, trail, function()
+                searchPrompt(function(words) passages(plugin, books, _("Search results"), trail, nil, words) end)
+            end)
+        end)
+    end
+    if query and query ~= "" then return show(util.stringLower(query)) end
+    if search_first then
+        local cloud, last
+        if config and config.server:sub(1, 8) == "https://" and NetworkMgr:isConnected() then
+            cloud = function(words) cloudSearch(plugin, config, key, words) end
+            if (plugin.settings.notebook_searches or {})[key] then
+                last = function() cloudSearch(plugin, config, key) end
+            end
+        end
+        searchPrompt(show, cloud, last)
+    else show() end
 end
 
 function Notebook.returnToReading(plugin)
@@ -469,6 +720,19 @@ function Notebook.menu(plugin)
     return {
         text = _("Reading Notebook"),
         sub_item_table = {
+            {
+                text = _("Ask about my notes"),
+                enabled_func = function() return NetworkMgr:isConnected() end,
+                callback = function() require("CWAReadingAssistant").show(plugin, nil, nil, "notes") end,
+            },
+            {
+                text = _("Search highlights"),
+                callback = function() Notebook.showLibrary(plugin, true) end,
+            },
+            {
+                text = _("Browse highlights"),
+                callback = function() Notebook.showLibrary(plugin) end,
+            },
             {
                 text = _("Return to my reading position"),
                 enabled_func = function() return activeDocument(plugin) ~= nil and plugin.notebook_return ~= nil end,

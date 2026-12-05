@@ -1,0 +1,13 @@
+{% extends "layout.html" %}
+{% block body %}
+<h1>{{ _('SynoAI access') }}</h1>
+{% if general %}<p>{{ _('Allow your private SynoAI chat to consult your visible books, reading activity and notes with the reading assistant.') }}</p>
+{% else %}<p>{{ _('Connect your private SynoAI chat to search the highlights and notes you have backed up to CWA.') }}</p>{% endif %}
+{% if token %}<p>{{ _('Copy this key now. It is shown once.') }}</p><pre>{{ token }}</pre>{% endif %}
+<form method="post">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  {% if enabled %}<button class="btn btn-default" name="action" value="revoke">{{ _('Revoke access') }}</button>
+  {% else %}<button class="btn btn-primary" name="action" value="create">{{ _('Create read-only key') }}</button>{% endif %}
+</form>
+<p><a href="{{ url_for('reading_notebook.index') }}">{{ _('Back to my highlights') }}</a></p>
+{% endblock %}

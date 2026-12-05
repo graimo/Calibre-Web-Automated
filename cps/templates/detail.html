@@ -631,6 +631,7 @@
                         </div>
 
                         <h2 id="title">{{ entry.title }}</h2>
+                        {% if not current_user.role_anonymous() %}<a href="{{ url_for('reading_notebook.assistant', book=entry.id) }}"><span class="glyphicon glyphicon-comment" aria-hidden="true"></span> {{ _('Ask about this book') }}</a>{% endif %}
                         <p class="author">
                             {% for author in entry.ordered_authors %}
                                 <a href="{{ url_for('web.books_list',  data='author', sort_param='stored', book_id=author.id ) }}">{{ author.name.replace('|',',') }}</a>

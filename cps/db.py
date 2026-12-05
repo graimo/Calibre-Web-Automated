@@ -957,9 +957,9 @@ class CalibreDB:
             log.error("Database error: {}".format(e))
 
     # Language and content filters for displaying in the UI
-    def common_filters(self, allow_show_archived=False, return_all_languages=False, viewing_tag_id=None):
+    def common_filters(self, allow_show_archived=False, return_all_languages=False, viewing_tag_id=None, *, app_session=None):
         if not allow_show_archived:
-            archived_books = (ub.session.query(ub.ArchivedBook)
+            archived_books = ((app_session if app_session is not None else ub.session).query(ub.ArchivedBook)
                               .filter(ub.ArchivedBook.user_id==int(current_user.id))
                               .filter(ub.ArchivedBook.is_archived==True)
                               .all())

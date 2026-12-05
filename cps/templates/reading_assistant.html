@@ -1,0 +1,33 @@
+{% extends "layout.html" %}
+{% block header %}<link rel="stylesheet" href="{{ url_for('static', filename='css/reading_assistant.css') }}">{% endblock %}
+{% block body %}
+<section class="reading-assistant" id="reading-assistant" data-turn="{{ url_for('reading_notebook.assistant_turn', rid='RID') }}"
+  data-account="{{ current_user.id }}" data-sources="{{ sources|join(',') }}" data-book="{{ book.id if book else '' }}" data-uuid="{{ book.uuid if book else '' }}"
+  data-discuss="{{ _('Discuss this book') }}" data-book-chat="{{ url_for('reading_notebook.assistant') }}" data-limit="{{ _('You have reached the hourly question limit. Try again later.') }}" data-source="{{ url_for('reading_notebook.assistant_source', book_id=0) }}" data-import="{{ url_for('zlibrary_catalog.import_from_browser') }}"
+  data-activity="{{ url_for('reading_notebook.activity') }}" data-thinking="{{ _('Consulting your library…') }}"
+  data-error="{{ _('The assistant could not complete this question. Try again.') }}" data-config="{{ _('Your CWA administrator needs to connect the inference service.') }}"
+  data-expired="{{ _('This conversation has been replaced. Start a new conversation.') }}" data-open="{{ _('Open book') }}" data-add="{{ _('Import EPUB into CWA') }}"
+  data-confirm="{{ _('Import this EPUB into your CWA library?') }}" data-unavailable="{{ _('This book or edition is unavailable.') }}"
+  {% if book %}data-sections="{{ url_for('reading_notebook.web_sections', book_id=book.id, uuid=book.uuid) }}"{% endif %}>
+  <h1>{{ _('Reading assistant') }}</h1>
+  {% if book %}<h2>{{ book.title }}</h2>{% endif %}
+  <form id="reader-question">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div class="reader-sources" role="group" aria-label="{{ _('Search sources') }}">
+      {% for key, label in [('', _('Auto')), ('library', _('My library')), ('notes', _('Highlights')), ('external', 'Z-Library')] %}
+      <button type="button" class="reader-source" data-source="{{ key }}" aria-pressed="{{ 'true' if key in sources or (not key and not sources) else 'false' }}">{{ label }}</button>
+      {% endfor %}
+    </div>
+    {% if book %}<label for="reader-section">{{ _('Read through') }}</label>
+    <select class="form-control" id="reader-section"><option value="">{{ _('Book details only') }}</option></select>{% endif %}
+    <label for="reader-input">{{ _('Your question') }}</label>
+    <textarea class="form-control" id="reader-input" maxlength="500" rows="2" required placeholder="{{ _('What should I read after this book, and why?') if book else (_('Which of my notes discuss belonging?') if sources == ['notes'] else _('Search for a title or ask a reading question…')) }}">{{ question }}</textarea>
+    <div><button class="btn btn-primary" id="reader-send">{{ _('Ask') }}</button>
+    <button class="btn btn-default" id="reader-new" type="button">{{ _('New conversation') }}</button></div>
+  </form>
+  <p id="reader-status" role="status"></p>
+  <div id="reader-turns" aria-live="polite" data-library="{{ _('My library') }}" data-notes="{{ _('Highlights') }}"></div>
+  <p><a href="{{ url_for('reading_notebook.connector_access', general=True) }}">{{ _('SynoAI access') }}</a></p>
+</section>
+{% endblock %}
+{% block js %}<script src="{{ url_for('static', filename='js/reading_assistant.js') }}"></script>{% endblock %}

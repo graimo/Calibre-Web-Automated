@@ -1,0 +1,146 @@
+-- Run from the repository root with LuaJIT.
+package.path = "koreader/plugins/cwasync.koplugin/?.lua;" .. package.path
+
+local function noop() end
+local function identity(value) return value end
+local dialog, routed, connected, requests
+local function buttons(rows)
+    local by_id = {}
+    for _, row in ipairs(rows) do
+        for _, button in ipairs(row) do
+            if button.id then by_id[button.id] = button end
+            button.enabled = true
+            button.enableDisable = function(self, enabled) self.enabled = enabled end
+            button.setText = function(self, text) self.text = text end
+        end
+    end
+    return {buttons_layout = rows, getButtonById = function(_, id) return by_id[id] end}
+end
+
+local InputDialog = {}
+function InputDialog:extend(class) return setmetatable(class, {__index = self}) end
+function InputDialog:new(spec)
+    setmetatable(spec, {__index = self})
+    spec:init()
+    return spec
+end
+function InputDialog:init()
+    self.button_table = buttons(self.buttons)
+    self.vgroup, self.layout = {self.title, resetLayout = noop}, {{}}
+end
+function InputDialog:getInputText() return self.input or "" end
+InputDialog.onShowKeyboard = noop
+package.loaded["ui/widget/inputdialog"] = InputDialog
+package.loaded["ui/widget/buttontable"] = {new = function(_, spec) return buttons(spec.buttons) end}
+package.loaded["ui/widget/menu"] = {}
+package.loaded["ui/widget/textviewer"] = {new = function(_, spec) return spec end}
+package.loaded["ui/widget/notification"] = {notify = noop}
+package.loaded["ui/network/manager"] = {isConnected = function() return connected end}
+package.loaded["ui/uimanager"] = {
+    show = function(_, widget) dialog = widget end,
+    close = function(_, widget) assert(dialog == widget); dialog = nil end,
+    setDirty = noop,
+}
+package.loaded["ui/trapper"] = {
+    wrap = function(_, task) task() end,
+    dismissableRunInSubprocess = function(_, task) return true, task() end,
+}
+package.loaded["ffi/sha2"] = {md5 = identity}
+package.loaded.gettext = identity
+package.loaded.CWALibraryClient = {
+    serverAddress = identity,
+    assistantTurn = function(_, _, payload)
+        assert(connected and payload.sources == nil)
+        requests = requests + 1
+        return {state = "ready", answer = payload.question}
+    end,
+}
+package.loaded.CWACatalog = {
+    isConfigured = function(plugin) return plugin.settings.password ~= nil end,
+    searchLocal = function(_, query) routed = "local " .. query end,
+    searchZLibrary = function(_, query) assert(connected); routed = "external " .. query end,
+}
+package.loaded.CWANotebook = {showLibrary = function(_, search, query)
+    assert(search)
+    routed = "notes " .. query
+end}
+G_reader_settings = {saveSetting = noop, flush = noop}
+
+local assistant = require("CWAReadingAssistant")
+local plugin = {settings = {server = "https://cwa.example", username = "reader", password = "fixture"}}
+local function mode(id) return dialog.source_bar:getButtonById(id) end
+local function submit() dialog.button_table:getButtonById("submit").callback() end
+requests = 0
+connected = false
+assistant.show(plugin)
+assert(dialog.mode == "library" and mode("library").enabled and mode("notes").enabled)
+assert(not mode("auto").enabled and not mode("external").enabled)
+dialog.input = "typed offline"
+mode("external").callback()
+assert(dialog.mode == "library")
+submit()
+assert(routed == "local typed offline" and requests == 0)
+
+assistant.show(plugin)
+mode("notes").callback()
+dialog.input = "My passage"
+connected = true
+dialog:onNetworkConnected()
+assert(dialog.mode == "notes" and mode("auto").enabled and mode("external").enabled)
+dialog:init(true) -- InputDialog reconstructs its buttons when the keyboard changes.
+assert(dialog.mode == "notes" and mode("notes").text == "✓ Highlights")
+submit()
+assert(routed == "notes My passage" and requests == 0)
+
+assistant.show(plugin)
+assert(dialog.mode == "auto")
+dialog.input = "city"
+mode("library").callback()
+submit()
+assert(routed == "local city" and requests == 0)
+assistant.show(plugin)
+dialog.input = "city"
+mode("external").callback()
+submit()
+assert(routed == "external city" and requests == 0)
+assistant.show(plugin)
+dialog.input = "What should I read?"
+submit()
+assert(requests == 1 and dialog.text == "What should I read?")
+dialog.buttons_table[1][1].callback()
+
+assistant.show(plugin)
+dialog.input = "keep my draft"
+local last = dialog.button_table:getButtonById("last")
+assert(last.enabled)
+dialog:onNetworkDisconnecting() -- The radio may still report connected during teardown.
+assert(not last.enabled and not mode("auto").enabled and dialog.mode == "library")
+connected = false
+dialog:onNetworkDisconnected()
+last.callback()
+assert(dialog.input == "keep my draft" and requests == 1)
+connected = true
+dialog:onResume()
+assert(last.enabled and dialog.mode == "library")
+mode("external").callback()
+connected = false -- Enter arrives before the network event.
+routed = nil
+submit()
+assert(routed == nil and dialog.mode == "library" and dialog.input == "keep my draft")
+submit()
+assert(routed == "local keep my draft" and requests == 1)
+
+connected = true
+package.loaded.CWALibraryClient.assistantTurn = function() return nil, "timeout" end
+assistant.show(plugin)
+dialog.input = "search again locally"
+submit()
+assert(dialog.mode == "library" and dialog.input == "search again locally")
+assert(routed == "local keep my draft")
+submit()
+assert(routed == "local search again locally")
+
+plugin.settings.password = nil
+assistant.show(plugin)
+assert(dialog.mode == "library" and not mode("auto").enabled and not mode("external").enabled)
+print("PASS: search modes, local routing, AI and catalog routing, connection changes and draft retention")

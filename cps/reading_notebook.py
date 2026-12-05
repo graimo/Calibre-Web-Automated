@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import re
+import secrets
+from hashlib import sha256
 import unicodedata
 from itertools import islice
 
-from flask import Blueprint, Response, abort, redirect, request, stream_with_context, url_for
+from flask import Blueprint, Response, abort, jsonify, redirect, request, stream_with_context, url_for
 from flask_babel import gettext as _
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.dialects.sqlite import insert
 
-from . import reading_activity, ub
+from . import csrf, notebook_semantic, reading_activity, ub
 from .cw_login import current_user, login_required
 from .render_template import render_title_template
 
@@ -198,23 +200,48 @@ def _entries(user_id):
 
 def _filters():
     terms = {"q": request.args.get("q", "").strip()[:250]}
+    if request.args.get("mode") == "concept":
+        terms["mode"] = "concept"
     if request.args.get("favorites") == "1":
         terms["favorites"] = "1"
     document = request.args.get("document", "")
     if valid_id(document):
         terms["document"] = document
+        if request.args.get("chapter_document", document) == document:
+            selected = request.args.get("chapter_scope", "")
+            chapter = selected[1:] if selected.startswith(":") else request.args.get("chapter", "")
+            if chapter and len(chapter) <= 1024:
+                terms["chapter"] = chapter
+            elif selected == ":" or request.args.get("untitled") == "1":
+                terms["untitled"] = "1"
     return terms
 
 
 def _results(terms):
+    entry = ub.ReadingNotebookEntry
     query = _entries(current_user.id)
-    if terms["q"]:
-        query = query.filter(ub.ReadingNotebookEntry.search_text.contains(_fold(terms["q"]), autoescape=True))
+    if terms["q"] and terms.get("mode") != "concept":
+        query = query.filter(entry.search_text.contains(_fold(terms["q"]), autoescape=True))
     if "favorites" in terms:
         query = query.filter_by(favorite=True)
     if "document" in terms:
         query = query.filter_by(document=terms["document"])
-    return query.order_by(ub.ReadingNotebookEntry.modified_at.desc(), ub.ReadingNotebookEntry.id.desc())
+    if "chapter" in terms or "untitled" in terms:
+        query = query.filter(entry.annotation["chapter"].as_string() == terms.get("chapter", ""))
+    return query.order_by(entry.modified_at.desc(), entry.id.desc())
+
+
+def _browse_options(terms):
+    entry = ub.ReadingNotebookEntry
+    own = _entries(current_user.id)
+    title = func.max(entry.title).label("title")
+    books = own.with_entities(entry.document, title).group_by(entry.document).order_by(func.lower(title)).all()
+    chapters = []
+    if "document" in terms:
+        field = entry.annotation["chapter"].as_string()
+        chapters = [name for (name,) in own.filter_by(document=terms["document"]).with_entities(field)
+                    .distinct().order_by(func.lower(field)).all()]
+    return books, chapters
 
 
 @notebook.after_request
@@ -229,11 +256,81 @@ def _private(response):
 def index():
     terms = _filters()
     page = min(100000, max(1, request.args.get("page", 1, type=int)))
-    entries = _results(terms).offset((page - 1) * PAGE_SIZE).limit(PAGE_SIZE + 1).all()
+    offset = (page - 1) * PAGE_SIZE
+    query = _results(terms)
+    provider = notebook_semantic.configuration()
+    search_state = None
+    if terms.get("mode") == "concept" and terms["q"]:
+        matches, search_state = notebook_semantic.search(query, current_user.id, provider, terms["q"])
+        entries = matches[offset:offset + PAGE_SIZE + 1]
+    else:
+        entries = query.offset(offset).limit(PAGE_SIZE + 1).all()
+    books, chapters = _browse_options(terms)
     return render_title_template(
         "reading_notebook.html", title=_("Reading Notebook"), page="reading-notebook",
         entries=entries[:PAGE_SIZE], filters=terms, current_page=page, has_next=len(entries) > PAGE_SIZE,
+        books=books, chapters=chapters, concept_search=bool(provider), search_state=search_state,
     )
+
+
+@notebook.route("/reading-assistant/access", methods=["GET", "POST"], defaults={"general": True})
+@notebook.route("/reading-notebook/access", methods=["GET", "POST"], defaults={"general": False})
+@login_required
+def connector_access(general=False):
+    if current_user.role_anonymous():
+        abort(403)
+    table = ub.ReadingAssistantAccess if general else ub.ReadingNotebookAccess
+    token = None
+    if request.method == "POST":
+        action = request.form.get("action")
+        if action == "create":
+            token = secrets.token_urlsafe(32)
+            stmt = insert(table).values(user_id=current_user.id, digest=sha256(token.encode()).hexdigest())
+            ub.session.execute(stmt.on_conflict_do_update(index_elements=["user_id"], set_={"digest": stmt.excluded.digest}))
+        elif action == "revoke":
+            ub.session.query(table).filter_by(user_id=current_user.id).delete()
+        else:
+            abort(400)
+        ub.session.commit()
+    return render_title_template("reading_notebook_access.html", title=_("SynoAI access"), page="reading-notebook",
+                                 token=token, general=general, enabled=ub.session.get(table, current_user.id) is not None)
+
+
+def search_response(user_id, channel, request_id):
+    from . import notebook_assistant
+    if not valid_id(request_id):
+        abort(400)
+    question = None
+    if request.method == "PUT":
+        if request.content_length is None or request.content_length > 2048:
+            abort(413)
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or set(body) != {"question"} or not isinstance(body["question"], str):
+            abort(400)
+        question = body["question"].strip()
+        if not 1 <= len(question) <= 250 or any(ord(c) < 32 for c in question):
+            abort(400)
+    response = jsonify(version=1, **notebook_assistant.lookup(user_id, channel, request_id, question))
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+@notebook.route("/reading-notebook/connector/search/<request_id>", methods=["GET", "PUT"])
+@csrf.exempt
+def connector_search(request_id):
+    return search_response(_connector_user(ub.ReadingNotebookAccess).id, "connector", request_id)
+
+
+def _connector_user(grant):
+    header = request.headers.get("Authorization", "")
+    if not re.fullmatch(r"Bearer [A-Za-z0-9_-]{43}", header):
+        abort(401)
+    digest = sha256(header[7:].encode()).hexdigest()
+    user = (ub.session.query(ub.User).join(grant)
+            .filter(grant.digest == digest).first())
+    if not user or user.role_anonymous():
+        abort(401)
+    return user
 
 
 @notebook.get("/reading-activity")
@@ -270,9 +367,19 @@ def _markdown(text):
 @notebook.get("/reading-notebook/export.md")
 @login_required
 def export():
+    terms = _filters()
+    query = _results(terms)
+    if terms.get("mode") == "concept" and terms["q"]:
+        rows, search_state = notebook_semantic.search(
+            query, current_user.id, notebook_semantic.configuration(), terms["q"])
+        if search_state:
+            return redirect(url_for("reading_notebook.index", **terms), code=303)
+    else:
+        rows = query.yield_per(100)
+
     def stream():
         yield "# " + _("Reading Notebook") + "\n"
-        for row in _results(_filters()).yield_per(100):
+        for row in rows:
             heading = " · ".join(part for part in (row.title, row.authors, row.annotation["chapter"]) if part)
             yield "\n## " + _markdown(" ".join(heading.splitlines())) + "\n\n"
             for line in row.annotation["text"].splitlines():
@@ -283,3 +390,84 @@ def export():
     return Response(stream_with_context(stream()), mimetype="text/markdown", headers={
         "Content-Disposition": 'attachment; filename="reading-notebook.md"',
     })
+
+
+@notebook.route("/reading-assistant", methods=["GET", "POST"])
+@login_required
+def assistant():
+    from . import calibre_db
+    from .reading_assistant import SOURCE_TOOLS
+    if current_user.role_anonymous():
+        abort(403)
+    book_id = request.args.get("book", type=int)
+    book = calibre_db.get_filtered_book(book_id) if book_id else None
+    if book_id and book is None:
+        abort(404)
+    scope = request.args.get("scope")
+    sources = [scope] if scope in SOURCE_TOOLS else []
+    if request.method == "POST":
+        sources = request.form.getlist("source")
+    question = request.form.get("query", "").strip()
+    if len(question) > 500 or len(sources) > len(SOURCE_TOOLS) or any(s not in SOURCE_TOOLS for s in sources):
+        abort(400)
+    page = render_title_template("reading_assistant.html", title=_("Reading assistant"), page="reading-assistant",
+                                 book=book, sources=list(dict.fromkeys(sources)), question=question)
+    return Response(page, headers={"Cache-Control": "private, no-store"}, mimetype="text/html")
+
+
+@notebook.route("/reading-assistant/turn/<rid>", methods=["GET", "PUT"])
+@login_required
+def assistant_turn(rid):
+    from . import reading_assistant
+    return reading_assistant.response(current_user, "web", rid)
+
+
+@notebook.route("/reading-assistant/connector/<rid>", methods=["GET", "PUT"])
+@csrf.exempt
+def connector_turn(rid):
+    from . import reading_assistant
+    return reading_assistant.response(_connector_user(ub.ReadingAssistantAccess), "connector", rid)
+
+
+def assistant_sections(user, book_id, uuid=None):
+    from . import calibre_db, reader_epub, reader_tools
+    if user.role_anonymous():
+        abort(403)
+    payload = dict(book_id=book_id, uuid=uuid or request.args.get('uuid', ''))
+    tools = reader_tools.ReaderTools(ub.session, calibre_db, user, payload)
+    try:
+        edition, sections = tools.sections()
+    except (OSError, reader_epub.Unavailable):
+        abort(404)
+    response = jsonify(version=1, uuid=payload['uuid'], edition=edition, sections=sections)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+@notebook.get("/reading-assistant/book/<int:book_id>/sections")
+@login_required
+def web_sections(book_id):
+    return assistant_sections(current_user, book_id)
+
+
+@notebook.get('/reading-assistant/source/<int:book_id>')
+@login_required
+def assistant_source(book_id):
+    from . import calibre_db
+    book = calibre_db.get_filtered_book(book_id)
+    if not book or book.uuid != request.args.get('uuid'):
+        abort(404)
+    return redirect(url_for('web.show_book', book_id=book_id))
+
+
+@notebook.get('/reading-assistant/connector/book/<int:book_id>/sections')
+@csrf.exempt
+def connector_sections(book_id):
+    from flask import g
+    from . import calibre_db
+    user = _connector_user(ub.ReadingAssistantAccess)
+    g.flask_httpauth_user = user
+    book = calibre_db.get_filtered_book(book_id)
+    if not book:
+        abort(404)
+    return assistant_sections(user, book_id, uuid=book.uuid)

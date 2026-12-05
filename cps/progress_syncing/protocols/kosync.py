@@ -885,6 +885,35 @@ def sync_reading_notebook():
     return response
 
 
+@kosync.route("/kosync/notebook/search/<request_id>", methods=["GET", "PUT"])
+@csrf.exempt
+def search_reading_notebook(request_id):
+    blocked = _require_kosync_enabled()
+    if blocked:
+        return blocked
+    user = authenticate_user()
+    if not user or user.role_anonymous():
+        return create_sync_response({"error": ERROR_UNAUTHORIZED_USER, "message": "Unauthorized"}, 401)
+    return reading_notebook.search_response(user.id, "kindle", request_id)
+
+
+@kosync.route("/kosync/assistant/<rid>", methods=["GET", "PUT"])
+@kosync.get("/kosync/assistant/book/<int:book_id>/sections")
+@csrf.exempt
+def reading_companion(rid=None, book_id=None):
+    from ... import reading_assistant
+    blocked = _require_kosync_enabled()
+    if blocked:
+        return blocked
+    user = authenticate_user()
+    if not user or user.role_anonymous():
+        return create_sync_response({"error": ERROR_UNAUTHORIZED_USER, "message": "Unauthorized"}, 401)
+    g.flask_httpauth_user = user
+    if book_id is not None:
+        return reading_notebook.assistant_sections(user, book_id)
+    return reading_assistant.response(user, "kindle", rid)
+
+
 @kosync.route("/kosync/notebook/shared", methods=["GET", "PUT"])
 @csrf.exempt
 def sync_shared_highlights():
@@ -1013,6 +1042,48 @@ def edit_catalog_shelves(book_id):
     return response
 
 
+@kosync.route("/kosync/library/<int:book_id>/share", methods=["GET", "PUT"])
+@csrf.exempt
+def share_catalog_book(book_id):
+    from ...library_feed import catalog_share
+
+    blocked = _require_kosync_enabled()
+    if blocked:
+        return blocked
+    user = authenticate_user()
+    if not user or user.role_anonymous():
+        return create_sync_response({"error": ERROR_UNAUTHORIZED_USER, "message": "Unauthorized"}, 401)
+    g.flask_httpauth_user = user
+    if not 0 < book_id < 2**63:
+        return create_sync_response({"error": ERROR_INVALID_FIELDS, "message": "Book not found"}, 404)
+    uuid, recipient_id = request.args.get("uuid"), None
+    try:
+        if request.method == "PUT":
+            if request.content_length is None or request.content_length > 2048:
+                return create_sync_response({"error": ERROR_INVALID_FIELDS, "message": "Invalid body size"}, 413)
+            data = request.get_json(silent=True)
+            if (not isinstance(data, dict) or type(data.get("recipient_id")) is not int
+                    or not 0 < data["recipient_id"] < 2**63):
+                raise ValueError("Invalid recipient")
+            uuid, recipient_id = data.get("uuid"), data["recipient_id"]
+        if not is_valid_key_field(uuid, max_length=128):
+            raise ValueError("Invalid book UUID")
+        result = catalog_share(user, book_id, uuid, recipient_id)
+    except (ValueError, RecursionError):
+        return create_sync_response({"error": ERROR_INVALID_FIELDS, "message": "Invalid book or recipient"}, 400)
+    except PermissionError:
+        return create_sync_response({"error": ERROR_INVALID_FIELDS, "message": "Sharing is unavailable"}, 403)
+    except SQLAlchemyError:
+        ub.session.rollback()
+        log.warning("Could not share CWA library book")
+        return create_sync_response({"error": ERROR_INTERNAL, "message": "Could not share book"}, 500)
+    if result is None:
+        return create_sync_response({"error": ERROR_INVALID_FIELDS, "message": "Book not found"}, 404)
+    response = jsonify(result)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
 @kosync.get("/kosync/library/<int:book_id>")
 def get_catalog_details(book_id):
     from ...library_feed import catalog_details
@@ -1024,7 +1095,7 @@ def get_catalog_details(book_id):
     if not user or user.role_anonymous():
         return create_sync_response({"error": ERROR_UNAUTHORIZED_USER, "message": "Unauthorized"}, 401)
     g.flask_httpauth_user = user
-    details = catalog_details(book_id)
+    details = catalog_details(book_id, user)
     if details is None:
         return create_sync_response({"error": ERROR_INVALID_FIELDS, "message": "Book not found"}, 404)
     response = jsonify(details)

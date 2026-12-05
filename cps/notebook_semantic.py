@@ -1,0 +1,192 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+from array import array
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from math import isfinite, sqrt
+import os
+from pathlib import Path
+from threading import Lock
+from urllib.parse import urlsplit
+
+import requests
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.exc import SQLAlchemyError
+
+from . import logger, ub
+
+log = logger.create()
+_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="notebook-index")
+_lock = Lock()
+_job = None
+_batch_size = 16
+_minimum_similarity = 0.35
+
+
+GATEWAY = "http://cwa-inference:8080/v1"
+TITAN = "amazon.titan-embed-text-v2:0"
+
+
+def _token_file():
+    return os.getenv("CWA_INFERENCE_TOKEN_FILE", "").strip()
+
+
+def gateway_request(operation, payload, timeout):
+    # Address, model and operation are chosen by the server. Never forward cookies or device credentials.
+    token = Path(_token_file()).read_text().strip()
+    if len(token) < 32 or not token.isascii() or any(c.isspace() for c in token):
+        raise ValueError("Invalid inference service credential")
+    with requests.Session() as session:
+        session.trust_env = False
+        response = session.post(GATEWAY + operation, json=payload, headers={"Authorization": "Bearer " + token},
+                                allow_redirects=False, timeout=(3, timeout))
+        if response.status_code != 200:
+            raise ValueError("Inference service unavailable")
+        return response.json()
+
+
+def configuration():
+    if _token_file():
+        return GATEWAY + "/embeddings", TITAN
+    endpoint = os.getenv("CWA_NOTEBOOK_OLLAMA_URL", "").strip().rstrip("/")
+    model = os.getenv("CWA_NOTEBOOK_OLLAMA_MODEL", "bge-m3").strip()
+    try:
+        url = urlsplit(endpoint)
+    except ValueError:
+        return None
+    if url.scheme in {"http", "https"} and url.hostname and not (url.username or url.query or url.fragment) and model:
+        return endpoint + "/api/embed", model
+
+
+def _digest(text):
+    return sha256(text.encode("utf-8")).hexdigest()
+
+
+def _passage(entry):
+    return "\n\n".join(entry.annotation[name].strip()[:3200] for name in ("note", "text")).strip()
+
+
+def _embed(provider, inputs, timeout):
+    endpoint, model = provider
+    payload = {"model": model, "input": inputs}
+    if provider == (GATEWAY + "/embeddings", TITAN):
+        result = gateway_request("/embeddings", payload, timeout)
+    else:
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.post(endpoint, json=payload,
+                                    allow_redirects=False, timeout=(3, timeout))
+            if response.status_code != 200:
+                raise ValueError("Embedding service refused the request")
+            result = response.json()
+    vectors = result.get("embeddings") if isinstance(result, dict) else None
+    if not isinstance(vectors, list) or len(vectors) != len(inputs):
+        raise ValueError("Invalid embedding response")
+    normalized = []
+    for vector in vectors:
+        if (not isinstance(vector, list) or not 0 < len(vector) <= 4096
+                or any(type(value) not in (float, int) or not isfinite(value) for value in vector)):
+            raise ValueError("Invalid embedding vector")
+        norm = sqrt(sum(value * value for value in vector))
+        if not norm or not isfinite(norm):
+            raise ValueError("Invalid embedding magnitude")
+        normalized.append(array("f", (value / norm for value in vector)))
+    return normalized
+
+
+def _indexed(query):
+    return query.add_entity(ub.ReadingNotebookEmbedding).outerjoin(
+        ub.ReadingNotebookEmbedding, ub.ReadingNotebookEmbedding.entry_id == ub.ReadingNotebookEntry.id)
+
+
+def _is_current(cached, model_key, passage_key):
+    return cached is not None and cached.model_key == model_key and cached.passage_key == passage_key
+
+
+def _write_batch(db, provider, model_key, batch):
+    vectors = _embed(provider, [passage for _, passage, _ in batch], timeout=60)
+    values = [
+        dict(entry_id=entry_id, model_key=model_key, passage_key=key, vector=vector.tobytes())
+        for (entry_id, _, key), vector in zip(batch, vectors)
+    ]
+    table = ub.ReadingNotebookEmbedding.__table__
+    statement = insert(table)
+    db.execute(statement.on_conflict_do_update(
+        index_elements=["entry_id"], set_={
+            field: statement.excluded[field] for field in ("model_key", "passage_key", "vector")
+        },
+    ), values)
+    db.commit()
+
+
+def _index(user_id, provider, model_key):
+    db = ub.init_db_thread()
+    try:
+        after = 0
+        while True:
+            query = db.query(ub.ReadingNotebookEntry).filter_by(user_id=user_id)
+            rows = (_indexed(query).filter(ub.ReadingNotebookEntry.id > after)
+                    .order_by(ub.ReadingNotebookEntry.id).limit(_batch_size).all())
+            if not rows:
+                return
+            after = rows[-1][0].id
+            batch = []
+            for entry, cached in rows:
+                passage = _passage(entry)
+                key = _digest(passage)
+                if not _is_current(cached, model_key, key):
+                    batch.append((entry.id, passage, key))
+            db.rollback()
+            if batch:
+                _write_batch(db, provider, model_key, batch)
+    finally:
+        db.close()
+        db.bind.dispose()
+
+
+def _schedule(user_id, provider, model_key):
+    global _job
+    with _lock:
+        if _job:
+            owner, key, task = _job
+            if not task.done():
+                return "indexing" if (owner, key) == (user_id, model_key) else "busy"
+            _job = None
+            if task.exception():
+                log.warning("Could not index reading notebook highlights")
+                if (owner, key) == (user_id, model_key):
+                    return "unavailable"
+        _job = (user_id, model_key, _executor.submit(_index, user_id, provider, model_key))
+        return "indexing"
+
+
+def search(query, user_id, provider, phrase, wait_for_index=False):
+    """Return ranked private entries or the state of their background index."""
+    if not provider:
+        return [], "unavailable"
+    model_key = _digest("\n".join(provider))
+    rows = _indexed(query).all()
+    if not rows:
+        return [], None
+    if any(not _is_current(cached, model_key, _digest(_passage(entry))) for entry, cached in rows):
+        if not wait_for_index:
+            return [], _schedule(user_id, provider, model_key)
+        query.session.rollback()
+        _index(user_id, provider, model_key)
+        rows = _indexed(query).all()
+    try:
+        needle, = _embed(provider, [phrase], timeout=15)
+        ranked = []
+        for entry, cached in rows:
+            vector = array("f")
+            vector.frombytes(cached.vector)
+            if len(vector) != len(needle):
+                raise ValueError("Embedding model dimensions changed")
+            score = sum(a * b for a, b in zip(needle, vector))
+            if score >= _minimum_similarity:
+                ranked.append((score, entry))
+        ranked.sort(key=lambda pair: pair[0], reverse=True)
+        return [entry for _, entry in ranked], None
+    except (requests.RequestException, SQLAlchemyError, OSError, ValueError, OverflowError):
+        log.warning("Could not search reading notebook highlights by concept")
+        return [], "unavailable"

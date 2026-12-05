@@ -1,0 +1,40 @@
+.notebook-query,
+.notebook-scope {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.notebook-phrase {
+    flex: 1 1 16rem;
+    min-width: 0;
+    max-width: 44rem;
+}
+
+.notebook-scope {
+    margin-top: 8px;
+}
+
+.notebook-scope-select {
+    flex: 0 1 24rem;
+    min-width: 0;
+}
+
+.notebook-scope select {
+    text-overflow: ellipsis;
+}
+
+.notebook-scope .checkbox {
+    margin: 0 4px;
+}
+
+.notebook-export {
+    margin-inline-start: auto;
+}
+
+@media (max-width: 520px) {
+    .notebook-scope-select {
+        flex-basis: 100%;
+    }
+}

@@ -12,8 +12,8 @@ from flask import Flask, g, request
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from cps import calibre_db, db, owner_library, ub
-from cps.constants import ZLIBRARY_PENDING_IDENTIFIER
+from cps import calibre_db, config, db, owner_library, ub
+from cps.constants import ROLE_ANONYMOUS, ZLIBRARY_PENDING_IDENTIFIER
 from cps.library_feed import group_checksums, iso_utc, serialize_book
 from cps.owner_library import diff_owner_ids
 
@@ -230,6 +230,64 @@ def test_shelf_edits_are_private_idempotent_and_bound_to_the_book(catalog_api):
     response = client.put(path, headers=owner, json=dict(add, included=False))
     assert response.json["shelves"][0]["included"] is False
     assert state.query(ub.BookShelf).count() == 0
+
+
+def test_kindle_sharing_checks_book_access_and_preserves_existing_owners(catalog_api, monkeypatch):
+    client, state, _ = catalog_api
+    owners = {7: [1, 3], 9: [1]}
+    state.add_all([
+        ub.User(id=3, name="co-owner", email="co-owner@example.test", password="unused"),
+        ub.User(id=4, name="guest", email="guest@example.test", password="unused", role=ROLE_ANONYMOUS),
+    ])
+    state.commit()
+    monkeypatch.setattr(config, "config_restricted_column", 5, raising=False)
+    monkeypatch.setattr(owner_library, "get_owner_column", lambda _session=None: SimpleNamespace(id=5))
+    monkeypatch.setattr(owner_library, "get_book_owner_ids", lambda book, _col: owners[book.id])
+
+    def add_owners(book, added, _col, *, granted_by, source):
+        assert added == [2] and granted_by == 1 and source == ub.OwnerGrant.SOURCE_SHARE
+        owners[book.id].extend(added)
+        owner_library.record_grants(book.id, added, granted_by=granted_by, source=source)
+
+    monkeypatch.setattr(owner_library, "add_book_owners", add_owners)
+    owner, recipient, guest = ({"X-Test-Account": str(uid)} for uid in (1, 2, 4))
+    path = "/kosync/library/7/share"
+    roster = path + "?uuid=uuid-7"
+    share = {"uuid": "uuid-7", "recipient_id": 2}
+    assert client.get(roster).status_code == 401
+    assert client.get(roster, headers=guest).status_code == 401
+    assert client.get("/kosync/library/9/share?uuid=uuid-9", headers=recipient).status_code == 404
+    assert client.get(roster, headers=recipient).status_code == 403
+    assert client.put(path, headers=recipient, json=dict(share, recipient_id=3)).status_code == 403
+    assert client.get("/kosync/library/7", headers=recipient).json["can_share"] is False
+    assert client.get("/kosync/library/7", headers=owner).json["can_share"] is True
+    response = client.get(roster, headers=owner)
+    assert response.json["recipients"] == [{"id": 2, "name": "reader"}]
+    assert response.headers["Cache-Control"] == "private, no-store"
+    assert client.put(path, headers=owner, json=dict(share, uuid="old-uuid")).status_code == 404
+    for account in (1, 4, 99, True):
+        assert client.put(path, headers=owner, json=dict(share, recipient_id=account)).status_code == 400
+
+    books = calibre_db.session
+    pending = db.Identifiers("receipt", ZLIBRARY_PENDING_IDENTIFIER, 7)
+    books.add(pending)
+    books.commit()
+    assert client.get(roster, headers=owner).status_code == 404
+    assert client.put(path, headers=owner, json=share).status_code == 404
+    books.delete(pending)
+    books.commit()
+
+    for _ in range(2):
+        assert client.put(path, headers=owner, json=share).json == {
+            "version": 1, "uuid": "uuid-7", "recipient_id": 2,
+        }
+    assert owners[7] == [1, 3, 2]
+    assert client.get(roster, headers=owner).json["recipients"] == []
+    assert client.get("/kosync/library/7", headers=recipient).json["can_share"] is True
+    assert state.query(ub.OwnerGrant).filter_by(book_id=7, user_id=2).one().granted_by_user_id == 1
+    book = next(entry for entry in client.get("/kosync/library?catalog=1", headers=recipient).json["books"]
+                if entry["id"] == 7)
+    assert book["shared_by"] == "owner"
 
 
 class TestIsoUtc:

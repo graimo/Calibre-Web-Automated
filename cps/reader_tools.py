@@ -1,0 +1,275 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""The reading agent's entire tool surface. Every lookup runs as the requesting CWA reader."""
+
+from pathlib import Path
+import re
+
+from sqlalchemy import case, func, or_
+
+from . import config, db, library_feed, notebook_semantic, reader_epub, reading_activity, ub, zlibrary_catalog
+from .constants import ZLIBRARY_PENDING_IDENTIFIER
+
+
+def words(value):
+    return list(dict.fromkeys(re.findall(r"\w{2,}", value.casefold())))[:8]
+
+
+class ReaderTools:
+    def __init__(self, session, catalogue, user, payload):
+        self.session = session
+        self.catalogue = catalogue
+        self.user = user
+        self.payload = payload
+
+    def visible(self):
+        return self.catalogue.session.query(db.Books).filter(
+            self.catalogue.common_filters(app_session=self.session),
+            ~db.Books.identifiers.any(db.Identifiers.type == ZLIBRARY_PENDING_IDENTIFIER),
+        )
+
+    def can_revisit(self, editions):
+        if not editions:
+            return True
+        if any(needs_text for _, _, needs_text in editions) and not self.user.role_download():
+            return False
+        ids = {book_id for book_id, _, _ in editions}
+        visible = dict(
+            self.visible().with_entities(db.Books.id, db.Books.uuid).filter(db.Books.id.in_(ids)).all()
+        )
+        return all(visible.get(book_id) == uuid for book_id, uuid, _ in editions)
+
+    def _book(self, book_id):
+        return self.visible().filter(db.Books.id == book_id).first()
+
+    def exact_title(self, title):
+        books = self.visible().filter(func.lower(db.Books.title) == title.lower())
+        return [self._card(b) for b in books.order_by(db.Books.id).limit(6)]
+
+    def _card(self, book):
+        reading = (
+            self.session.query(ub.ReadBook.read_status)
+            .filter_by(user_id=self.user.id, book_id=book.id)
+            .scalar()
+        )
+        shelves = (
+            self.session.query(ub.Shelf.name)
+            .join(ub.BookShelf)
+            .filter(ub.Shelf.user_id == self.user.id, ub.BookShelf.book_id == book.id)
+        )
+        giver = (
+            self.session.query(ub.User.name)
+            .join(ub.OwnerGrant, ub.User.id == ub.OwnerGrant.granted_by_user_id)
+            .filter(ub.OwnerGrant.book_id == book.id, ub.OwnerGrant.user_id == self.user.id)
+            .scalar()
+        )
+        return dict(
+            kind="book",
+            book_id=book.id,
+            uuid=book.uuid,
+            title=book.title[:240],
+            authors=", ".join(a.name.replace("|", ",") for a in book.authors)[:240],
+            tags=[t.name[:64] for t in book.tags[:8]],
+            series=[s.name[:100] for s in book.series[:2]],
+            languages=[l.lang_code for l in book.languages[:8]],
+            formats=[d.format for d in book.data[:10]],
+            status=library_feed.READ_STATUS_NAMES.get(reading, "unread"),
+            shelves=[row[0][:80] for row in shelves.limit(8)],
+            shared_by=giver,
+        )
+
+    def library(self, query="", shelf="", shared_by="", status="", language="", format=""):
+        books = self.visible()
+        if shelf:
+            links = (
+                self.session.query(ub.BookShelf.book_id)
+                .join(ub.Shelf)
+                .filter(ub.Shelf.user_id == self.user.id, func.lower(ub.Shelf.name) == shelf.lower())
+            )
+            books = books.filter(db.Books.id.in_([r[0] for r in links]))
+        if shared_by:
+            grants = (
+                self.session.query(ub.OwnerGrant.book_id)
+                .join(ub.User, ub.User.id == ub.OwnerGrant.granted_by_user_id)
+                .filter(ub.OwnerGrant.user_id == self.user.id, func.lower(ub.User.name) == shared_by.lower())
+            )
+            books = books.filter(db.Books.id.in_([r[0] for r in grants]))
+        if status:
+            reads = self.session.query(ub.ReadBook.book_id).filter_by(user_id=self.user.id)
+            if status == "unread":
+                books = books.filter(
+                    ~db.Books.id.in_([r[0] for r in reads.filter(ub.ReadBook.read_status.in_((1, 2)))])
+                )
+            else:
+                ids = reads.filter_by(read_status={"finished": 1, "in_progress": 2}[status])
+                books = books.filter(db.Books.id.in_([r[0] for r in ids]))
+        if language:
+            books = books.filter(db.Books.languages.any(db.Languages.lang_code == language.lower()))
+        if format:
+            books = books.filter(db.Books.data.any(db.Data.format == format.upper()))
+        if query:
+            patterns = [
+                or_(
+                    db.Books.title.contains(term, autoescape=True),
+                    db.Books.authors.any(db.Authors.name.contains(term, autoescape=True)),
+                    db.Books.tags.any(db.Tags.name.contains(term, autoescape=True)),
+                    db.Books.series.any(db.Series.name.contains(term, autoescape=True)),
+                )
+                for term in words(query)
+            ]
+            if not patterns:
+                return []
+            books = books.filter(or_(*patterns)).order_by(
+                sum(case((part, 1), else_=0) for part in patterns).desc()
+            )
+        return [self._card(b) for b in books.order_by(db.Books.timestamp.desc(), db.Books.id).limit(6)]
+
+    def similar(self, book_id):
+        ref = self._book(book_id)
+        if ref is None:
+            return []
+        signals = [db.Books.tags.any(db.Tags.id == tag.id) for tag in ref.tags[:16]]
+        signals.extend(db.Books.authors.any(db.Authors.id == author.id) for author in ref.authors[:5])
+        signals.extend(db.Books.series.any(db.Series.id == series.id) for series in ref.series[:2])
+        if not signals:
+            return []
+        ranked = (
+            self.visible()
+            .filter(db.Books.id != book_id, or_(*signals))
+            .order_by(sum(case((match, 1), else_=0) for match in signals).desc(), db.Books.id)
+        )
+        return [self._card(b) for b in ranked.limit(5)]
+
+    def book(self, book_id):
+        book = self._book(book_id)
+        if not book:
+            return []
+        card = self._card(book)
+        card["publisher"] = ", ".join(p.name for p in book.publishers)[:180]
+        card["year"] = book.pubdate.year if book.pubdate and book.pubdate.year > 1000 else None
+        # Publisher copy can reveal events beyond a reader's chosen section.
+        if book.comments and not (self.payload.get("book_id") or self.payload.get("selection")):
+            from bs4 import BeautifulSoup
+
+            markup = BeautifulSoup((book.comments[0].text or "")[:16000], "html.parser")
+            for el in markup(["script", "style"]):
+                el.decompose()
+            card["synopsis"] = markup.get_text(" ", strip=True)[:800]
+        return [card]
+
+    def _epub(self):
+        book = self._book(self.payload.get("book_id", 0))
+        if not book or book.uuid != self.payload.get("uuid") or not self.user.role_download():
+            raise reader_epub.Unavailable("Book text is unavailable")
+        data = next((d for d in book.data if d.format == "EPUB"), None)
+        if not data or not data.name or Path(data.name).name != data.name:
+            raise reader_epub.Unavailable("EPUB is unavailable")
+        root = Path(config.config_calibre_dir).resolve()
+        relative = Path(book.path) / (data.name + ".epub")
+        path = root / relative
+        if relative.is_absolute() or ".." in relative.parts or path.resolve() != path:
+            raise reader_epub.Unavailable("Invalid book location")
+        return book, path
+
+    def sections(self):
+        book, path = self._epub()
+        stamp = edition_stamp(path)
+        result = reader_epub.read(path)
+        if edition_stamp(path) != stamp:
+            raise reader_epub.Unavailable("Edition changed")
+        return stamp, result
+
+    def passages(self, query=""):
+        if self.payload.get("selection"):
+            return [dict(kind="selection", title="Selected passage", text=self.payload["selection"])]
+        if not self.payload.get("through"):
+            return []
+        book, path = self._epub()
+        # Replacing an EPUB can reorder the spine even when the Calibre UUID stays the same.
+        if edition_stamp(path) != self.payload["edition"]:
+            return []
+        passages = reader_epub.read(path, self.payload["through"], words(query))
+        if edition_stamp(path) != self.payload["edition"]:
+            return []
+        return [
+            dict(kind="passage", book_id=book.id, uuid=book.uuid, title=book.title, **p) for p in passages
+        ]
+
+    def notes(self, query):
+        rows = self.session.query(ub.ReadingNotebookEntry).filter_by(user_id=self.user.id)
+        if self.payload.get("selection") or self.payload.get("book_id"):
+            # A notebook entry has no authoritative mapping to a Calibre spine boundary.
+            # Keep notes out of spoiler-limited discussions, unless this turn is about notes.
+            if self.payload.get("scope") != "notes" and "notes" not in (self.payload.get("sources") or []):
+                return []
+        exact = (
+            rows.filter(ub.ReadingNotebookEntry.search_text.contains(query.casefold(), autoescape=True))
+            .limit(5)
+            .all()
+        )
+        provider = notebook_semantic.configuration()
+        ranked, state = (
+            notebook_semantic.search(rows, self.user.id, provider, query, wait_for_index=True)
+            if provider
+            else ([], None)
+        )
+        if state and not exact:
+            raise ValueError("Note search unavailable")
+        return [
+            dict(
+                kind="note",
+                title=row.title,
+                document=row.document,
+                key=row.annotation_key,
+                page=row.annotation["page"],
+                chapter=row.annotation["chapter"][:160],
+                text=row.annotation["text"][:1000],
+                note=row.annotation["note"][:500],
+            )
+            for row in list({r.id: r for r in [*exact, *ranked]}.values())[:5]
+        ]
+
+    def activity(self, period="month"):
+        report = reading_activity.activity(self.user.id, period, 1, 1, session=self.session)
+        return [
+            dict(
+                kind="activity",
+                title="Reading activity",
+                period=period,
+                minutes=report["seconds"] // 60,
+                active_days=report["active_days"],
+                pages=report["pages"],
+                sessions=report["sessions"],
+                books=[dict(title=r.title[:180], minutes=r.seconds // 60) for r in report["books"][:5]],
+            )
+        ]
+
+    def external(self, query, language="", format="epub"):
+        language, fmt = language.lower(), format.lower()
+        if fmt not in zlibrary_catalog.SEARCH_FORMATS:
+            raise ValueError("Unknown catalog format")
+        if language and language not in dict(zlibrary_catalog.filter_options()["languages"]):
+            raise ValueError("Unknown catalog language")
+        result = zlibrary_catalog.search(
+            query,
+            languages=(language,) if language else (),
+            formats=(fmt,),
+            import_user=None if zlibrary_catalog.import_block_reason(self.user) else self.user.id,
+        )
+        return [
+            dict(
+                kind="external",
+                **{
+                    k: b[k]
+                    for k in ("title", "author", "format", "language", "year", "import_token")
+                    if k in b
+                },
+            )
+            for b in result["books"][:5]
+        ]
+
+
+def edition_stamp(path):
+    from hashlib import sha256
+
+    stat = path.stat()
+    return sha256(f"{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()[:32]

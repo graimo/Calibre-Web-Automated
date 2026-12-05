@@ -867,6 +867,57 @@ class ReadingNotebookEntry(Base):
     favorite = Column(Boolean, default=False, nullable=False)
 
 
+class ReadingNotebookEmbedding(Base):
+    __tablename__ = "reading_notebook_embedding"
+
+    entry_id = Column(Integer, ForeignKey("reading_notebook_entry.id", ondelete="CASCADE"), primary_key=True)
+    model_key = Column(String(64), nullable=False)
+    passage_key = Column(String(64), nullable=False)
+    vector = Column(LargeBinary, nullable=False)
+
+
+class ReadingNotebookAccess(Base):
+    __tablename__ = "reading_notebook_access"
+    user_id = Column(Integer, ForeignKey("user.id", ondelete="CASCADE"), primary_key=True)
+    digest = Column(String(64), unique=True, nullable=False)
+
+
+class ReadingNotebookQuestion(Base):
+    __tablename__ = "reading_notebook_question"
+    user_id = Column(Integer, ForeignKey("user.id", ondelete="CASCADE"), primary_key=True)
+    channel = Column(String(12), primary_key=True)
+    request_id = Column(String(32), nullable=False)
+    question = Column(String(250), nullable=False)
+    state = Column(String(16), nullable=False)
+    updated = Column(Integer, nullable=False)
+    result = Column(JSON)
+
+
+class ReadingAssistantAccess(Base):
+    __tablename__ = "reading_assistant_access"
+    user_id = Column(Integer, ForeignKey("user.id", ondelete="CASCADE"), primary_key=True)
+    digest = Column(String(64), unique=True, nullable=False)
+
+
+class ReadingAssistantQuota(Base):
+    __tablename__ = "reading_assistant_quota"
+    user_id = Column(Integer, ForeignKey("user.id", ondelete="CASCADE"), primary_key=True)
+    hour = Column(Integer, nullable=False)
+    count = Column(Integer, nullable=False)
+
+
+class ReadingAssistantSession(Base):
+    __tablename__ = "reading_assistant_session"
+    user_id = Column(Integer, ForeignKey("user.id", ondelete="CASCADE"), primary_key=True)
+    channel = Column(String(12), primary_key=True)
+    request_id = Column(String(32), nullable=False)
+    payload = Column(JSON, nullable=False)
+    history = Column(JSON, nullable=False)
+    updated = Column(Integer, nullable=False)
+    state = Column(String(16), nullable=False)
+    result = Column(JSON)
+
+
 class SharedReadingHighlights(Base):
     __tablename__ = "shared_reading_highlights"
 

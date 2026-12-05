@@ -123,6 +123,23 @@ def get_book_owner_ids(book, col=None):
     return owners
 
 
+def can_manage_sharing(book, user, col=None):
+    from . import config
+
+    col = col or get_owner_column()
+    if col is None or user.role_anonymous():
+        return False
+    return user.role_admin() or (getattr(config, "config_restricted_column", 0) == col.id
+                                 and user.id in get_book_owner_ids(book, col))
+
+
+def sharing_users():
+    from . import ub
+
+    return [user for user in ub.session.query(ub.User).order_by(ub.User.name)
+            if not user.role_anonymous()]
+
+
 def diff_owner_ids(before, after):
     """Return (added, removed) owner-id sets between two owner lists."""
     before_set = {int(x) for x in before}

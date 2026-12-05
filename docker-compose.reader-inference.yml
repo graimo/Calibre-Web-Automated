@@ -1,0 +1,31 @@
+# Optional overlay for an isolated CWA host/VM. Use the custom CWA image containing the reading assistant.
+services:
+  calibre-web-automated:
+    environment:
+      CWA_INFERENCE_TOKEN_FILE: /run/secrets/cwa_inference_token
+    secrets: [cwa_inference_token]
+    networks: [default, reader-inference]
+  cwa-inference:
+    build:
+      context: ${CWA_INFERENCE_SOURCE:?Set the path to the standalone inferenza directory}
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      AWS_REGION: ${CWA_AWS_REGION:?Set the Bedrock region}
+      AWS_EC2_METADATA_DISABLED: 'true'
+      AWS_SHARED_CREDENTIALS_FILE: /run/secrets/cwa_bedrock_credentials
+      CWA_CHAT_MODEL: ${CWA_CHAT_MODEL:?Set the regional chat model or approved inference profile}
+    secrets: [cwa_inference_token, cwa_bedrock_credentials]
+    networks: [reader-inference, bedrock-egress]
+networks:
+  reader-inference:
+    internal: true
+  bedrock-egress: {}
+secrets:
+  cwa_inference_token:
+    file: ${CWA_INFERENCE_SECRET:?Set the dedicated service token file}
+  cwa_bedrock_credentials:
+    file: ${CWA_BEDROCK_SECRET:?Set the CWA-only AWS credentials file}

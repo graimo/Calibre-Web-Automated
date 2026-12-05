@@ -201,10 +201,10 @@ def build_library_payload(user, formats=("EPUB",), download_url=None, *, all_boo
     }
 
 
-def catalog_details(book_id):
+def catalog_details(book_id, user):
     """Return preview metadata from the same filtered library as the feed."""
     from bs4 import BeautifulSoup
-    from . import calibre_db
+    from . import calibre_db, owner_library
 
     book = calibre_db.get_filtered_book(book_id)
     if book is None:
@@ -221,7 +221,50 @@ def catalog_details(book_id):
         "description": description,
         "languages": [language.lang_code for language in book.languages],
         "publisher": book.publishers[0].name if book.publishers else "",
+        "can_share": owner_library.can_manage_sharing(book, user),
     }
+
+
+def catalog_share(user, book_id, uuid, recipient_id=None):
+    """List eligible accounts or add one owner to a visible, processed book."""
+    from . import calibre_db, db, owner_library, ub
+
+    calibre_db.ensure_session()
+    session = calibre_db.session
+    try:
+        if recipient_id is not None:
+            # Serialize grants so two simultaneous requests cannot add the same link.
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        book = session.query(db.Books).filter(
+            db.Books.id == book_id, db.Books.uuid == uuid, calibre_db.common_filters(),
+            ~db.Books.identifiers.any(db.Identifiers.type == ZLIBRARY_PENDING_IDENTIFIER),
+        ).first()
+        if book is None:
+            return None
+        col = owner_library.get_owner_column(session)
+        if col is None or not owner_library.can_manage_sharing(book, user, col):
+            raise PermissionError("Sharing is unavailable")
+        existing = set(owner_library.get_book_owner_ids(book, col))
+        if recipient_id is None:
+            return {
+                "version": 1,
+                "uuid": uuid,
+                "recipients": [
+                    {"id": account.id, "name": account.name}
+                    for account in owner_library.sharing_users()
+                    if account.id != user.id and account.id not in existing
+                ],
+            }
+        recipient = ub.session.get(ub.User, recipient_id)
+        if recipient is None or recipient.role_anonymous() or recipient.id == user.id:
+            raise ValueError("Recipient is unavailable")
+        if recipient_id not in existing:
+            owner_library.add_book_owners(book, [recipient_id], col,
+                                          granted_by=user.id, source=ub.OwnerGrant.SOURCE_SHARE)
+        return {"version": 1, "uuid": uuid, "recipient_id": recipient_id}
+    finally:
+        if recipient_id is not None:
+            session.rollback()
 
 
 def _visible_book_uuids(ids):

@@ -381,7 +381,8 @@ local function promote(plugin, account, book, path, staged, download, prior_chec
         return nil, "unable to preserve the hash sidecar"
     end
     local old = account.books[tostring(book.id)]
-    local record = { path = path, uuid = book.uuid, checksum = checksum, size = download.size,
+    local record = { path = path, uuid = book.uuid, title = book.title, authors = book.authors,
+        series = book.series, checksum = checksum, size = download.size,
         downloaded_at = os.time() }
     if old and old.uuid == book.uuid then record.finished = old.finished end
     account.pending = { id = tostring(book.id), staged = staged, record = record, replacement = replacement }
@@ -547,7 +548,9 @@ local function adoptExisting(settings, account, books, queue, run)
     local changed = false
     for id, match in pairs(matches or {}) do
         if not run.cancelled and fileExists(match.path) then
-            account.books[id] = { path = match.path, uuid = candidates[id].uuid,
+            local book = candidates[id]
+            account.books[id] = { path = match.path, uuid = book.uuid, title = book.title,
+                authors = book.authors, series = book.series,
                 checksum = match.checksum, linked = true }
             changed = true
         end

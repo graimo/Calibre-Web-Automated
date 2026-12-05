@@ -322,7 +322,7 @@ def test_sign_in_does_not_retry_login_errors(monkeypatch, status, expected):
 
 
 def test_catalog_preview_only_looks_up_visible_metadata(monkeypatch):
-    from cps import calibre_db
+    from cps import calibre_db, owner_library
 
     def filtered_book(book_id):
         if book_id != 42:
@@ -335,8 +335,10 @@ def test_catalog_preview_only_looks_up_visible_metadata(monkeypatch):
         )
 
     monkeypatch.setattr(calibre_db, "get_filtered_book", filtered_book)
-    assert library_feed.catalog_details(42) == {
+    monkeypatch.setattr(owner_library, "can_manage_sharing", lambda _book, _user: False)
+    user = SimpleNamespace(id=1)
+    assert library_feed.catalog_details(42, user) == {
         "version": 1, "uuid": "book-42", "description": "Una sinossi",
-        "languages": ["ita"], "publisher": "Editore",
+        "languages": ["ita"], "publisher": "Editore", "can_share": False,
     }
-    assert library_feed.catalog_details(999) is None
+    assert library_feed.catalog_details(999, user) is None

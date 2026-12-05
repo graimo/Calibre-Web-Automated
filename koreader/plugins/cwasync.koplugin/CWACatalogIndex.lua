@@ -83,4 +83,23 @@ function Index.merge(plugin, books, files)
     return entries
 end
 
+function Index.localEntries(plugin, books, files, account)
+    local entries, known = {}, {}
+    for _, entry in ipairs(Index.merge(plugin, books, files)) do
+        known[tostring(entry.book.id)] = true
+        if entry.local_path then entries[#entries + 1] = entry end
+    end
+    -- A library sync can finish before the catalog has ever been opened.
+    for id, record in pairs(account and account.books or {}) do
+        if not known[id] and not record.removed and lfs.attributes(record.path, "mode") == "file" then
+            local title = record.path:match("([^/]+)%.[^./]+$") or record.path
+            title = title:gsub(" %[CWA %d+%].*$", "")
+            local book = {id = tonumber(id), uuid = record.uuid, title = record.title or title,
+                authors = record.authors, series = record.series}
+            entries[#entries + 1] = {book = book, local_path = record.path}
+        end
+    end
+    return entries
+end
+
 return Index

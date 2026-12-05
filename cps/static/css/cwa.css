@@ -105,3 +105,8 @@ body.modal-open #remove-from-shelves + .tags {
 #exclude_tag + .btn-group .dropdown-menu {
     max-width: 40vw;
 }
+.reader-nav-search { position: relative; }
+.reader-nav-search:focus-within .reader-nav-sources { display: block; }
+.reader-nav-sources.dropdown-menu { padding: .65em 1em; min-width: 100%; margin: 0; }
+.reader-nav-sources legend { float: left; font-size: .9em; color: inherit; border: 0; margin-bottom: .4em; }
+.reader-nav-sources label { clear: both; display: block; font-weight: normal; white-space: nowrap; }
