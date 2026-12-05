@@ -876,6 +876,15 @@ class ReadingNotebookEmbedding(Base):
     vector = Column(LargeBinary, nullable=False)
 
 
+class ReaderSearchEmbedding(Base):
+    __tablename__ = "reader_search_embedding"
+
+    user_id = Column(Integer, ForeignKey("user.id", ondelete="CASCADE"), primary_key=True)
+    model_key = Column(String(64), primary_key=True)
+    content_key = Column(String(64), primary_key=True)
+    vector = Column(LargeBinary, nullable=False)
+
+
 class ReadingNotebookAccess(Base):
     __tablename__ = "reading_notebook_access"
     user_id = Column(Integer, ForeignKey("user.id", ondelete="CASCADE"), primary_key=True)

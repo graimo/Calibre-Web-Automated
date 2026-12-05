@@ -288,7 +288,7 @@ def test_auto_discovers_missing_book_and_followup_can_focus_on_highlights(librar
                 return {"tool": "external", "arguments": {"query": "Moonrise"}}
             return {"tool": "answer", "arguments": {"text": "Available on Z-Library [1]."}}
         assert packet["history"][-1]["sources"][0]["title"] == "Moonrise"
-        assert packet["focus"]["tools"] == ["notes"]
+        assert packet["focus"]["tools"] == ["notes", "query_data"]
         if not calls:
             return {"tool": "external", "arguments": {"query": "Moonrise"}}
         assert calls[0].get("unavailable") and not packet["evidence"]
@@ -382,7 +382,7 @@ def test_focused_discovery_can_propose_new_titles_without_forwarding_private_evi
             assert packet["history"] == packet["evidence"] == packet["lookups"] == []
             assert "private phrase" not in json.dumps(packet)
             return {"tool": "external", "arguments": {"query": "Moonrise"}}
-        assert packet["focus"]["tools"] == ["external", "notes"]
+        assert packet["focus"]["tools"] == ["external", "notes", "query_data"]
         if not packet["lookups"]:
             return {"tool": "notes", "arguments": {"query": "the sea"}}
         if len(packet["lookups"]) == 1:
@@ -672,3 +672,87 @@ def test_regional_catalog_and_profile_selection_without_env_model(app_data, bedr
         options = notebook_semantic.gateway_request('/models', {}, 4)
         assert options['models'] == [profile_id]
         assert options['unavailable'] == ['bedrock:ListFoundationModels', 'bedrock:ListInferenceProfiles']
+
+
+def test_assistant_relational_search_is_scoped_and_rechecks_catalog(library, monkeypatch):
+    client, state, _ = library
+    assert put(client, [annotation(text='A lamp over the sea')]).status_code == 200
+    assert put(client, [annotation(text='Other notebook')], user=2).status_code == 200
+    requests = {
+        'Count titles': ("WITH own AS (SELECT id FROM books) SELECT m.value, count(DISTINCT own.id) FROM own "
+                         "JOIN metadata m ON m.book_id=own.id WHERE field='tag' GROUP BY m.value", [['sea', 2]]),
+        'Read notes': ("SELECT chapter, count(*) FROM highlights WHERE passage LIKE '%lamp%' GROUP BY chapter", [['Capitolo 1', 1]]),
+        'Note count': ("SELECT count(*) FROM highlights", [[1]]),
+    }
+    def infer(_, packet, timeout):
+        question = packet['question']
+        sql, expected = requests[question]
+        if not packet['lookups']:
+            return {'tool': 'query_data', 'arguments': {'sql': sql}}
+        assert packet['lookups'][0]['status'] == 'found', packet['lookups']
+        assert json.loads(packet['evidence'][0]['text'])['rows'] == expected
+        return {'tool': 'answer', 'arguments': {'text': 'Result [1]'}}
+    monkeypatch.setattr(notebook_semantic, 'gateway_request', infer)
+    for rid, question in enumerate(('Read notes', 'Note count', 'Count titles'), 1):
+        assert turn(client, str(rid), {'question': question})['state'] == 'ready'
+    state.get(ub.User, 1).denied_tags = 'sea,private'
+    state.commit()
+    assert client.get('/kosync/assistant/'+'3'*32, headers=device(1)).json['state'] == 'unavailable_book'
+
+
+def test_assistant_relational_queries_respect_focus_and_recover(library, monkeypatch):
+    client, _, _ = library
+    operations = ['SELECT title FROM books', 'DELETE FROM highlights', 'SELECT count(*) AS n FROM highlights']
+    def infer(_, packet, timeout):
+        assert set(packet['focus']['query_tables']) == {'highlights'}
+        calls = packet['lookups']
+        if calls:
+            assert calls[-1]['status'] == ('found' if len(calls) == 3 else 'invalid_query')
+        if len(calls) < len(operations):
+            return dict(tool='query_data', arguments={'sql': operations[len(calls)]})
+        assert json.loads(packet['evidence'][0]['text']) == {'columns': ['n'], 'rows': [[0]]}
+        return dict(tool='answer', arguments={'text': 'Zero [1].'})
+    monkeypatch.setattr(notebook_semantic, 'gateway_request', infer)
+    assert turn(client, 'f', {'question':'How many?', 'sources':['notes']})['state'] == 'ready'
+
+
+def test_catalog_vectors_cache_and_filter_candidates_with_reader_permissions(library, monkeypatch):
+    from array import array
+    client, _, _ = library
+    inputs = []
+    def embed(provider, texts, timeout):
+        inputs.extend(texts)
+        return [array('f', [1,0] if 'Ocean' in s or s == 'voyage' else [0,1]) for s in texts]
+    monkeypatch.setattr(notebook_semantic, '_embed', embed)
+    def infer(_, packet, timeout):
+        if not packet['lookups']:
+            return dict(tool='library', arguments={'concept':'voyage'})
+        assert [c['title'] for c in packet['evidence']] == ['Ocean']
+        return dict(tool='answer', arguments={'text':'Ocean [1].'})
+    monkeypatch.setattr(notebook_semantic, 'gateway_request', infer)
+    assert turn(client, 'a', {'question':'A book about voyages?'})['state'] == 'ready'
+    assert all('Other reader only' not in t for t in inputs)
+    inputs.clear()
+    assert turn(client, 'b', {'question':'Try again.'})['state'] == 'ready'
+    assert inputs == ['voyage']
+
+
+def test_reading_time_joins_only_the_readers_annotated_editions(library, monkeypatch):
+    from .test_reading_notebook import DOCUMENT
+
+    client, _, _ = library
+    assert put(client, [annotation()]).status_code == 200
+    for user, seconds in [(1, 120), (2, 450)]:
+        payload = dict(version=1, books={DOCUMENT: ['Different catalog spelling', 'Author']},
+                       pages=[[DOCUMENT, 12, 1796328000, seconds, '2026-12-03']])
+        assert client.put('/kosync/reading-activity', headers=device(user), json=payload).status_code == 200
+
+    def infer(_, packet, timeout):
+        if not packet['lookups']:
+            return dict(tool='query_data', arguments={'sql': 'SELECT sum(seconds) FROM reading '
+                        'WHERE edition_ref IN (SELECT edition_ref FROM highlights)'})
+        assert json.loads(packet['evidence'][0]['text'])['rows'] == [[120]]
+        return dict(tool='answer', arguments={'text': 'Two minutes [1].'})
+
+    monkeypatch.setattr(notebook_semantic, 'gateway_request', infer)
+    assert turn(client, 'e', {'question': 'Time spent on books with my notes?'})['state'] == 'ready'

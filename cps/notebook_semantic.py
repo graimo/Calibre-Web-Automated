@@ -98,6 +98,46 @@ def _digest(text):
     return sha256(text.encode("utf-8")).hexdigest()
 
 
+def rank_texts(user_id, candidates, phrase, limit):
+    """Rank an already permission-filtered sequence of (reference, text) using cached unit vectors."""
+    if not candidates:
+        return []
+    provider = configuration()
+    if not provider:
+        raise ValueError("No embedding provider configured")
+    model_key = _digest("\n".join(provider))
+    needle, = _embed(provider, [phrase], timeout=15)
+    scored = []
+    cache = ub.ReaderSearchEmbedding
+    with Session(ub.session.get_bind()) as session:
+        for start in range(0, len(candidates), 64):
+            batch = candidates[start:start + 64]
+            keys = [_digest(text) for _, text in batch]
+            cached = dict(session.query(cache.content_key, cache.vector).filter(
+                cache.user_id == user_id, cache.model_key == model_key, cache.content_key.in_(keys)).all())
+            session.rollback()
+            missing = {key: text for key, (_, text) in zip(keys, batch) if key not in cached}
+            pending = list(missing)
+            for i in range(0, len(pending), _batch_size):
+                group = pending[i:i + _batch_size]
+                vectors = _embed(provider, [missing[k] for k in group], timeout=45)
+                records = []
+                for key, vector in zip(group, vectors):
+                    cached[key] = vector.tobytes()
+                    records.append(dict(user_id=user_id, model_key=model_key, content_key=key, vector=cached[key]))
+                session.execute(insert(cache).on_conflict_do_nothing(), records)
+                session.commit()
+            for key, (reference, _) in zip(keys, batch):
+                vector = array("f", cached[key])
+                if len(vector) != len(needle):
+                    raise ValueError("Embedding dimensions changed")
+                score = sum(a * b for a, b in zip(vector, needle))
+                if score >= _minimum_similarity:
+                    scored.append((score, reference))
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return [ref for _, ref in scored[:limit]]
+
+
 def _passage(entry):
     return "\n\n".join(entry.annotation[name].strip()[:3200] for name in ("note", "text")).strip()
 

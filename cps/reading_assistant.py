@@ -12,18 +12,19 @@ from sqlalchemy import case
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
-from . import calibre_db, db, logger, notebook_semantic, reader_tools, ub, zlibrary_catalog
+from . import calibre_db, db, logger, notebook_semantic, reader_query, reader_tools, ub, zlibrary_catalog
 from .reading_notebook import valid_id
 
 log = logger.create()
 _pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="reading-assistant")
 _slots = BoundedSemaphore(3)
 TOOLS = {
-    "library": {"query", "status", "language", "format", "shelf", "shared_by"},
+    "query_data": {"sql"},
+    "library": {"query", "concept", "status", "language", "format", "shelf", "shared_by"},
     "similar": {"book_id"},
     "book": {"book_id"},
     "passages": {"query"},
-    "notes": {"query", "limit"},
+    "notes": {"query", "limit", "mode", "title", "author", "chapter", "favorite", "start_date", "end_date"},
     "activity": {"period"},
     "external": {"query", "format", "language"},
 }
@@ -126,6 +127,10 @@ def _invoke(tools, name, args, allowed, bibliography, lookups, local_first):
     ):
         raise ValueError("Unknown operation")
     for key, value in args.items():
+        if key == "favorite" and type(value) is bool:
+            continue
+        if key == "sql" and name == "query_data" and _text(value, 4000):
+            continue
         if name == "notes" and key == "limit":
             if type(value) is not int or not 1 <= value <= 10:
                 raise ValueError("Invalid note limit")
@@ -142,7 +147,15 @@ def _invoke(tools, name, args, allowed, bibliography, lookups, local_first):
         "unread",
     ):
         raise ValueError("Invalid filter")
+    if name == "query_data":
+        if not _text(args.get("sql"), 4000):
+            raise ValueError("Missing query")
+        return reader_query.run(tools, reader_query.tables_for(_allowed_sources(tools.payload), tools.payload), args["sql"])
     if name == "notes":
+        if "favorite" in args and type(args["favorite"]) is not bool:
+            raise ValueError("Invalid favorite flag")
+        if args.get("mode", "hybrid") not in ("words", "concept", "hybrid"):
+            raise ValueError("Invalid note search mode")
         hits, outcome = tools.notes(**args)
         return hits, dict(tool=name, **outcome)
     if name == "external":
@@ -172,6 +185,10 @@ def converse(tools, history, include_transcript=False):
     permitted = set().union(*(SOURCE_TOOLS[source] for source in sources))
     local_first = "library" in sources and "external" in sources and "external" not in p
     focus = {"sources": sorted(sources), "library_first": local_first}
+    tables = reader_query.tables_for(sources, p)
+    if tables:
+        permitted.add("query_data")
+        focus["query_tables"] = {t: reader_query.SCHEMA[t] for t in sorted(tables)}
     cards = []
     if "book_id" in p:
         found = tools.book(p["book_id"])
@@ -184,9 +201,13 @@ def converse(tools, history, include_transcript=False):
         cards.extend(tools.passages())
     # An old answer can contain details of a share that has since been revoked.
     editions = {tuple(ref) for turn in history for ref in turn.get("editions", [])}
-    if len(editions) > 96 or not tools.can_revisit(editions):
+    scopes = {turn["catalog_scope"] for turn in history if turn.get("catalog_scope")}
+    if (len(editions) > 96 or not tools.can_revisit(editions)
+            or (scopes and scopes != {reader_query.catalog_scope(tools)})):
         editions.clear()
         history = []
+    else:
+        tools.query_catalog_scopes.update(scopes)
     if "book_id" in p:
         editions.add((p["book_id"], p["uuid"], False))
     transcript = {}
@@ -212,6 +233,8 @@ def converse(tools, history, include_transcript=False):
         reply = notebook_semantic.gateway_request("/reader/step", packet, 42)
         name, args = reply.get("tool"), reply.get("arguments")
         if name == "answer" and isinstance(args, dict) and _text(args.get("text"), 5000):
+            if len(tools.query_catalog_scopes) > 1:
+                return {"state": "unavailable_book"}
             answer = args["text"].strip()
             cited = list(dict.fromkeys(int(x) for x in re.findall(r"\[(\d{1,3})\]", answer)))
             if any(i < 1 or i > len(cards) for i in cited):
@@ -223,6 +246,7 @@ def converse(tools, history, include_transcript=False):
                 state="ready",
                 answer=answer,
                 editions=sorted(editions),
+                catalog_scope=next(iter(tools.query_catalog_scopes), None),
                 sources=[dict(number=i, **cards[i - 1]) for i in cited],
                 **transcript,
             )
@@ -302,6 +326,7 @@ def _history(old, payload):
                 answer=old.result["answer"],
                 sources=refs,
                 editions=old.result.get("editions", []),
+                catalog_scope=old.result.get("catalog_scope"),
             )
         )
     return history[-4:]
@@ -325,10 +350,12 @@ def response(user, channel, rid):
             abort(400)
     state = lookup(user.id, channel, rid, payload)
     editions = state.pop("editions", [])
-    if editions:
+    scope = state.pop("catalog_scope", None)
+    if editions or scope:
         g.flask_httpauth_user = user._get_current_object() if hasattr(user, "_get_current_object") else user
         calibre_db.ensure_session()
-        if not reader_tools.ReaderTools(ub.session, calibre_db, user, {}).can_revisit(editions):
+        tools = reader_tools.ReaderTools(ub.session, calibre_db, user, {})
+        if not tools.can_revisit(editions) or (scope and scope != reader_query.catalog_scope(tools)):
             state = {"state": "unavailable_book"}
     if channel == "connector":
         for card in state.get("sources", []):

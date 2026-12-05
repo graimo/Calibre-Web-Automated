@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The reading agent's entire tool surface. Every lookup runs as the requesting CWA reader."""
 
+from datetime import date
 from pathlib import Path
 import re
 import unicodedata
@@ -23,6 +24,7 @@ class ReaderTools:
         self.catalogue = catalogue
         self.user = user
         self.payload = payload
+        self.query_catalog_scopes = set()
 
     def visible(self):
         return self.catalogue.session.query(db.Books).filter(
@@ -80,7 +82,7 @@ class ReaderTools:
             shared_by=giver,
         )
 
-    def library(self, query="", shelf="", shared_by="", status="", language="", format=""):
+    def library(self, query="", shelf="", shared_by="", status="", language="", format="", concept=""):
         books = self.visible()
         if shelf:
             links = (
@@ -124,6 +126,31 @@ class ReaderTools:
             books = books.filter(or_(*patterns)).order_by(
                 sum(case((part, 1), else_=0) for part in patterns).desc()
             )
+        if concept:
+            from bs4 import BeautifulSoup
+
+            candidates = []
+            after = 0
+            while True:
+                batch = books.order_by(None).filter(db.Books.id > after).order_by(db.Books.id).limit(100).all()
+                if not batch:
+                    break
+                for b in batch:
+                    fields = [b.title, *(a.name for a in b.authors), *(t.name for t in b.tags), *(s.name for s in b.series)]
+                    if b.comments and not (self.payload.get("book_id") or self.payload.get("selection")):
+                        fields.append(BeautifulSoup((b.comments[0].text or "")[:16000], "html.parser").get_text(" ", strip=True))
+                    candidates.append(((b.id, b.uuid), "\n".join(fields)[:4000]))
+                after = batch[-1].id
+            user_id = self.user.id
+            self.session.rollback()
+            self.catalogue.session.rollback()
+            ranked = notebook_semantic.rank_texts(user_id, candidates, concept, 6)
+            cards = []
+            for book_id, uuid in ranked:
+                book = self._book(book_id)
+                if book and book.uuid == uuid:
+                    cards.append(self._card(book))
+            return cards
         return [self._card(b) for b in books.order_by(db.Books.timestamp.desc(), db.Books.id).limit(6)]
 
     def similar(self, book_id):
@@ -197,7 +224,8 @@ class ReaderTools:
             dict(kind="passage", book_id=book.id, uuid=book.uuid, title=book.title, **p) for p in passages
         ]
 
-    def notes(self, query="", limit=5):
+    def notes(self, query="", limit=5, mode="hybrid", title="", author="", chapter="", favorite=None,
+              start_date="", end_date=""):
         entry = ub.ReadingNotebookEntry
         rows = self.session.query(entry).filter_by(user_id=self.user.id)
         if self.payload.get("selection") or self.payload.get("book_id"):
@@ -206,18 +234,36 @@ class ReaderTools:
             if self.payload.get("scope") != "notes" and "notes" not in (self.payload.get("sources") or []):
                 return [], {"status": "select_highlights_source"}
         created = func.coalesce(func.nullif(entry.annotation["datetime"].as_string(), ""), entry.modified_at)
+        filtered = bool(title or author or chapter or favorite is not None or start_date or end_date)
+        for field, value in ((entry.title, title), (entry.authors, author), (entry.annotation["chapter"].as_string(), chapter)):
+            if value:
+                rows = rows.filter(field.contains(value, autoescape=True))
+        if favorite is not None:
+            rows = rows.filter(entry.favorite == favorite)
+        for bound in (start_date, end_date):
+            if bound and date.fromisoformat(bound).isoformat() != bound:
+                raise ValueError("Invalid date")
+        if start_date and end_date and start_date > end_date:
+            raise ValueError("Invalid date range")
+        if start_date:
+            rows = rows.filter(func.date(created) >= start_date)
+        if end_date:
+            rows = rows.filter(func.date(created) <= end_date)
         newest = rows.order_by(created.desc(), entry.id.desc())
+        empty = "no_match" if filtered else "empty_notebook"
         if not query:
             found = newest.limit(limit).all()
-            outcome = {"mode": "recent", "status": "found" if found else "empty_notebook"}
+            outcome = {"mode": "recent", "status": "found" if found else empty}
         else:
             if not rows.with_entities(entry.id).first():
-                return [], {"status": "empty_notebook"}
+                return [], {"status": empty}
             term = unicodedata.normalize("NFKC", query).casefold()
-            found = newest.filter(entry.search_text.contains(term, autoescape=True)).limit(limit).all()
-            provider = notebook_semantic.configuration()
-            mode, state = "words", None
-            if provider and len(found) < limit:
+            found = [] if mode == "concept" else newest.filter(entry.search_text.contains(term, autoescape=True)).limit(limit).all()
+            provider = notebook_semantic.configuration() if mode != "words" else None
+            actual_mode, state = "words", None
+            if mode == "concept" and not provider:
+                return [], {"status": "unavailable", "semantic_search": "unavailable"}
+            if provider and (mode == "concept" or len(found) < limit):
                 try:
                     ranked, state = notebook_semantic.search(rows, self.user.id, provider, query, wait_for_index=True)
                 except (ValueError, OSError, OverflowError) as error:
@@ -225,11 +271,13 @@ class ReaderTools:
                     log.warning("Reading assistant note index unavailable (%s)", type(error).__name__)
                     ranked, state = [], "unavailable"
                 if not state:
-                    mode = "words_and_concepts"
+                    actual_mode = "concept" if mode == "concept" else "words_and_concepts"
                     found = list({r.id: r for r in [*found, *ranked]}.values())[:limit]
-            outcome = {"mode": mode, "status": "found" if found else "no_match"}
+            outcome = {"mode": actual_mode, "status": "found" if found else "no_match"}
             if state:
                 outcome["semantic_search"] = state
+                if mode == "concept":
+                    outcome.update(status="unavailable", mode="concept")
         cards = [
             dict(
                 kind="note",

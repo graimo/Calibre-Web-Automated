@@ -106,23 +106,38 @@ def discover_models(timeout, saved=""):
 
 # Argument names come from CWA's tool dispatcher. Only authorized lookups are offered on each turn.
 _DESCRIPTIONS = {
+    "query_data": "Answer analytical questions with one SQLite SELECT over focus.query_tables. Use joins, CTEs, "
+                  "boolean filters, counts, date calculations, grouping and ranking. books.id joins metadata.book_id. "
+                  "metadata.field is author, tag, series, language, format, publisher, rating, shelf, isbn or doi. "
+                  "reading holds one page event per row; seconds is duration. highlights contains private synced entries. "
+                  "reading and highlights share edition_ref within one query. Join their aggregates to avoid double counting. "
+                  "Matching either to the catalog by title/author is approximate. Calibre ratings run from 0 to 10. "
+                  "Use LIMIT and OFFSET for detail rows. "
+                  "For meaning or related passages use semantic search tools.",
     "answer": "Answer in the reader’s language. Cite numbered evidence as [1], [2].",
-    "library": "Browse or search accessible CWA books by title, author, shelf, sharing user, language or format.",
+    "library": "Browse or filter accessible books. Use query for literal bibliographic words, concept for vector "
+               "similarity of title, authors, tags and synopsis. Combine with shelf, status, shared_by, format and language.",
     "similar": "Find related books by subjects, author or series of a visible book.",
     "book": "Look up bibliographic details for a visible book.",
     "passages": "Read selected text or matching passages inside the reader’s allowed section boundary.",
     "notes": "Read this reader’s synced highlights and notes. For latest, recent or a general list, omit query "
-             "and set limit to the requested count (default 5, max 10). Supply query only for a topic or excerpt.",
+             "and set limit to the requested count (default 5, max 10). For a topic use mode concept or hybrid, "
+             "for an exact excerpt use words. Filter the candidates by title, author, chapter, favorite or dates.",
     "activity": "Look up the reader’s synced reading statistics.",
     "external": "Search Z-Library using a short bibliographic term, optional format and language (English name).",
 }
 _REQUIRED = {
+    "query_data": ["sql"],
     "answer": ["text"],
     "similar": ["book_id"],
     "book": ["book_id"],
     "external": ["query"],
 }
 _FIELDS = {
+    "mode": {"type": "string", "enum": ["words", "concept", "hybrid"]},
+    "favorite": {"type": "boolean"},
+    "start_date": {"type": "string", "description": "Inclusive YYYY-MM-DD"},
+    "end_date": {"type": "string", "description": "Inclusive YYYY-MM-DD"},
     "book_id": {"type": "integer", "minimum": 1},
     "limit": {"type": "integer", "minimum": 1, "maximum": 10},
     "status": {"type": "string", "enum": ["unread", "in_progress", "finished"]},
@@ -187,7 +202,7 @@ def _step(client, model, packet):
     if packet["finish"]:
         allowed.clear()
     specs = [_tool_spec(name, TOOLS[name]) for name in sorted(allowed)]
-    needs_note_lookup = allowed == {"notes"} and focus.get("sources") == ["notes"] and not packet["lookups"]
+    needs_note_lookup = "notes" in allowed and focus.get("sources") == ["notes"] and not packet["lookups"]
     if not needs_note_lookup:
         specs.insert(0, _tool_spec("answer", ["text"]))
     content = json.dumps(packet, ensure_ascii=False)
