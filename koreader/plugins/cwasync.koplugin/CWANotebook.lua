@@ -16,6 +16,7 @@ local util = require("util")
 local T = require("ffi/util").template
 local _ = require("gettext")
 
+local Visit = require("CWAAnnotationVisit")
 local Notebook = {}
 local running, last_scan, pending_sync, scan_pending
 local fields = { "chapter", "datetime", "datetime_updated", "drawer", "color", "note_format" }
@@ -334,30 +335,16 @@ function Notebook.modified(plugin)
 end
 
 function Notebook.close(plugin)
+    Visit.close(plugin)
+    if plugin.original_goto_bookmark then plugin.original_goto_bookmark() end
     if plugin.notebook_save_task then
         UIManager:unschedule(plugin.notebook_save_task)
         scan_pending = true
     end
 end
 
-local function jumpToPassage(plugin, item)
-    local ui = plugin.ui
-    if not plugin.notebook_return then plugin.notebook_return = ui.link:getCurrentLocation() end
-    ui.link:addCurrentLocationToStack()
-    ui.bookmark:gotoBookmark(item.page, item.pos0)
-end
-
 local function openPassage(plugin, path, item)
-    local document = activeDocument(plugin)
-    if document and document.file == path then return jumpToPassage(plugin, item) end
-    local function opened(reader)
-        if reader.cwasync then jumpToPassage(reader.cwasync, item) end
-    end
-    if document then
-        plugin.ui:switchDocument(path, nil, opened)
-    else
-        require("apps/reader/readerui"):showReader(path, nil, nil, nil, opened)
-    end
+    Visit.openFile(plugin, path, function(target, origin) Visit.jump(target, item, origin) end)
 end
 
 local function searchPrompt(callback, cloud, last)
@@ -628,13 +615,7 @@ function Notebook.showLibrary(plugin, search_first, query)
     else show() end
 end
 
-function Notebook.returnToReading(plugin)
-    if activeDocument(plugin) and plugin.notebook_return then
-        local location = plugin.notebook_return
-        plugin.notebook_return = nil
-        plugin.ui:handleEvent(Event:new("RestoreBookLocation", location))
-    end
-end
+Notebook.returnToReading = Visit.resume
 
 local function restoreValid(document, item)
     return type(item) == "table" and type(item.page) == "string" and validPosition(item.page)

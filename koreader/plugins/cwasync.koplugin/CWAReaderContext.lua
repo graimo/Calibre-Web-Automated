@@ -19,23 +19,84 @@ local function documentFragment(doc, xp)
     return found
 end
 
--- KOReader and CWA must be looking at the same edition. Printed page numbers and
--- percentages are layout dependent and cannot identify an EPUB section.
-function Context.current(ui, result, checksum)
-    if not checksum or result.checksum ~= checksum then return end
+local function call(object, method, ...)
+    if object and object[method] then
+        local ok, result = pcall(object[method], object, ...)
+        if ok then return result end
+    end
+end
+
+local function matchesExport(book, checksum)
+    for _, item in ipairs(book and book.formats or {}) do
+        if type(item.format) == "string" and item.format:lower() == "epub" and item.checksum == checksum then
+            return true
+        end
+    end
+end
+
+local function normalize(title)
+    return (title or ""):lower():gsub("%s+", " "):match("^%s*(.-)%s*$")
+end
+
+local function currentEntry(ui, xp)
+    if ui.doc_settings and ui.doc_settings:isTrue("alternative_toc") then return end
+    local toc = ui.toc
+    local n = call(toc, "getTocIndexByPage", xp)
+    local entry = n and toc.toc and toc.toc[n]
+    if not entry or not entry.xpointer or normalize(entry.title) == "" then return end
+    local cmp = call(ui.document, "compareXPointers", entry.xpointer, xp)
+    if cmp and cmp >= 0 then return n, entry end
+end
+
+-- The earliest and latest ordered matches must agree on the current chapter.
+-- This allows extra CWA sections and repeated headings without guessing.
+local function alignedChapter(toc, n, sections)
+    local function matchFrom(first, last, cursor, step)
+        local current
+        for i = first, last, step do
+            local title = normalize(toc[i].title)
+            if title == "" then return end
+            while sections[cursor] and normalize(sections[cursor].title) ~= title do cursor = cursor + step end
+            if not sections[cursor] then return end
+            if i == n then current = cursor end
+            cursor = cursor + step
+        end
+        return current
+    end
+    local first = matchFrom(1, #toc, 1, 1)
+    if first and first == matchFrom(#toc, 1, #sections, -1) then return sections[first] end
+end
+
+-- A metadata-enriched download can have different bytes from the library EPUB.
+-- In that case also require the reader's native TOC to identify the CWA chapter.
+function Context.current(ui, result, checksum, book, saved_xp)
+    if not result.checksum then return nil, _("Update CWA to use book locations.") end
+    local canonical = checksum and result.checksum == checksum
+    if not canonical and not (checksum and matchesExport(book, checksum)) then
+        return nil, _("This EPUB does not match the edition in your CWA library.")
+    end
     local doc, toc = ui.document, ui.toc
-    local xp = doc:getXPointer()
-    if not xp then return end
+    local xp = saved_xp or call(ui.rolling, "getBookLocation") or call(doc, "getXPointer")
+        or (ui.view and ui.view.state and call(doc, "getPageXPointer", ui.view.state.page))
+    if type(xp) ~= "string" or xp == "" then return nil, _("KOReader has no reading position for this page.") end
+    if not canonical then
+        local n = currentEntry(ui, xp)
+        local section = n and alignedChapter(toc.toc, n, result.sections)
+        return section, not section and _("The chapter at your reading position could not be matched to the CWA contents.")
+    end
     local spine, idref, fragment
     if doc.getEPubCFIFromXPointer then
-        local cfi = doc:getEPubCFIFromXPointer(xp)
+        local cfi = call(doc, "getEPubCFIFromXPointer", xp)
         if type(cfi) == "string" then
             local step, assertion = cfi:match("^epubcfi%(/6/(%d+)([^!]*)!")
             spine = tonumber(step) and tonumber(step) / 2
             idref = assertion and assertion:match("^%[([%w_%.%-]+)%]$")
         end
     end
-    if not spine then fragment = documentFragment(doc, xp) end
+    if not spine then
+        local ok, id = pcall(documentFragment, doc, xp)
+        if ok then fragment = id end
+    end
     local sections = {}
     for _, section in ipairs(result.sections) do
         if (not spine or section.spine == spine) and (not idref or section.idref == idref)
@@ -44,14 +105,8 @@ function Context.current(ui, result, checksum)
         end
     end
     if #sections == 1 and (spine or fragment or #result.sections == 1) then return sections[1] end
-    if ui.doc_settings and ui.doc_settings:isTrue("alternative_toc") then return end
-    if not toc or not toc.getTocIndexByPage then return end
-    local n = toc:getTocIndexByPage(xp)
-    local entry = n and toc.toc and toc.toc[n]
-    if not entry or not entry.xpointer or not entry.title then return end
-    local cmp = doc:compareXPointers(entry.xpointer, xp)
-    if not cmp or cmp < 0 then return end
-    local function normalize(s) return s:lower():gsub("%s+", " "):match("^%s*(.-)%s*$") end
+    local n, entry = currentEntry(ui, xp)
+    if not entry then return end
     local title = normalize(entry.title)
     if title == "" then return end
     local found

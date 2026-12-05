@@ -1,4 +1,5 @@
 local ConfirmBox = require("ui/widget/confirmbox")
+local AnnotationVisit = require("CWAAnnotationVisit")
 local CWACatalog = require("CWACatalog")
 local CWAHome = require("CWAHome")
 local CWALibrary = require("CWALibrary")
@@ -13,6 +14,7 @@ local Json = require("json")
 local Math = require("optmath")
 local MultiInputDialog = require("ui/widget/multiinputdialog")
 local NetworkMgr = require("ui/network/manager")
+local Notification = require("ui/widget/notification")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local logger = require("logger")
@@ -31,7 +33,7 @@ end
 local CWASync = WidgetContainer:extend{
     name = "cwasync",
     title = _("Login to CWA Server"),
-    version = "1.30.0",  -- Plugin version
+    version = "1.31.0",  -- Plugin version
 
     push_timestamp = nil,
     pull_timestamp = nil,
@@ -236,6 +238,7 @@ function CWASync:onDispatcherRegisterActions()
 end
 
 function CWASync:onReaderReady()
+    AnnotationVisit.attachBookmarkList(self)
     self.reader_ready = true
     require("CWAReadingAssistant").install(self)
     if self.ui.document and self.ui.document.file then CWALibrary.bookOpened(self, self.ui.document.file) end
@@ -682,6 +685,7 @@ function CWASync:getDocumentDigest()
 end
 
 function CWASync:syncToProgress(progress)
+    if self.closed or self.notebook_return then return end
     logger.dbg("CWASync: [Sync] progress to", progress)
     if self.ui.document.info.has_pages then
         self.ui:handleEvent(Event:new("GotoPage", tonumber(progress)))
@@ -691,7 +695,10 @@ function CWASync:syncToProgress(progress)
 end
 
 function CWASync:updateProgress(ensure_networking, interactive, on_suspend)
-    if self.notebook_return and not interactive then return end
+    if self.notebook_return then
+        if interactive then Notification:notify(_("Return to reading to sync your position.")) end
+        return
+    end
     if not self.settings.username or not self.settings.password then
         if interactive then
             promptLogin()
@@ -742,6 +749,7 @@ function CWASync:updateProgress(ensure_networking, interactive, on_suspend)
         self.device_id,
         function(ok, body)
             logger.dbg("CWASync: [Push] progress to", percentage * 100, "% =>", progress, "for", self.view.document.file)
+            if self.closed or self.notebook_return then return end
             logger.dbg("CWASync: ok:", ok, "body:", body)
             if interactive then
                 if ok then
@@ -786,7 +794,10 @@ function CWASync:updateProgress(ensure_networking, interactive, on_suspend)
 end
 
 function CWASync:getProgress(ensure_networking, interactive)
-    if self.notebook_return and not interactive then return end
+    if self.notebook_return then
+        if interactive then Notification:notify(_("Return to reading to sync your position.")) end
+        return
+    end
     if not self.settings.username or not self.settings.password then
         if interactive then
             promptLogin()
@@ -831,6 +842,7 @@ function CWASync:getProgress(ensure_networking, interactive)
         doc_digest,
         function(ok, body)
             logger.dbg("CWASync: [Pull] progress for", self.view.document.file)
+            if self.closed or self.notebook_return then return end
             logger.dbg("CWASync: ok:", ok, "body:", body)
 
             if not ok or not body then
@@ -1106,14 +1118,21 @@ function CWASync:onNetworkConnected()
     end)
 end
 
+function CWASync:onSaveSettings()
+    AnnotationVisit.preserve(self)
+end
+
+function CWASync:onCloseDocument()
+    AnnotationVisit.preserve(self)
+    if self.settings.auto_sync and self:hasActiveDocument() then self:_onCloseDocument() end
+end
+
 function CWASync:registerEvents()
     if self.settings.auto_sync and self:hasActiveDocument() then
-        self.onCloseDocument = self._onCloseDocument
         self.onPageUpdate = self._onPageUpdate
         self.onSuspend = self._onSuspend
         self.onNetworkDisconnecting = self._onNetworkDisconnecting
     else
-        self.onCloseDocument = nil
         self.onPageUpdate = nil
         self.onSuspend = nil
         self.onNetworkDisconnecting = nil

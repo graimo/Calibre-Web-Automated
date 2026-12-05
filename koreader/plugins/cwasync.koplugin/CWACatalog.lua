@@ -1519,9 +1519,51 @@ function Catalog.activeBook(plugin)
     end
 end
 
-function Catalog.assistantSource(plugin, card, key)
+function Catalog.assistantSource(plugin, card, key, leave_chat)
     if card.kind == "external" then
         return showExternalBook(plugin, card, {import_enabled = card.import_block ~= "upload_forbidden", import_block = card.import_block})
+    elseif (card.kind == "passage" or card.kind == "selection") and card.book_id and type(card.text) == "string" and card.text:find("%S") and card.uuid then
+        local id = {id=card.book_id, uuid=card.uuid}
+        local function findBook(catalog)
+            for _, entry in ipairs(catalog.books or {}) do
+                if entry.id == id.id and entry.uuid == id.uuid then return entry end
+            end
+        end
+        local viewer
+        local function visible()
+            local _, active_key = configuration(plugin)
+            return not plugin.closed and active_key == key and UIManager:isWidgetShown(viewer)
+        end
+        local function read()
+            if not visible() then return end
+            local path = Library.localPath(plugin, id)
+            if not path then return notify(_("This EPUB is unavailable on the Kindle.")) end
+            UIManager:close(viewer)
+            if leave_chat then leave_chat() end
+            require("CWAAnnotationVisit").openExcerpt(plugin, path, card.text, true)
+        end
+        local function download(catalog)
+            if not visible() then return end
+            local book = findBook(catalog)
+            if not book or not format(book) then return notify(_("This EPUB is no longer available.")) end
+            Library.sync(plugin, true, book, read)
+        end
+        local action = {text=_("Read passage"), callback=read}
+        if not Library.localPath(plugin, id) then
+            action = {text=_("Download and read passage"), callback=function() Catalog.refresh(plugin, download) end}
+        end
+        local buttons = {{{text=_("Close"), callback=function() UIManager:close(viewer) end}, action},
+            {{text=_("Book details"), callback=function()
+                Catalog.refresh(plugin, function(catalog)
+                    if not visible() then return end
+                    local book = findBook(catalog)
+                    if not book then return notify(_("This book is no longer available.")) end
+                    UIManager:close(viewer)
+                    detailsFor(plugin, catalog, book)
+                end)
+            end}}}
+        viewer = TextViewer:new{title=card.chapter or card.title, text=card.text, show_menu=false, buttons_table=buttons}
+        return UIManager:show(viewer)
     elseif card.kind == "note" then
         local viewer
         viewer = TextViewer:new{title = card.title, text = table.concat({text(card.chapter), text(card.text), text(card.note)}, "\n\n"),

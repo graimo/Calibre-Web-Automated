@@ -132,21 +132,26 @@ openChat = function(plugin, key, config, chat, previous)
     local poll
     local function draw(message, result, retry)
         local turn = result or {answer = message}
-        local function openSource(card, historical)
+        local function openSource(card, historical, leave_page)
             if card.detail_blocks then
                 return UIManager:show(TextViewer:new{title = card.title, text_format = "html", show_menu = false,
                     text = ChatPage.body({blocks = card.detail_blocks}, {})})
             end
             if not historical or card.uuid or card.document or card.text or card.period or (card.kind == "external" and card.format) then
-                return require("CWACatalog").assistantSource(plugin, card, key)
+                return require("CWACatalog").assistantSource(plugin, card, key, leave_page)
             end
             UIManager:show(TextViewer:new{title = card.title, text = ChatPage.describe(card), show_menu = false})
         end
         local function showTurn(question, content, buttons, historical, on_close)
             local choices = {}
             local html, cards, editions = ChatPage.render(question, content, chat.context, choices)
+            local page, tapped
             local function source(card)
-                if not plugin.closed and account(plugin) == key then openSource(card, historical) end
+                if plugin.closed or account(plugin) ~= key then return end
+                openSource(card, historical, function()
+                    if historical then UIManager:close(page) end
+                    close()
+                end)
             end
             if #(content.sources or {}) > 0 then
                 local row = buttons[#buttons]
@@ -163,7 +168,6 @@ openChat = function(plugin, key, config, chat, previous)
                 groups = {}
                 for _, card in ipairs(editions) do groups[#groups+1] = {title=card.title, numbers={card.number}} end
             end
-            local page, tapped
             local function pick(index)
                 local group, items = groups[index], {}
                 if not group then return end
@@ -351,7 +355,7 @@ prompt = function(plugin, key, config, chat, mode, draft, on_submit, previous, a
                 callback=function() choose(false) end},
             {id="whole", text=(whole and "✓ " or "") .. _("Whole book"), callback=function() choose(true) end},
         }
-        description = chat.title .. " · " .. (book_scope.current and book_scope.current.title or _("The current section could not be verified."))
+        description = chat.title .. " · " .. (book_scope.current and book_scope.current.title or book_scope.reason or _("The current section could not be verified."))
     end
     if chat.context.selection then
         local excerpt, more = ChatPage.excerpt(chat.context.selection, 100)
@@ -413,7 +417,9 @@ function Assistant.fromReader(plugin)
         local sections = result.sections or {}
         if #sections == 0 then return notify(_("No EPUB sections available.")) end
         local hashed, checksum = pcall(require("util").partialMD5, path)
-        local ok, current = pcall(require("CWAReaderContext").current, ui, result, hashed and checksum)
+        local visit = plugin.notebook_return
+        local ok, current, reason = pcall(require("CWAReaderContext").current, ui, result, hashed and checksum, book,
+            visit and visit.location and visit.location.xpointer)
         current = ok and current or nil
         plugin.settings.reader_chats = plugin.settings.reader_chats or {}
         local last = plugin.settings.reader_chats[key]
@@ -423,7 +429,7 @@ function Assistant.fromReader(plugin)
         end
         prompt(plugin, key, config, {conversation=freshId(), title=book.title,
             context={book_only=true, sources={"library"}, book_id=book.id, uuid=book.uuid, edition=result.edition},
-            book_scope={current=current, last=sections[#sections]}})
+            book_scope={current=current, reason=reason, last=sections[#sections]}})
     end)
 end
 

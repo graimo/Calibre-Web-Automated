@@ -283,6 +283,23 @@ dialog.button_table:getButtonById("whole").callback()
 assert(dialog.button_table:getButtonById("submit").enabled)
 dialog.buttons[1][1].callback()
 
+-- Calibre may embed metadata before sending an EPUB. A known export is usable
+-- only when the live reading position aligns unambiguously with the server TOC.
+local ctx = require("CWAReaderContext")
+local remote = {checksum="original", sections={{index=1,title="Cover"}, {index=2,title="Part"},
+    {index=3,title="Interlude"}, {index=4,title="Part"}, {index=5,title="Afterword"}}}
+local export = {formats={{format="EPUB",checksum="exported",previous_checksums={"old"}}}}
+local native = {{title="Part",xpointer="/a"}, {title="Interlude",xpointer="/b"}, {title="Part",xpointer="/c"}}
+local reader = {rolling={getBookLocation=function() return "/reading" end},
+    document={compareXPointers=function(_,entry,xp) assert(entry=="/c" and xp=="/reading"); return 1 end},
+    toc={toc=native,getTocIndexByPage=function(_,xp) assert(xp=="/reading"); return 3 end}}
+assert(ctx.current(reader,remote,"exported",export).index == 4)
+assert(not ctx.current(reader,remote,"old",export))
+table.insert(remote.sections, 5, {index=5,title="Part"})
+assert(not ctx.current(reader,remote,"exported",export))
+table.remove(remote.sections,5); remote.sections[3].title="Different chapter"
+assert(not ctx.current(reader,remote,"exported",export))
+
 plugin.settings.password = nil
 assistant.show(plugin)
 assert(dialog.mode == "library" and not mode("auto").enabled and not mode("external").enabled)
