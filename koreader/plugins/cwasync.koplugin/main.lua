@@ -31,7 +31,7 @@ end
 local CWASync = WidgetContainer:extend{
     name = "cwasync",
     title = _("Login to CWA Server"),
-    version = "1.17.3",  -- Plugin version
+    version = "1.17.4",  -- Plugin version
 
     push_timestamp = nil,
     pull_timestamp = nil,
@@ -1121,6 +1121,10 @@ end
 function CWASync:onCloseWidget()
     self.closed = true
     CWALibrary.stopWatchingStatus(self)
+    if self.restore_home_search then
+        self.restore_home_search()
+        self.restore_home_search = nil
+    end
     if self.restore_file_search then
         self.restore_file_search()
         self.restore_file_search = nil

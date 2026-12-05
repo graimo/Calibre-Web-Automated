@@ -1,15 +1,19 @@
 local Catalog = require("CWACatalog")
-local Button = require("ui/widget/button")
-local HorizontalGroup = require("ui/widget/horizontalgroup")
-local HorizontalSpan = require("ui/widget/horizontalspan")
-local Size = require("ui/size")
+local BD = require("ui/bidi")
+local CenterContainer = require("ui/widget/container/centercontainer")
+local Font = require("ui/font")
+local Geom = require("ui/geometry")
+local OverlapGroup = require("ui/widget/overlapgroup")
+local Screen = require("device").screen
+local TextWidget = require("ui/widget/textwidget")
+local UIManager = require("ui/uimanager")
 local util = require("util")
-local _ = require("gettext")
 
 local Home = {}
 local ID = "cwa_library_home"
 local ENABLED = "simpleui_hs_" .. ID .. "_enabled"
 local LAYOUT = "simpleui_layout"
+local MENU_TAPS = { "simpleui_hs_menu_tap", "simpleui_menu_tap" }
 
 local function restorePreviousHome(settings, store)
     local previous = settings.cwa_home_previous_layout
@@ -25,78 +29,152 @@ local function restorePreviousHome(settings, store)
     return true
 end
 
-local function placeShortcuts(migrate)
+local function removeShortcuts(store)
+    if not store:readSetting(LAYOUT) then return false end
     local layout = require("infra/sui_layout")
     local updated = util.tableDeepCopy(layout.load())
-    local source, position, cover_page, cover_position
-    local next_id = 1
-    for _, page in ipairs(updated.pages) do
-        next_id = math.max(next_id, (tonumber(page.id) or 0) + 1)
-        for index, entry in ipairs(page.modules) do
-            local id = layout.entryId(entry)
-            if id == ID then source, position = page, index end
-            if id == "coverdeck" then cover_page, cover_position = page, index end
+    local changed = false
+    for i = #updated.pages, 1, -1 do
+        local modules = updated.pages[i].modules
+        local count = #modules
+        for j = count, 1, -1 do
+            if layout.entryId(modules[j]) == ID then
+                table.remove(modules, j)
+                changed = true
+            end
+        end
+        if count > 0 and #modules == 0 and #updated.pages > 1 then
+            table.remove(updated.pages, i)
         end
     end
+    if changed then
+        store:setNoFlush(ENABLED, false)
+        layout.save(updated, nil, nil, nil, { silent = true })
+    end
+    return changed
+end
 
-    if migrate then
-        -- Only relocate the row at the old automatic insertion point.
-        if not source or source.hidden or #source.modules == 1 or source ~= (cover_page or updated.pages[1])
-                or position ~= (cover_position and cover_position + 1 or #source.modules) then
-            return false
+local function removeSearch(home)
+    local entry = home and home.cwa_search_button
+    if not entry then return end
+    home:unRegisterTouchZones({ entry.zone })
+    for i = #entry.container, 1, -1 do
+        if entry.container[i] == entry.button then
+            table.remove(entry.container, i)
+            entry.button:free()
+            break
         end
-        table.remove(source.modules, position)
-    elseif source then
-        return false
     end
+    home.cwa_search_button = nil
+end
 
-    local first = updated.pages[1]
-    if #updated.pages == 1 and not first.hidden and #first.modules == 0 then
-        first.modules[1] = ID
-    else
-        updated.pages[#updated.pages + 1] = { id = next_id, modules = { ID } }
+local function mountSearch(plugin, core, topbar, home)
+    removeSearch(home)
+    local bar = home._navbar_topbar
+    local row = bar and bar[1]
+    local filesearcher = plugin.ui.filesearcher
+    if plugin.closed or not row or not filesearcher or not Catalog.isConfigured(plugin) then return end
+    local style = require("features/sui_style")
+    local backdrop = require("infra/sui_backdrop")
+    local wallpaper = require("features/sui_wallpaper")
+    local icon = TextWidget:new{
+        text = style.icon("search"), face = Font:getFace(style.FACE_ICONS, topbar.TOPBAR_FS()),
+        fgcolor = backdrop.contentColors(wallpaper.resolveBar("statusbar")),
+    }
+    local icon_width = icon:getSize().w
+    local gutter = Screen:scaleBySize(6)
+    local width = math.max(icon_width + 2 * gutter, Screen:scaleBySize(38))
+    local left = row[1][1]:getSize().w
+    local right = row.dimen.w - row[2][1]:getSize().w
+    local center = row[3] and row[3][1]:getSize().w or 0
+    local x = right - width - gutter
+    if center > 0 and x < (row.dimen.w + center) / 2 then
+        x = left + gutter
+        if x + width > math.min(right, (row.dimen.w - center) / 2) then x = nil end
+    elseif x < left + gutter then
+        x = nil
     end
-    layout.save(updated, nil, nil, nil, { silent = true })
-    return true
+    if not x then icon:free(); return end
+
+    local sw, sh = Screen:getWidth(), Screen:getHeight()
+    x = core.SIDE_M() + x
+    if BD.mirroredUILayout() then x = sw - width - x end
+    local height, container = row.dimen.h, home._navbar_container
+    local button = OverlapGroup:new{
+        dimen = Geom:new{ w = sw, h = height }, overlap_offset = { 0, 0 }, allow_mirroring = false,
+        CenterContainer:new{ dimen = Geom:new{ w = width, h = height }, overlap_offset = { x, 0 }, icon },
+    }
+    local overrides = {}
+    for _, id in ipairs(MENU_TAPS) do
+        if home:checkRegisterTouchZone(id) then overrides[#overrides + 1] = id end
+    end
+    local zone = {
+        id = "cwasync_home_search", overrides = overrides, ges = "tap",
+        screen_zone = { ratio_x = x / sw, ratio_y = 0, ratio_w = width / sw, ratio_h = height / sh },
+        handler = function() return filesearcher:onShowFileSearch() end,
+    }
+    container[#container + 1] = button
+    home.cwa_search_button = { container = container, button = button, zone = zone }
+    home:registerTouchZones{ zone }
+end
+
+local function installSearch(plugin, home)
+    local core = package.loaded["infra/sui_core"]
+    local topbar = package.loaded["screens/sui_topbar"]
+    if not (core and topbar and core.applyNavbarState and core.replaceTopbar) then return end
+    if not plugin.restore_home_search then
+        local apply, replace = core.applyNavbarState, core.replaceTopbar
+        local function applyNavbarState(widget, container, ...)
+            apply(widget, container, ...)
+            if widget._id == "hs" then
+                UIManager:nextTick(function()
+                    if home._instance == widget and widget._navbar_container == container and not plugin.closed then
+                        mountSearch(plugin, core, topbar, widget)
+                        UIManager:setDirty(widget, "ui")
+                    end
+                end)
+            end
+        end
+        local function replaceTopbar(widget, ...)
+            replace(widget, ...)
+            if widget._id == "hs" then mountSearch(plugin, core, topbar, widget) end
+        end
+        core.applyNavbarState, core.replaceTopbar = applyNavbarState, replaceTopbar
+        plugin.restore_home_search = function()
+            if core.applyNavbarState == applyNavbarState then core.applyNavbarState = apply end
+            if core.replaceTopbar == replaceTopbar then core.replaceTopbar = replace end
+            removeSearch(home._instance)
+        end
+    end
+    if home._instance then
+        mountSearch(plugin, core, topbar, home._instance)
+        UIManager:setDirty(home._instance, "ui")
+    end
 end
 
 function Home.register(plugin)
     if plugin.closed or plugin.ui.document then return end
     Catalog.installLibraryTab(plugin)
-    local registry = package.loaded["modules/moduleregistry"]
-    if not (registry and registry.register) then return end
-    if plugin.cwa_home_registry ~= registry then
-        plugin.cwa_home_registry = registry
-        local function build(width)
-            local gap = Size.padding.default
-            local left = math.floor((width - gap) / 2)
-            return HorizontalGroup:new{
-                Button:new{ text = _("CWA library"), width = left, callback = function() Catalog.show(plugin) end },
-                HorizontalSpan:new{ width = gap },
-                Button:new{ text = _("Z-Library"), width = width - left - gap,
-                    callback = function() Catalog.searchZLibrary(plugin) end },
-            }
-        end
-        registry.register{
-            id = ID, name = _("CWA shortcuts"), category = "shortcuts", enabled_key = ID .. "_enabled",
-            default_on = false, build = build,
-        }
-    end
-
-    local settings = plugin.settings
-    if settings.cwa_home_shortcuts_paged and not settings.cwa_home_previous_layout then return end
-    local store = require("infra/sui_store")
-    local changed = restorePreviousHome(settings, store)
-    if settings.cwa_home_shortcuts_added or Catalog.isConfigured(plugin) then
-        changed = placeShortcuts(settings.cwa_home_shortcuts_added) or changed
-        settings.cwa_home_shortcuts_added, settings.cwa_home_shortcuts_paged = true, true
-    end
-    if changed or settings.cwa_home_shortcuts_paged then
-        G_reader_settings:saveSetting("cwasync", settings)
-        G_reader_settings:flush()
-    end
     local home = package.loaded["screens/sui_homescreen"]
-    if changed and home then home.rebuildLayout() end
+    if not home and package.loaded["infra/sui_core"] then
+        local ok, module = pcall(require, "screens/sui_homescreen")
+        if ok then home = module end
+    end
+    if not home then return end
+    if not plugin.cwa_home_layout_ready then
+        local store = require("infra/sui_store")
+        local settings = plugin.settings
+        local restored = restorePreviousHome(settings, store)
+        local removed = removeShortcuts(store)
+        if restored or removed or settings.cwa_home_shortcuts_added or settings.cwa_home_shortcuts_paged then
+            settings.cwa_home_shortcuts_added, settings.cwa_home_shortcuts_paged = nil, nil
+            G_reader_settings:saveSetting("cwasync", settings)
+            G_reader_settings:flush()
+        end
+        plugin.cwa_home_layout_ready = true
+        if restored or removed then home.rebuildLayout() end
+    end
+    installSearch(plugin, home)
 end
 
 return Home

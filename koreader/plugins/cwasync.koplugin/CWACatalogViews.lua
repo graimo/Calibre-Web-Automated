@@ -1,7 +1,11 @@
 local Blitbuffer = require("ffi/blitbuffer")
 local Font = require("ui/font")
+local Geom = require("ui/geometry")
+local GestureRange = require("ui/gesturerange")
 local RenderImage = require("ui/renderimage")
-local Screen = require("device").screen
+local Device = require("device")
+local Screen = Device.screen
+local InputContainer = require("ui/widget/container/inputcontainer")
 local TextWidget = require("ui/widget/textwidget")
 local UIManager = require("ui/uimanager")
 local ffiutil = require("ffi/util")
@@ -9,6 +13,40 @@ local lfs = require("libs/libkoreader-lfs")
 local _ = require("gettext")
 
 local Views = {}
+
+local FilterButton = InputContainer:extend{}
+
+function FilterButton:init()
+    self.ges_events = {
+        TapFilter = { GestureRange:new{ ges = "tap", range = function() return self.dimen end } },
+    }
+end
+
+function FilterButton:paintTo(bb, x, y)
+    self.dimen.x, self.dimen.y = x, y
+    local size, ink = self.icon_size, self.ink
+    local stroke = math.max(1, math.floor(size / 10))
+    local bowl = math.floor(size * 0.6)
+    local inset = math.floor(size * 0.34)
+    local left = x + math.floor((self.dimen.w - size) / 2)
+    local top = y + math.floor((self.dimen.h - size) / 2)
+    bb:paintRect(left, top, size, stroke, ink)
+    for row = stroke, bowl - 1 do
+        local edge = math.floor(row * inset / bowl)
+        bb:paintRect(left + edge, top + row, stroke, 1, ink)
+        bb:paintRect(left + size - edge - stroke, top + row, stroke, 1, ink)
+    end
+    bb:paintRect(left + inset, top + bowl, stroke, size - bowl, ink)
+    bb:paintRect(left + size - inset - stroke, top + bowl, stroke, size - bowl, ink)
+    bb:paintRect(left + inset, top + size - stroke, size - 2 * inset, stroke, ink)
+    self.overlap_offset[1] = self.slot_x
+end
+
+function FilterButton:onTapFilter()
+    self.callback()
+    return true
+end
+FilterButton.onTapSelect = FilterButton.onTapFilter
 
 local function visibleBook(fm, chooser, path, finished)
     local setting = package.loaded["features/library/sui_finished_books"]
@@ -102,6 +140,10 @@ end
 function Views.install(plugin, callbacks, covers)
     local fm = plugin.ui
     local quick = package.loaded["features/sui_quickactions"]
+    if not quick and package.loaded["infra/sui_core"] then
+        local ok, module = pcall(require, "features/sui_quickactions")
+        if ok then quick = module end
+    end
     if not (fm.file_chooser and quick) then return end
     local ok_browse, browse = pcall(require, "features/library/sui_library_browse")
     local ok_scan, scan = pcall(require, "engines/sui_library_scan")
@@ -109,64 +151,48 @@ function Views.install(plugin, callbacks, covers)
     local refs, chooser_refs = {}, {}
     local bridge = { fm = fm }
     local remote, local_books = {}, {}
-    local filter_icon, filter_button
+    local filter_button
+    local function libraryHome()
+        local home = scan.resolveHomeDir()
+        if home and not lfs.attributes(home, "mode") then return Device.home_dir or home end
+        return home
+    end
     local function isHome(path, home)
-        return home and (path == home or path == (ffiutil.realpath(home) or home))
+        if not (path and home) then return false end
+        path, home = path:gsub("/+$", ""), home:gsub("/+$", "")
+        local real_home = ffiutil.realpath(home)
+        return path == home or (real_home and path == real_home:gsub("/+$", ""))
+    end
+    local function isLibraryRoot(path)
+        return isHome(path, libraryHome()) or (path and browse.flatHomePath and path == browse.flatHomePath())
     end
     local function isCatalog(path)
-        if not callbacks.enabled() then return false end
-        local home = scan.resolveHomeDir()
-        return home and (isHome(path, home) or (browse.flatHomePath and path == browse.flatHomePath()))
+        return callbacks.enabled() and isLibraryRoot(path)
     end
     local function flatHomeFor(path)
         if callbacks.enabled() and browse.isEnabled and browse.isEnabled() and browse.flatHomePath
-                and isHome(path, scan.resolveHomeDir()) then return browse.flatHomePath() end
+                and isHome(path, libraryHome()) then return browse.flatHomePath() end
     end
     local function inSeries(fc)
         return fc.item_table and fc.item_table._sg_is_series_view
     end
-    local function updateFilterIcon(button)
-        local image = button and button.image
-        if filter_icon and (filter_icon.image ~= image or filter_icon.image.paintTo ~= filter_icon.paint) then
-            if filter_icon.image.paintTo == filter_icon.paint then filter_icon.image.paintTo = filter_icon.original end
-            filter_icon.glyph:free()
-            filter_icon = nil
-        end
-        if filter_icon or not image then return end
-        local style = package.loaded["features/sui_style"]
-        if not (style and style.icon and style.glyphFace and button.width and button.height) then return end
-        local symbol = style.icon("filter")
-        if symbol == "" then return end
-        local width, height = button.width, button.height
-        local glyph = TextWidget:new{
-            text = symbol, face = style.glyphFace(math.floor(math.min(width, height) * (button.sui_icon_scale or 1))),
-            fgcolor = button.icon_color or Blitbuffer.COLOR_BLACK, padding = 0,
-        }
-        local size = glyph:getSize()
-        local paint = function(self, bb, x, y)
-            if not self.hide then
-                glyph:paintTo(bb, x + math.floor((width - size.w) / 2), y + math.floor((height - size.h) / 2))
-            end
-        end
-        filter_icon = { image = image, original = image.paintTo, paint = paint, glyph = glyph }
-        image.paintTo = paint
-    end
-    local function filterSlot(tb, button)
+    local function filterSlot(tb, native, width)
         local strip = fm._titlebar_tab_strip
         if strip and strip.overlap_offset and strip.width then
             -- The tabs end just before the slot SimpleUI reserves for the menu.
             return strip.overlap_offset[1] + strip.width
         end
         local screen_w = Screen:getWidth()
-        local offset = button.overlap_offset
-        if not offset or offset[1] < screen_w then return end
+        local offset = native.overlap_offset
+        if offset and offset[1] < screen_w then return offset[1], offset[2] end
+        if not offset and native.overlap_align == "right" then return screen_w - width end
         -- The classic layout can hide the menu in Settings. Place the funnel
         -- beside any visible controls on the right in that layout.
-        local width, gap = button:getSize().w, Screen:scaleBySize(18)
+        local gap = Screen:scaleBySize(18)
         local x = screen_w - width - (tb.button_padding or gap)
         for _, child in ipairs(tb) do
             local pos = child.overlap_offset and child.overlap_offset[1]
-            if child.callback and pos and pos >= screen_w / 2 and pos < screen_w then
+            if child ~= filter_button and child.callback and pos and pos >= screen_w / 2 and pos < screen_w then
                 x = math.min(x, pos - width - gap)
             end
         end
@@ -174,40 +200,57 @@ function Views.install(plugin, callbacks, covers)
     end
     local function updateFilterControl(active)
         local tb = fm.title_bar
-        local button = active and tb and tb.right_button
-        updateFilterIcon(button)
-        if filter_button and filter_button.button ~= button then
+        local native = active and tb and tb.right_button
+        if filter_button and (not native or filter_button.bar ~= tb or filter_button.native ~= native) then
             local old = filter_button
-            if old.button.callback == callbacks.filters then old.button.callback = old.callback end
-            if old.offset and old.button.overlap_offset == old.offset then
-                old.button.overlap_offset = old.previous_offset
+            for i, child in ipairs(old.bar) do
+                if child == old then
+                    old.bar[i] = old.native
+                    old:free()
+                    break
+                end
             end
-            if tb and tb.right_button == old.button then UIManager:setDirty(tb.show_parent or fm, "ui", tb.dimen) end
+            if tb == old.bar then UIManager:setDirty(tb.show_parent or fm, "ui", tb.dimen) end
             filter_button = nil
         end
-        if not button then return end
-        if not filter_button then filter_button = { button = button } end
-        local x = filterSlot(tb, button)
-        local changed = button.callback ~= callbacks.filters
-        if changed then
-            filter_button.callback = button.callback
-            button.callback = callbacks.filters
+        if not native then return end
+        if filter_button then
+            local x, y = filterSlot(tb, native, filter_button.dimen.w)
+            if x ~= filter_button.slot_x or (y or 0) ~= filter_button.overlap_offset[2] then
+                filter_button.slot_x, filter_button.overlap_offset = x, { x, y or 0 }
+                UIManager:setDirty(tb.show_parent or fm, "ui", tb.dimen)
+            end
+            return
         end
-        if x and (not button.overlap_offset or button.overlap_offset[1] ~= x) then
-            filter_button.previous_offset = button.overlap_offset
-            filter_button.offset = { x, 0 }
-            button.overlap_offset = filter_button.offset
-            changed = true
+        local width = native.width + (native.padding_left or 0) + (native.padding_right or 0)
+        local height = tb:getHeight()
+        local x, y = filterSlot(tb, native, width)
+        local backdrop = package.loaded["infra/sui_backdrop"]
+        local wallpaper = package.loaded["features/sui_wallpaper"]
+        local ink = backdrop and wallpaper and backdrop.contentColors(wallpaper.resolveBar("titlebar"))
+        for i, child in ipairs(tb) do
+            if child == native then
+                filter_button = FilterButton:new{
+                    bar = tb, native = native, slot_x = x, overlap_offset = { x, y or 0 },
+                    dimen = Geom:new{ w = width, h = height },
+                    callback = callbacks.filters,
+                    icon_size = math.max(8, math.floor(math.min(native.width, height) * 0.68)),
+                    ink = ink or native.icon_color or Blitbuffer.COLOR_BLACK,
+                }
+                tb[i] = filter_button
+                local fc = fm.file_chooser
+                if fc._sui_tb_focus then fc:mergeTitleBarIntoLayout() end
+                UIManager:setDirty(tb.show_parent or fm, "ui", tb.dimen)
+                break
+            end
         end
-        if changed then
-            local fc = fm.file_chooser
-            if fc._sui_tb_focus then fc:mergeTitleBarIntoLayout() end
-            UIManager:setDirty(tb.show_parent or fm, "ui", tb.dimen)
-        end
+    end
+    local function showsFilters(fc)
+        return fc and isLibraryRoot(fc.path) and not inSeries(fc) and not fm.selected_files
     end
     local function updateScope(fc)
         local in_catalog = fc and isCatalog(fc.path) and not inSeries(fc)
-        updateFilterControl(in_catalog and not fm.selected_files)
+        updateFilterControl(showsFilters(fc))
         if not in_catalog then return end
         if callbacks.on_title_update and not fm.selected_files then callbacks.on_title_update() end
         local patches = package.loaded["infra/sui_patches"]
@@ -386,7 +429,7 @@ function Views.install(plugin, callbacks, covers)
         wrap(titlebar, "apply", function(original, host, ...)
             local result = original(host, ...)
             if host == fm then
-                updateFilterControl(bridge:active() and not inSeries(fm.file_chooser))
+                updateFilterControl(showsFilters(fm.file_chooser))
             end
             return result
         end, refs)

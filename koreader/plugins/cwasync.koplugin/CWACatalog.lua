@@ -1353,7 +1353,10 @@ function Catalog.installLibraryTab(plugin)
         end,
         scope = function() return catalogScope(state) end,
         empty = function() return emptyLibrary(state) end,
-        filters = function() catalogActions(plugin, state, state.native.fm.file_chooser) end,
+        filters = function()
+            if not configuration(plugin) then return notify(_("Log in to CWA to browse your library.")) end
+            catalogActions(plugin, state, state.native.fm.file_chooser)
+        end,
     }, remote_covers)
     if bridge then
         state.native = bridge
