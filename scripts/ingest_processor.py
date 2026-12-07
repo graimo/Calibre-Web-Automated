@@ -15,7 +15,7 @@ import shutil
 import sqlite3
 import fcntl
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 # ── Lazy-initialization sentinels ──────────────────────────────────────────
@@ -410,8 +410,9 @@ def get_internal_api_url(path):
 
 
 def get_internal_api_headers():
-    """Provide headers that satisfy localhost-only internal endpoint checks."""
-    return {"X-Forwarded-For": "127.0.0.1"}
+    """Headers that authenticate this process to the web app's internal endpoints."""
+    from cwa_internal_auth import internal_headers
+    return internal_headers()
 
 
 def get_ingest_batch_dirty_file() -> str:
@@ -1139,7 +1140,9 @@ class NewBookProcessor:
                             print("[ingest-processor] INFO: Skipping timestamp adjust (title_sort SQL function unavailable).", flush=True)
                         else:
                             cur = con.cursor()
-                            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S+00:00")
+                            # UTC, like calibre's own timestamps: naive local time labelled
+                            # +00:00 put new books hours off in non-UTC containers (#1563)
+                            now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S+00:00")
                             cur.execute('UPDATE books SET timestamp = ? WHERE id = ?', (now, self.last_added_book_id))
                             print(f"[ingest-processor] INFO: Set timestamp to {now} for newly imported book id={self.last_added_book_id}.", flush=True)
                 except Exception as e:

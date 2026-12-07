@@ -200,6 +200,10 @@ def _read_text(path: str, default: str = "") -> str:
 # Avoid any network or slow I/O during module import.
 INSTALLED_VERSION = os.environ.get("CWA_INSTALLED_VERSION") or _read_text("/app/CWA_RELEASE", "v0.0.0")
 STABLE_VERSION = os.environ.get("CWA_STABLE_VERSION") or _read_text("/app/CWA_STABLE_RELEASE", "v0.0.0")
+# Keep the integrated CWA release separate from the custom image's immutable build identifier.
+UPSTREAM_VERSION = os.environ.get("CWA_UPSTREAM_VERSION") or _read_text(
+    os.path.join(BASE_DIR, "CWA_UPSTREAM_VERSION"), ""
+)
 
 USER_AGENT = f"Calibre-Web-Automated/{INSTALLED_VERSION}"
 

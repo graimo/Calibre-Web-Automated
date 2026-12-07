@@ -19,6 +19,7 @@ from .ub import User
 # CWA specific imports
 from datetime import datetime
 import os.path
+import re
 
 import sys
 sys.path.insert(1, '/app/calibre-web-automated/scripts/')
@@ -165,16 +166,17 @@ def cwa_update_available() -> tuple[bool, str, str]:
         current_version = constants.INSTALLED_VERSION
         tag_name = constants.STABLE_VERSION
 
-        def _normalize_version(value: str) -> str:
-            return (value or "").lstrip("vV")
+        def _release(value):
+            match = re.fullmatch(r"[vV]?(\d+)\.(\d+)\.(\d+)", value or "")
+            return tuple(map(int, match.groups())) if match else None
 
-        current_normalized = _normalize_version(current_version)
-        tag_normalized = _normalize_version(tag_name)
-
-        if current_normalized in ("", "0.0.0") or tag_normalized in ("", "0.0.0"):
+        # CUSTOM-<sha> identifies our image, not the CWA version it includes.
+        current_release = _release(constants.UPSTREAM_VERSION or current_version)
+        latest_release = _release(tag_name)
+        if not current_release or not latest_release or (0, 0, 0) in (current_release, latest_release):
             return False, "0.0.0", "0.0.0"
 
-        return (tag_normalized != current_normalized), current_version, tag_name
+        return latest_release > current_release, current_version, tag_name
     except Exception as e:
         print(f"[cwa-update-notification-service] Error checking for CWA updates: {e}", flush=True)
         return False, "0.0.0", "0.0.0"
