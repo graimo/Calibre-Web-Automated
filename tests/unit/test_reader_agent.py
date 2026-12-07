@@ -356,3 +356,27 @@ def test_parallel_preparation_and_submission_requires_reading_verification(libra
     result = turn(client, "e", {"question": "Consigliami libri fiction"})
     assert result["state"] == "ready" and "Disponibile!" not in result["answer"]
     assert queries == ["North A. Writer"]
+
+
+def test_native_recommendation_preserves_alternate_edition_picker(library, monkeypatch):
+    client, _, _ = library
+    monkeypatch.setattr(reader_catalogs, "search", lambda *a, **kw: (
+        [dict(kind="bibliography", title="North", author="A. Writer")], "found"))
+    monkeypatch.setattr(reader_tools.ReaderTools, "external", lambda self, *a, **kw: [
+        dict(kind="external", title="North", author="A. Writer", format=fmt, language="English",
+             import_token="edition-" + fmt) for fmt in ("EPUB", "MOBI", "AZW3", "PDF")])
+
+    def script(request, number):
+        if number == 1:
+            return call("load_skill", {"name": "discovery"}, number)
+        if number == 2:
+            return call("search_books", {"query": "fiction"}, number)
+        if number == 3:
+            return call("prepare_recommendations", {"references": [1]}, number)
+        return call("submit_answer", {"text": "North [2].", "recommendations": [1]}, number)
+
+    configure(monkeypatch, script)
+    result = turn(client, "f", {"question": "Consigliami libri fiction"})
+    assert result["state"] == "ready", result
+    assert {c["format"] for c in result["catalog_results"]} == {"EPUB", "MOBI", "AZW3", "PDF"}
+    assert set(result["catalog_groups"][0]["numbers"]) == {2, 3, 4, 5}

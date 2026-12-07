@@ -216,6 +216,7 @@ class Runtime:
         self.output_tokens, self.meters = 0, {}
         self.cards, self.lookups, self.anchors, self.loaded, self.checked = [], [], {}, set(), {}
         self.final, self.current_editions = None, set()
+        self.extra_editions = []
         self.editions = {tuple(e) for turn in history for e in turn.get("editions", [])}
         scopes = {t["catalog_scope"] for t in history if t.get("catalog_scope")}
         if (len(self.editions) > 96 or not tools.can_revisit(self.editions)
@@ -415,7 +416,8 @@ class Runtime:
             # Do not reuse historical tiles; verify each work for this turn and these edition preferences.
             checked = reader_recommendations.resolve(
                 self.tools, [book], self.cards, check_library="library" in self.sources, trace_ref=self.trace["ref"],
-                extra_editions=[], new_only=args.get("exclude_owned", False), filters=filters, reuse_external=False)
+                extra_editions=self.extra_editions, new_only=args.get("exclude_owned", False), filters=filters,
+                reuse_external=False)
             item = dict(reference=ref, eligible=bool(checked), prepared_step=self.calls,
                         **(checked[0] if checked else dict(**book, outcome="Already owned; choose another work.",
                                                                        numbers=[])))
@@ -448,6 +450,11 @@ class Runtime:
         if len(self.tools.query_catalog_scopes) > 1:
             raise reader_errors.ReaderError("access")
         self.editions.update((c["book_id"], c["uuid"], c["kind"] == "passage") for c in self.cards if c.get("book_id"))
+        # Preserve the existing edition picker, including alternatives beyond the two cited editions.
+        for extra in self.extra_editions:
+            if len(self.cards) >= 96 and extra not in self.cards:
+                break
+            self.current_editions.update(self.add([extra]))
         catalog = [dict(number=i, **self.cards[i - 1]) for i in sorted(self.current_editions)]
         self.final = dict(state="ready", answer=args["text"].strip(), sources=[
             dict(number=i, **self.cards[i - 1]) for i in cited], editions=sorted(self.editions),
