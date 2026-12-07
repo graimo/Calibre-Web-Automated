@@ -3,12 +3,13 @@
 """Exercise the real Strands/Converse loop with scripted Bedrock responses, never live credentials."""
 from copy import deepcopy
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
 from strands.models import BedrockModel
 
-from cps import reader_agent, reader_catalogs, reader_tools, notebook_semantic
+from cps import constants, ub, reader_agent, reader_catalogs, reader_tools, notebook_semantic
 from .test_reading_assistant import library, turn  # noqa: F401
 from .test_reading_notebook import app_data  # noqa: F401
 
@@ -358,12 +359,18 @@ def test_lookup_budget_reserves_verification_and_final_answer(library, monkeypat
 
 
 @pytest.mark.parametrize("maximum", [20, 0])
-def test_model_and_tool_limits_can_be_raised_or_disabled(library, monkeypatch, maximum):
+@pytest.mark.parametrize("source", ["environment", "ui"])
+def test_model_and_tool_limits_can_be_raised_or_disabled(library, monkeypatch, maximum, source):
     client, _, _ = library
     monkeypatch.setenv("CWA_AGENT_MAX_MODEL_CALLS", str(maximum))
     monkeypatch.setenv("CWA_AGENT_MAX_TOOL_CALLS", str(maximum))
     monkeypatch.setenv("CWA_AGENT_RESERVE_MODEL_CALLS", "0")
     monkeypatch.setenv("CWA_AGENT_RESERVE_TOOL_CALLS", "0")
+    if source == "ui":
+        notebook_semantic.save_agent_limits(dict(max_model_calls=maximum, max_tool_calls=maximum,
+                                                reserve_model_calls=0, reserve_tool_calls=0))
+        monkeypatch.setenv("CWA_AGENT_MAX_MODEL_CALLS", "2")
+        monkeypatch.setenv("CWA_AGENT_MAX_TOOL_CALLS", "2")
 
     def script(request, number):
         if number > 1:
@@ -401,6 +408,40 @@ def test_tool_diagnostics_distinguish_repeated_and_rejected_lookups():
                                    ({"status": "private text"}, "success", "other")]:
         assert runtime.record_tool("search_books", status, data) == expected
     assert "private text" not in json.dumps(runtime.tool_outcomes)
+
+
+def test_admin_edits_persistent_call_limits_without_inference(app_data, monkeypatch):
+    client, state = app_data
+    state.get(ub.User, 1).role = constants.ROLE_ADMIN
+    state.commit()
+    monkeypatch.setenv("CWA_AGENT_RUNTIME", "strands")
+    monkeypatch.delenv("CWA_INFERENCE_TOKEN_FILE", raising=False)
+    monkeypatch.setenv("CWA_AGENT_MAX_MODEL_CALLS", "99")
+    monkeypatch.setattr(notebook_semantic, "bedrock_configured", lambda: False)
+    notebook_semantic.save_chat_model("saved-model", 1234)
+    path, admin = "/reading-assistant/settings", {"X-Test-User": "1"}
+    page = client.get(path, headers=admin).text
+    csrf_key = re.search(r'name="csrf_token" value="([^"]+)"', page)[1]
+    assert 'name="max_model_calls"' in page
+    form = dict(action="save_agent_limits", csrf_token=csrf_key, max_model_calls="40",
+                max_tool_calls="80", reserve_model_calls="0", reserve_tool_calls="0")
+    assert client.post(path, headers={"X-Test-User": "2"}, data=form).status_code == 403
+    assert client.post(path, headers=admin, data={**form, "csrf_token": ""}).status_code == 400
+    for invalid in ("-1", "1.5", "", "2147483648"):
+        reply = client.post(path, headers=admin, data={**form, "max_model_calls": invalid})
+        assert reply.status_code == 400 and "Enter a whole number" in reply.text
+        assert reader_agent.call_limits()["max_model_calls"] == 99
+    assert client.post(path, headers=admin, data=form).status_code == 303
+    assert reader_agent.call_limits() == dict(max_model_calls=40, max_tool_calls=80,
+                                             reserve_model_calls=0, reserve_tool_calls=0)
+    page = client.get(path, headers=admin).text
+    assert 'value="40"' in page and 'value="80"' in page
+    assert notebook_semantic.chat_settings() == ("saved-model", 1234)
+    notebook_semantic.save_chat_model("replacement-model", 5678)
+    assert reader_agent.call_limits()["max_model_calls"] == 40
+    assert client.post(path, headers=admin, data=dict(action="reset_agent_limits", csrf_token=csrf_key)).status_code == 303
+    assert reader_agent.call_limits()["max_model_calls"] == 99
+    assert notebook_semantic.chat_settings() == ("replacement-model", 5678)
 
 
 def test_provider_errors_are_sanitized_through_sdk_wrappers(library, monkeypatch, caplog):

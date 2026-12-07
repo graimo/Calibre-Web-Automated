@@ -913,6 +913,10 @@ class ReadingAssistantSettings(Base):
     id = Column(Integer, primary_key=True)
     chat_model = Column(String(2048), nullable=False)
     max_output_tokens = Column(Integer)
+    agent_max_model_calls = Column(Integer)
+    agent_max_tool_calls = Column(Integer)
+    agent_reserve_model_calls = Column(Integer)
+    agent_reserve_tool_calls = Column(Integer)
 
 
 class ReaderEpubIndexSettings(Base):
@@ -1564,8 +1568,11 @@ def migrate_reading_assistant_settings(engine):
     with engine.begin() as connection:
         connection.exec_driver_sql("BEGIN IMMEDIATE")
         columns = connection.exec_driver_sql("PRAGMA table_info(reading_assistant_settings)").all()
-        if not any(column[1] == "max_output_tokens" for column in columns):
-            connection.exec_driver_sql("ALTER TABLE reading_assistant_settings ADD COLUMN max_output_tokens INTEGER")
+        existing = {column[1] for column in columns}
+        for name in ("max_output_tokens", "agent_max_model_calls", "agent_max_tool_calls",
+                     "agent_reserve_model_calls", "agent_reserve_tool_calls"):
+            if name not in existing:
+                connection.exec_driver_sql("ALTER TABLE reading_assistant_settings ADD COLUMN " + name + " INTEGER")
 
 
 def migrate_shelf_table(engine, _session):

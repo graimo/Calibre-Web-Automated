@@ -49,6 +49,28 @@ def chat_settings():
         return (settings.chat_model, settings.max_output_tokens) if settings else ("", None)
 
 
+AGENT_LIMITS = {
+    "max_model_calls": ("CWA_AGENT_MAX_MODEL_CALLS", 14),
+    "max_tool_calls": ("CWA_AGENT_MAX_TOOL_CALLS", 30),
+    "reserve_model_calls": ("CWA_AGENT_RESERVE_MODEL_CALLS", 4),
+    "reserve_tool_calls": ("CWA_AGENT_RESERVE_TOOL_CALLS", 6),
+}
+
+
+def saved_agent_limits():
+    with Session(ub.session.get_bind()) as db:
+        settings = db.get(ub.ReadingAssistantSettings, 1)
+        return {name: getattr(settings, "agent_" + name) for name in AGENT_LIMITS} if settings else {}
+
+
+def save_agent_limits(values):
+    table = ub.ReadingAssistantSettings.__table__
+    updates = {"agent_" + name: values.get(name) for name in AGENT_LIMITS}
+    with Session(ub.session.get_bind()) as db, db.begin():
+        db.execute(insert(table).values(id=1, chat_model="", **updates)
+                   .on_conflict_do_update(index_elements=["id"], set_=updates))
+
+
 def selected_chat_model():
     return chat_settings()[0]
 

@@ -106,6 +106,12 @@ def _limit(name, default):
     return value
 
 
+def call_limits():
+    saved = notebook_semantic.saved_agent_limits()
+    return {name: saved[name] if saved.get(name) is not None else _limit(env, default)
+            for name, (env, default) in notebook_semantic.AGENT_LIMITS.items()}
+
+
 def enabled():
     runtime = os.getenv("CWA_AGENT_RUNTIME", "strands").strip().lower()
     if runtime not in ("strands", "legacy"):
@@ -229,10 +235,9 @@ class Runtime:
         if "external" in self.sources:
             self.allowed.update(("prepare_recommendations", "catalog_details"))
         self.allowed.update(("load_skill", "submit_answer"))
-        self.max_model_calls = _limit("CWA_AGENT_MAX_MODEL_CALLS", 14)
-        self.max_tool_calls = _limit("CWA_AGENT_MAX_TOOL_CALLS", 30)
-        self.reserve_model_calls = _limit("CWA_AGENT_RESERVE_MODEL_CALLS", 4)
-        self.reserve_tool_calls = _limit("CWA_AGENT_RESERVE_TOOL_CALLS", 6)
+        limits = call_limits()
+        self.max_model_calls, self.max_tool_calls = limits["max_model_calls"], limits["max_tool_calls"]
+        self.reserve_model_calls, self.reserve_tool_calls = limits["reserve_model_calls"], limits["reserve_tool_calls"]
         self.planner_calls, self.tool_outcomes = 0, {}
         self.started, self.calls, self.tool_calls = monotonic(), 0, 0
         self.output_tokens, self.meters = 0, {}

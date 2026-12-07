@@ -403,6 +403,21 @@ def assistant_settings():
     if not current_user.role_admin():
         abort(403)
     from . import reader_agent, reader_bedrock, reader_epub_index, reader_errors, zlibrary_catalog
+    agent_limits = reader_agent.call_limits()
+    budget_error = None
+    if request.method == "POST" and request.form.get("action") in ("save_agent_limits", "reset_agent_limits"):
+        if request.form["action"] == "reset_agent_limits":
+            notebook_semantic.save_agent_limits({})
+        else:
+            agent_limits = {name: request.form.get(name, "").strip() for name in notebook_semantic.AGENT_LIMITS}
+            if any(not re.fullmatch(r"[0-9]{1,10}", value) or int(value) > 2147483647
+                   for value in agent_limits.values()):
+                budget_error = _("Enter a whole number of zero or greater in every call-limit field. Zero disables that limit or reserve.")
+            else:
+                notebook_semantic.save_agent_limits({name: int(value) for name, value in agent_limits.items()})
+        if budget_error is None:
+            flash(_("Agent call limits saved. They apply to the next question."), "success")
+            return redirect(url_for(".assistant_settings"), code=303)
     if request.method == "POST" and request.form.get("action") == "save_epub_index":
         mib = request.form.get("cache_mib", type=int)
         if mib is None or not 0 <= mib <= reader_epub_index.MAX_MIB:
@@ -414,17 +429,17 @@ def assistant_settings():
     saved, token_limit = notebook_semantic.chat_settings()
     service = None
     tested = None
-    error = None
-    status = 200
+    error = budget_error
+    status = 400 if budget_error else 200
     choice = saved
     if not notebook_semantic.bedrock_configured():
-        error = _("Set AWS_BEARER_TOKEN_BEDROCK (your Bedrock API key) and CWA_AWS_REGION in the CWA container environment.")
+        error = error or _("Set AWS_BEARER_TOKEN_BEDROCK (your Bedrock API key) and CWA_AWS_REGION in the CWA container environment.")
     else:
         try:
             service = notebook_semantic.gateway_request("/models", {}, 4)
         except (OSError, ValueError, RequestException):
-            error = _("Could not load the model catalog. Check the inference connection and credentials in the CWA container.")
-    if service and request.method == "POST":
+            error = error or _("Could not load the model catalog. Check the inference connection and credentials in the CWA container.")
+    if service and request.method == "POST" and request.form.get("action") != "save_agent_limits":
         choice = request.form.get("model")
         action = request.form.get("action")
         valid_choices = service["models"] + ([""] if service["default"] else [])
@@ -465,6 +480,7 @@ def assistant_settings():
                                  page="cwa-settings", service=service, saved=saved, choice=choice,
                                  token_limit=token_limit, max_token_limit=reader_bedrock.MAX_OUTPUT_TOKENS,
                                  agent_runtime="Strands" if reader_agent.enabled() else "Legacy",
+                                 agent_limits=agent_limits,
                                  error=error, tested=tested, catalog_configured=zlibrary_catalog.enabled(), index_enabled=index_enabled, cache_mib=cache_mib,
                                  max_cache_mib=reader_epub_index.MAX_MIB, index_status=reader_epub_index.status()), status
 

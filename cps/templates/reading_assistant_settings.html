@@ -44,6 +44,39 @@
   {% if tested %}<p class="alert alert-success" role="status">{{ _('Bedrock responded using %(model)s.', model=tested) }}</p>{% endif %}
 {% endif %}
 <p class="help-block">{{ _('If a question fails, search the CWA container log for the reference shown in the chat. The matching lines identify the tool, the step and the error.') }}</p>
+<section class="agent-call-limits" aria-labelledby="agent-call-limits-title">
+<h2 id="agent-call-limits-title">{{ _('Agent call limits') }}</h2>
+<p>{{ _('These limits apply to each question in the Strands runtime, for all readers. Changes take effect on the next question without restarting CWA.') }}</p>
+{% if agent_runtime == 'Legacy' %}<p class="help-block">{{ _('The Legacy runtime is active. These settings take effect when Strands is enabled.') }}</p>{% endif %}
+<form method="post">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <div class="form-group">
+    <label for="max-model-calls">{{ _('Maximum model calls per question') }}</label>
+    <input id="max-model-calls" class="form-control" type="number" name="max_model_calls" min="0" max="2147483647" step="1" required value="{{ agent_limits.max_model_calls }}" aria-describedby="max-model-calls-help">
+    <p id="max-model-calls-help" class="help-block">{{ _('Includes planning searches and composing the answer. Use 0 for no model-call limit.') }}</p>
+  </div>
+  <div class="form-group">
+    <label for="max-tool-calls">{{ _('Maximum tool calls per question') }}</label>
+    <input id="max-tool-calls" class="form-control" type="number" name="max_tool_calls" min="0" max="2147483647" step="1" required value="{{ agent_limits.max_tool_calls }}" aria-describedby="max-tool-calls-help">
+    <p id="max-tool-calls-help" class="help-block">{{ _('Includes catalog searches, book details, procedure loading, edition checks and final submission. Use 0 for no tool-call limit.') }}</p>
+  </div>
+  <details>
+    <summary>{{ _('Reserve calls for the final answer') }}</summary>
+    <p class="help-block">{{ _('At this many remaining calls, exploration stops so the agent can verify candidates and answer. Use 0 to disable a reserve. Reserves are ignored when the corresponding call limit is disabled.') }}</p>
+    <div class="form-group">
+      <label for="reserve-model-calls">{{ _('Model calls reserved for finishing') }}</label>
+      <input id="reserve-model-calls" class="form-control" type="number" name="reserve_model_calls" min="0" max="2147483647" step="1" required value="{{ agent_limits.reserve_model_calls }}">
+    </div>
+    <div class="form-group">
+      <label for="reserve-tool-calls">{{ _('Tool calls reserved for finishing') }}</label>
+      <input id="reserve-tool-calls" class="form-control" type="number" name="reserve_tool_calls" min="0" max="2147483647" step="1" required value="{{ agent_limits.reserve_tool_calls }}">
+    </div>
+  </details>
+  <p class="help-block">{{ _('Time, output-token and context limits still apply. Saving here overrides the container call settings. Restore defaults to use the container values, or the built-in defaults when none are configured.') }}</p>
+  <button type="submit" class="btn btn-primary" name="action" value="save_agent_limits">{{ _('Save call limits') }}</button>
+  <button type="submit" class="btn btn-default" name="action" value="reset_agent_limits" formnovalidate>{{ _('Restore defaults') }}</button>
+</form>
+</section>
 <h2>Z-Library</h2>
 <p>{% if catalog_configured %}{{ _('The assistant can search editions using the Z-Library connection saved in CWA.') }}{% else %}{{ _('Connect Z-Library to let the assistant search for editions.') }}{% endif %}
   <a href="{{ url_for('zlibrary_catalog.settings') }}">{{ _('Z-Library settings') }}</a></p>

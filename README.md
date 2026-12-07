@@ -542,7 +542,7 @@ The default agent runtime is **Strands**, inside the same CWA container. It pres
 
 Reading procedures are versioned in `cps/reader_skills/`: discovery, book discussion, personal annotations and statistics. The agent loads the relevant procedure rather than relying on a single long prompt. Each request has bounded model/tool calls, elapsed time, output tokens and retained context. Native conversation state stays in the existing reader-scoped CWA database and never appears in browser, Kindle or connector responses. It is discarded if book access, catalog scope, selected sources, model or procedure version no longer match. No external memory service is needed.
 
-Configure native agent call limits with container environment variables (recreate the container after changes):
+Configure native agent call limits in **Reading assistant settings → Agent call limits**. Save applies to the next question without restarting the container. Use `0` to disable an individual limit or reserve. **Restore defaults** removes the saved UI overrides and uses the container settings below, or built-in defaults. The model choice and output-token limit are saved independently. Container environment variables remain optional deployment defaults:
 
 | Variable | Default | Meaning |
 | --- | ---: | --- |

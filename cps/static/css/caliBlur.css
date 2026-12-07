@@ -8806,3 +8806,7 @@ button.close {
     from { transform: rotate(0deg); }
     to { transform: rotate(360deg); }
 }
+/* Keep call-limit explanations readable on the settings page. */
+.agent-call-limits .help-block {
+    color: inherit;
+}
