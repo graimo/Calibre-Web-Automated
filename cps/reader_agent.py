@@ -95,6 +95,17 @@ SPECS = {
 }
 
 
+def _limit(name, default):
+    raw = os.getenv(name, str(default)).strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError("%s must be a non-negative integer" % name) from None
+    if value < 0:
+        raise ValueError("%s must be a non-negative integer" % name)
+    return value
+
+
 def enabled():
     runtime = os.getenv("CWA_AGENT_RUNTIME", "strands").strip().lower()
     if runtime not in ("strands", "legacy"):
@@ -194,10 +205,12 @@ class CWATool(AgentTool):
         except Exception as error:
             reader_errors.record(self.runtime.trace["ref"], error, "tool", tool=self.name)
             data, status = {"error": "This CWA lookup is unavailable. Try another permitted lookup."}, "error"
+        outcome = status
         if isinstance(self.runtime, Runtime):
+            outcome = self.runtime.record_tool(self.name, status, data)
             data["agent_budget"] = self.runtime.budget()
-        log.info("Reading agent ref=%s step=%d tool=%s status=%s elapsed_ms=%d",
-                 self.runtime.trace["ref"], self.runtime.trace.get("step", 0), self.name, status,
+        log.info("Reading agent ref=%s step=%d tool=%s status=%s outcome=%s elapsed_ms=%d",
+                 self.runtime.trace["ref"], self.runtime.trace.get("step", 0), self.name, status, outcome,
                  (monotonic() - started) * 1000)
         yield ToolResultEvent(dict(toolUseId=tool_use["toolUseId"], status=status, content=[{"json": data}]))
 
@@ -216,6 +229,11 @@ class Runtime:
         if "external" in self.sources:
             self.allowed.update(("prepare_recommendations", "catalog_details"))
         self.allowed.update(("load_skill", "submit_answer"))
+        self.max_model_calls = _limit("CWA_AGENT_MAX_MODEL_CALLS", 14)
+        self.max_tool_calls = _limit("CWA_AGENT_MAX_TOOL_CALLS", 30)
+        self.reserve_model_calls = _limit("CWA_AGENT_RESERVE_MODEL_CALLS", 4)
+        self.reserve_tool_calls = _limit("CWA_AGENT_RESERVE_TOOL_CALLS", 6)
+        self.planner_calls, self.tool_outcomes = 0, {}
         self.started, self.calls, self.tool_calls = monotonic(), 0, 0
         self.output_tokens, self.meters = 0, {}
         self.cards, self.lookups, self.anchors, self.loaded, self.checked = [], [], {}, set(), {}
@@ -236,17 +254,37 @@ class Runtime:
 
     def budget(self):
         # Reserve model/tool exchanges for edition verification, revision and final submission.
-        closing = self.calls >= 10 or self.tool_calls >= 24
-        return dict(finish_required=closing, model_calls_remaining=max(0, 14 - self.calls),
-                    tool_calls_remaining=max(0, 30 - self.tool_calls),
+        def reserved(used, maximum, reserve):
+            return bool(maximum and reserve and used >= max(1, maximum - reserve))
+        closing = (reserved(self.calls, self.max_model_calls, self.reserve_model_calls)
+                   or reserved(self.tool_calls, self.max_tool_calls, self.reserve_tool_calls))
+        return dict(finish_required=closing,
+                    model_calls_remaining=max(0, self.max_model_calls - self.calls) if self.max_model_calls else None,
+                    tool_calls_remaining=max(0, self.max_tool_calls - self.tool_calls) if self.max_tool_calls else None,
                     instruction="Stop exploration; prepare selected retrieved works, then submit_answer. "
                                 "Explain missing evidence in a partial answer." if closing else
                                 "Explore selectively and leave time to prepare recommendations and submit_answer.")
 
+    def record_tool(self, name, status, data):
+        outcome = ("finish_required" if data.get("finish_required") else
+                   "repeated" if data.get("repeated") else
+                   "load_skill_first" if data.get("load_skill_first") else
+                   "revision_required" if data.get("revision_required") else
+                   "error" if status == "error" or data.get("error") or data.get("problem") else
+                   str(data.get("status", "success")))
+        # Only fixed service status values; never include queries, arguments or returned content.
+        if outcome not in ("finish_required", "repeated", "load_skill_first", "revision_required",
+                           "error", "success", "found", "no_match", "disabled", "unavailable"):
+            outcome = "other"
+        key = name + ":" + outcome
+        self.tool_outcomes[key] = self.tool_outcomes.get(key, 0) + 1
+        return outcome
+
     def guard(self):
         if monotonic() - self.started > 300:
             raise reader_errors.ReaderError("timeout")
-        if self.calls > 14 or self.tool_calls >= 30:
+        if ((self.max_model_calls and self.calls > self.max_model_calls)
+                or (self.max_tool_calls and self.tool_calls >= self.max_tool_calls)):
             raise reader_errors.ReaderError("lookup_limit")
         if not self.renew():
             raise reader_errors.ReaderError("cancelled")
@@ -259,10 +297,15 @@ class Runtime:
         self.measure(event.agent)
         if self.output_tokens >= 32768:
             raise reader_errors.ReaderError("output_limit")
-        if self.calls >= 14:
+        if self.max_model_calls and self.calls >= self.max_model_calls:
             raise reader_errors.ReaderError("lookup_limit")
         self.guard()
         self.calls += 1
+        phase = "main" if event.agent is getattr(self, "agent", None) else "public_query"
+        if phase == "public_query":
+            self.planner_calls += 1
+        log.info("Reading agent ref=%s stage=model step=%d phase=%s max_model_calls=%d max_tool_calls=%d",
+                 self.trace["ref"], self.calls, phase, self.max_model_calls, self.max_tool_calls)
         self.trace.update(stage="model", step=self.calls, tool="-")
         self.tools.session.rollback()
         if self.tools.catalogue.session is not None:
@@ -500,8 +543,10 @@ class Runtime:
         finally:
             if hasattr(self, "agent"):
                 self.measure(self.agent)
-            log.info("Reading agent ref=%s runtime=strands model_calls=%d tool_calls=%d output_tokens=%d elapsed_ms=%d",
-                     self.trace["ref"], self.calls, self.tool_calls, self.output_tokens, (monotonic() - self.started) * 1000)
+            log.info("Reading agent ref=%s runtime=strands model_calls=%d tool_calls=%d output_tokens=%d elapsed_ms=%d public_query_calls=%d tool_outcomes=%s",
+                     self.trace["ref"], self.calls, self.tool_calls, self.output_tokens,
+                     (monotonic() - self.started) * 1000, self.planner_calls,
+                     json.dumps(self.tool_outcomes, sort_keys=True))
             provider.client.close()
 
     def _run(self, provider, include_transcript):

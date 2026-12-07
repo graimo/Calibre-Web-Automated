@@ -357,6 +357,52 @@ def test_lookup_budget_reserves_verification_and_final_answer(library, monkeypat
     assert result["catalog_results"][0]["title"] == "North"
 
 
+@pytest.mark.parametrize("maximum", [20, 0])
+def test_model_and_tool_limits_can_be_raised_or_disabled(library, monkeypatch, maximum):
+    client, _, _ = library
+    monkeypatch.setenv("CWA_AGENT_MAX_MODEL_CALLS", str(maximum))
+    monkeypatch.setenv("CWA_AGENT_MAX_TOOL_CALLS", str(maximum))
+    monkeypatch.setenv("CWA_AGENT_RESERVE_MODEL_CALLS", "0")
+    monkeypatch.setenv("CWA_AGENT_RESERVE_TOOL_CALLS", "0")
+
+    def script(request, number):
+        if number > 1:
+            budget = last_result(request)["content"][0]["json"]["agent_budget"]
+            assert budget["finish_required"] is False
+            assert budget["model_calls_remaining"] == (maximum - number + 1 if maximum else None)
+        if number < 18:
+            return call("load_skill", {"name": "discussion"}, number)
+        return call("submit_answer", {"text": "Quale periodo storico ti interessa?", "recommendations": []}, number)
+
+    requests = configure(monkeypatch, script)
+    result = turn(client, "f", {"question": "Ciao", "sources": ["library"]})
+    assert result["state"] == "ready", result
+    assert len(requests) == 18
+
+
+@pytest.mark.parametrize("setting", ["CWA_AGENT_MAX_MODEL_CALLS", "CWA_AGENT_MAX_TOOL_CALLS"])
+def test_configured_call_limits_are_enforced(library, monkeypatch, setting):
+    client, _, _ = library
+    monkeypatch.setenv(setting, "3")
+    monkeypatch.setenv("CWA_AGENT_RESERVE_MODEL_CALLS", "0")
+    monkeypatch.setenv("CWA_AGENT_RESERVE_TOOL_CALLS", "0")
+    requests = configure(monkeypatch, lambda request, number: call("load_skill", {"name": "discussion"}, number))
+    result = turn(client, "a", {"question": "Ciao", "sources": ["library"]})
+    assert result["state"] == "failed" and result["error_code"] == "lookup_limit"
+    assert len(requests) <= 4
+
+
+def test_tool_diagnostics_distinguish_repeated_and_rejected_lookups():
+    runtime = object.__new__(reader_agent.Runtime)
+    runtime.tool_outcomes = {}
+    for data, status, expected in [({"repeated": True}, "success", "repeated"),
+                                   ({"error": "private text"}, "error", "error"),
+                                   ({"load_skill_first": ["notes"]}, "success", "load_skill_first"),
+                                   ({"status": "private text"}, "success", "other")]:
+        assert runtime.record_tool("search_books", status, data) == expected
+    assert "private text" not in json.dumps(runtime.tool_outcomes)
+
+
 def test_provider_errors_are_sanitized_through_sdk_wrappers(library, monkeypatch, caplog):
     from botocore.exceptions import ClientError
     client, _, _ = library
