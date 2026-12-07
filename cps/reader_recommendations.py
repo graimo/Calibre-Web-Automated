@@ -138,7 +138,8 @@ def group_editions(user, catalog, works):
             for title, choices in groups.values()]
 
 
-def resolve(tools, books, cards, check_library, trace_ref, extra_editions, new_only=False, filters=None):
+def resolve(tools, books, cards, check_library, trace_ref, extra_editions, new_only=False, filters=None,
+            reuse_external=True):
     """Check Z-Library for each suggestion, retaining any local copy and verified editions."""
     results = []
     filters = filters or {}
@@ -150,7 +151,7 @@ def resolve(tools, books, cards, check_library, trace_ref, extra_editions, new_o
             continue
         hits = [c for c in hits if allowed_local_edition(c, filters)]
         owned = hits[:1]
-        external = [c for c in cards if c['kind'] == 'external' and matches(book, c) and not filters]
+        external = [c for c in cards if reuse_external and c['kind'] == 'external' and matches(book, c) and not filters]
         problem = service_problem
         if not external and not problem:
             try:

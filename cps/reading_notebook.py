@@ -402,7 +402,7 @@ def export():
 def assistant_settings():
     if not current_user.role_admin():
         abort(403)
-    from . import reader_bedrock, reader_epub_index, reader_errors, zlibrary_catalog
+    from . import reader_agent, reader_bedrock, reader_epub_index, reader_errors, zlibrary_catalog
     if request.method == "POST" and request.form.get("action") == "save_epub_index":
         mib = request.form.get("cache_mib", type=int)
         if mib is None or not 0 <= mib <= reader_epub_index.MAX_MIB:
@@ -464,6 +464,7 @@ def assistant_settings():
     return render_title_template("reading_assistant_settings.html", title=_("Reading assistant settings"),
                                  page="cwa-settings", service=service, saved=saved, choice=choice,
                                  token_limit=token_limit, max_token_limit=reader_bedrock.MAX_OUTPUT_TOKENS,
+                                 agent_runtime="Strands" if reader_agent.enabled() else "Legacy",
                                  error=error, tested=tested, catalog_configured=zlibrary_catalog.enabled(), index_enabled=index_enabled, cache_mib=cache_mib,
                                  max_cache_mib=reader_epub_index.MAX_MIB, index_status=reader_epub_index.status()), status
 

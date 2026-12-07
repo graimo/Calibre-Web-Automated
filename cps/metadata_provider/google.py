@@ -65,7 +65,8 @@ class Google(Metadata):
         return query
 
     def search(
-        self, query: str, generic_cover: str = "", locale: str = "en"
+        self, query: str, generic_cover: str = "", locale: str = "en", *,
+        page: int = 1, limit: Optional[int] = None, field: str = "any", language: str = "", order: str = "relevance"
     ) -> Optional[List[MetaRecord]]:
         if not self.active:
             return []
@@ -73,10 +74,18 @@ class Google(Metadata):
         if not query:
             return []
 
-        params = {
-            "q": self._build_query(query),
-            "maxResults": self.MAX_RESULTS,
-        }
+        term = self._build_query(query)
+        qualifier = {"title": "intitle", "author": "inauthor", "subject": "subject", "isbn": "isbn"}.get(field)
+        if qualifier:
+            term = qualifier + ":" + query
+        size = min(limit or self.MAX_RESULTS, 40)
+        params = {"q": term, "maxResults": size}
+        if page != 1:
+            params["startIndex"] = (page - 1) * size
+        if language:
+            params["langRestrict"] = language
+        if order != "relevance":
+            params["orderBy"] = order
         api_key = self._api_key()
         if api_key:
             params["key"] = api_key
@@ -89,7 +98,8 @@ class Google(Metadata):
             response = requests.get(self.SEARCH_URL, params=params, timeout=15)
             response.raise_for_status()
         except Exception as error:
-            log.warning("Google Books search failed: %s", error)
+            # Request URLs can contain the configured API key.
+            log.warning("Google Books search failed: %s", type(error).__name__)
             return []
 
         results = []

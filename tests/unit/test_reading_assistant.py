@@ -66,6 +66,7 @@ def test_token_limit_migrates_existing_model(tmp_path):
 
 @pytest.fixture
 def library(app_data, tmp_path, monkeypatch):
+    monkeypatch.setenv("CWA_AGENT_RUNTIME", "legacy")
     client, state = app_data
     engine = create_engine(
         "sqlite:///" + str(tmp_path / "metadata.db"),
@@ -891,6 +892,7 @@ def test_missing_bedrock_key_reports_setup_even_with_iam_keys(app_data, bedrock_
 
 @pytest.fixture
 def direct_bedrock(bedrock_env, monkeypatch):
+    monkeypatch.setenv("CWA_AGENT_RUNTIME", "legacy")
     from botocore.stub import Stubber
     from cps import reader_bedrock
 

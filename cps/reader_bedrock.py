@@ -341,6 +341,10 @@ def request(operation, payload, timeout):
     )):
         raise ValueError("Unconfigured Bedrock chat model")
     max_tokens = payload.get("max_output_tokens")
+    if operation == "/test":
+        from . import reader_agent
+        if reader_agent.enabled():
+            return reader_agent.test_connection(model, max_tokens)
     if operation in ("/test", "/reader/step", "/answer") and max_tokens is None:
         max_tokens = 320 if operation == "/answer" else 800
         if _is_ergo(model):

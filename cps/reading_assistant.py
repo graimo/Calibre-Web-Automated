@@ -301,6 +301,13 @@ def _evidence(card):
 
 
 def converse(tools, history, trace, renew, include_transcript=False):
+    from . import reader_agent
+    if reader_agent.enabled():
+        return reader_agent.converse(tools, history, trace, renew, include_transcript)
+    return _legacy_converse(tools, history, trace, renew, include_transcript)
+
+
+def _legacy_converse(tools, history, trace, renew, include_transcript=False):
     p = tools.payload
     sources = _allowed_sources(p)
     permitted = set().union(*(SOURCE_TOOLS[source] for source in sources))
@@ -579,6 +586,7 @@ def _history(old, payload):
                 suggested_books=old.result.get("suggested_books", []),
                 editions=old.result.get("editions", []),
                 catalog_scope=old.result.get("catalog_scope"),
+                agent_state=old.result.get("_agent_state"),
             )
         )
     return history[-4:]
@@ -601,6 +609,7 @@ def response(user, channel, rid):
         if not valid_payload(payload):
             abort(400)
     state = lookup(user.id, channel, rid, payload)
+    state.pop("_agent_state", None)
     state.pop("suggested_books", None)
     state.pop("anchors", None)
     editions = state.pop("editions", [])

@@ -130,6 +130,11 @@ class Hardcover(Metadata):
         "search(query: $query, query_type: \"Book\", per_page: 50) { results } "
         "}"
     )
+    BROWSE_QUERY = (
+        "query BrowseBooks($query: String!, $page: Int!, $limit: Int!, $fields: String!, $sort: String!) { "
+        'search(query: $query, query_type: "Book", page: $page, per_page: $limit, '
+        "fields: $fields, sort: $sort) { results } }"
+    )
 
     EDITION_QUERY = (
         "query BookEditions($query: Int!) { "
@@ -148,7 +153,8 @@ class Hardcover(Metadata):
     )
 
     def search(
-        self, query: str, generic_cover: str = "", locale: str = "en", *, token: Optional[str] = None
+        self, query: str, generic_cover: str = "", locale: str = "en", *, token: Optional[str] = None,
+        page: int = 1, limit: Optional[int] = None, field: str = "any", language: str = "", order: str = "relevance"
     ) -> Optional[List[MetaRecord]]:
         val: List[MetaRecord] = []
         if not self.active:
@@ -165,12 +171,21 @@ class Hardcover(Metadata):
 
         try:
             edition_search = query.split(":")[0] == "hardcover-id"
+            variables = {"query": int(query.split(":")[1]) if edition_search else query}
+            graphql = Hardcover.EDITION_QUERY if edition_search else Hardcover.SEARCH_QUERY
+            if not edition_search and limit is not None:
+                graphql = Hardcover.BROWSE_QUERY
+                variables.update(page=page, limit=limit,
+                                 fields={"title": "title,alternative_titles", "author": "author_names",
+                                         "subject": "genres,moods,tags,description", "isbn": "isbns"}.get(
+                                             field, "title,isbns,series_names,author_names,alternative_titles"),
+                                 sort="release_date_i:desc" if order == "newest" else "_text_match:desc,users_count:desc")
             headers = {**Hardcover.HEADERS, "Authorization": "Bearer %s" % token.replace("Bearer ", "")}
             resp = requests.post(
                 Hardcover.BASE_URL,
                 json={
-                    "query": Hardcover.EDITION_QUERY if edition_search else Hardcover.SEARCH_QUERY,
-                    "variables": {"query": int(query.split(":")[1]) if edition_search else query},
+                    "query": graphql,
+                    "variables": variables,
                 },
                 headers=headers,
                 timeout=15,

@@ -12,6 +12,7 @@ import requests
 
 from cps import logger
 from cps.isoLanguages import get_language_name
+from cps.isoLanguages import get_lang3
 from cps.services.Metadata import MetaRecord, MetaSourceInfo, Metadata
 from cps.metadata_provider.google import as_isbn
 
@@ -29,7 +30,8 @@ class OpenLibrary(Metadata):
     FIELDS = "key,title,author_name,first_publish_year,isbn,cover_i,language,publisher,subject,ratings_average"
 
     def search(
-        self, query: str, generic_cover: str = "", locale: str = "en"
+        self, query: str, generic_cover: str = "", locale: str = "en", *,
+        page: int = 1, limit: Optional[int] = None, field: str = "any", language: str = "", order: str = "relevance"
     ) -> Optional[List[MetaRecord]]:
         if not self.active:
             return []
@@ -40,12 +42,24 @@ class OpenLibrary(Metadata):
         isbn = as_isbn(query)
         params = {
             "fields": self.FIELDS,
-            "limit": self.MAX_RESULTS,
+            "limit": min(limit or self.MAX_RESULTS, 40),
         }
         if isbn:
             params["q"] = "isbn:" + isbn
         else:
             params["q"] = query
+        if field in ("title", "author", "subject"):
+            params.pop("q", None)
+            params[field] = query
+        elif field == "isbn":
+            params["q"] = "isbn:" + query
+        if language:
+            code = get_lang3(language) or language
+            params["q"] = (params.get("q", "") + " language:" + code).strip()
+        if page != 1:
+            params["page"] = page
+        if order == "newest":
+            params["sort"] = "new"
 
         try:
             response = requests.get(

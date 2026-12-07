@@ -1,6 +1,7 @@
 {% extends "layout.html" %}
 {% block body %}
 <h1>{{ _('Reading assistant settings') }}</h1>
+<p>{{ _('Agent runtime') }}: <strong>{{ agent_runtime }}</strong></p>
 {% if error %}
   <p class="alert alert-warning" role="alert">{{ error }}</p>
 {% endif %}
