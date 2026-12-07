@@ -321,6 +321,42 @@ def test_agent_loop_budget_stops_repeated_tools(library, monkeypatch):
     assert len(requests) == 14
 
 
+def test_lookup_budget_reserves_verification_and_final_answer(library, monkeypatch):
+    client, _, _ = library
+    searches, editions = [], []
+
+    def search(*args, **kwargs):
+        searches.append(kwargs)
+        return [dict(kind="bibliography", title="North", author="A. Writer")], "found"
+
+    def external(self, query, **kwargs):
+        editions.append(query)
+        return [dict(kind="external", title="North", author="A. Writer", format="EPUB",
+                     language="English", import_token="private-import-token")]
+
+    def script(request, number):
+        if number == 1:
+            return call("load_skill", {"name": "discovery"}, number)
+        if number <= 10:
+            return call("search_books", {"query": "fiction", "page": number - 1}, number)
+        if number == 11:
+            result = last_result(request)["content"][0]["json"]
+            assert result["finish_required"] is True
+            assert result["agent_budget"]["model_calls_remaining"] == 4
+            return call("prepare_recommendations", {"references": [1]}, number)
+        assert last_result(request)["content"][0]["json"]["agent_budget"]["finish_required"] is True
+        return call("submit_answer", {"text": "Ti propongo North [2].", "recommendations": [1]}, number)
+
+    requests = configure(monkeypatch, script)
+    monkeypatch.setattr(reader_catalogs, "search", search)
+    monkeypatch.setattr(reader_tools.ReaderTools, "external", external)
+    result = turn(client, "e", {"question": "Consigliami fiction"})
+    assert result["state"] == "ready", result
+    assert len(searches) == 8 and len(requests) == 12
+    assert editions == ["North A. Writer"]
+    assert result["catalog_results"][0]["title"] == "North"
+
+
 def test_provider_errors_are_sanitized_through_sdk_wrappers(library, monkeypatch, caplog):
     from botocore.exceptions import ClientError
     client, _, _ = library

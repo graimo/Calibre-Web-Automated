@@ -57,7 +57,9 @@ Do not claim an edition is available until CWA has checked it. The UI renders ve
 Finish with submit_answer, citing supplied evidence numbers as [1], [2]. Its recommendations must list every
 evidence reference you propose as reading, or [] for an ordinary answer. Never invent references, links or tool results.
 When submit_answer returns revision_required, revise using its verified results before submitting again.
-If a search fails, try an appropriate alternative within the budget or explain the actual limitation."""
+Tool results include agent_budget. When finish_required is true, stop exploration, prepare only the best
+already retrieved recommendations and call submit_answer. Give a useful partial answer and state any gaps
+instead of continuing to search. If a search fails, try an appropriate alternative within the budget or explain the actual limitation."""
 
 
 def _schema(properties, required=()):
@@ -192,6 +194,8 @@ class CWATool(AgentTool):
         except Exception as error:
             reader_errors.record(self.runtime.trace["ref"], error, "tool", tool=self.name)
             data, status = {"error": "This CWA lookup is unavailable. Try another permitted lookup."}, "error"
+        if isinstance(self.runtime, Runtime):
+            data["agent_budget"] = self.runtime.budget()
         log.info("Reading agent ref=%s step=%d tool=%s status=%s elapsed_ms=%d",
                  self.runtime.trace["ref"], self.runtime.trace.get("step", 0), self.name, status,
                  (monotonic() - started) * 1000)
@@ -229,6 +233,15 @@ class Runtime:
         self.fingerprint = sha256(json.dumps(dict(prompt=PROMPT, skills=self.skill_text,
             tools=[t.tool_spec for t in self.specifications()]), sort_keys=True).encode()).hexdigest()
         self.anchors = {ref: a for t in history for ref, a in t.get("anchors", {}).items()} if "library" in self.sources else {}
+
+    def budget(self):
+        # Reserve model/tool exchanges for edition verification, revision and final submission.
+        closing = self.calls >= 10 or self.tool_calls >= 24
+        return dict(finish_required=closing, model_calls_remaining=max(0, 14 - self.calls),
+                    tool_calls_remaining=max(0, 30 - self.tool_calls),
+                    instruction="Stop exploration; prepare selected retrieved works, then submit_answer. "
+                                "Explain missing evidence in a partial answer." if closing else
+                                "Explore selectively and leave time to prepare recommendations and submit_answer.")
 
     def guard(self):
         if monotonic() - self.started > 300:
@@ -345,6 +358,8 @@ class Runtime:
             raise ValueError("Unavailable tool")
         self.tool_calls += 1
         self.trace.update(stage="tool", step=self.calls, tool=name)
+        if self.budget()["finish_required"] and name not in ("prepare_recommendations", "submit_answer"):
+            return {"finish_required": True, "instruction": self.budget()["instruction"]}
         if name == "load_skill":
             skill = args["name"]
             available = sorted(SKILL_TOOLS[skill] & self.allowed)
