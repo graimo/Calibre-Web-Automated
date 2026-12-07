@@ -106,7 +106,7 @@
         return blocks;
     }
     function origin(source) {
-        return ({book:turns.dataset.library, external:'Z-Library', note:turns.dataset.notes,
+        return ({book:turns.dataset.library, external:'Z-Library', bibliography:source.provider, note:turns.dataset.notes,
             passage:turns.dataset.passage, selection:turns.dataset.selection, activity:turns.dataset.activity,
             analysis:turns.dataset.analysis})[source.kind];
     }

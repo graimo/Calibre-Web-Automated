@@ -452,7 +452,7 @@ def test_focused_discovery_can_propose_new_titles_without_forwarding_private_evi
             assert packet["history"] == packet["evidence"] == packet["lookups"] == []
             assert "private phrase" not in json.dumps(packet)
             return dict(tool="answer", arguments=dict(recommendations=[dict(title="Moonrise", author="A. Writer")]))
-        assert packet["focus"]["tools"] == ["notes", "query_data", "search_zlibrary"]
+        assert packet["focus"]["tools"] == ["notes", "query_data", "search_books", "search_zlibrary"]
         if not packet["lookups"]:
             return {"tool": "notes", "arguments": {"query": "the sea"}}
         if len(packet["lookups"]) == 1:
@@ -1330,15 +1330,16 @@ def test_recommendation_turn_resolves_each_new_book_before_reply(library, monkey
         assert len(toolConfig['tools']) == 1 and 'import_token' not in content and 'edition-2' not in content
         assert 'spoiler-free synopsis' not in content
         checked = packet['focus']['recommendation_results']
-        assert [r['numbers'] for r in checked] == [[1, 2], [3, 4], [5]]
-        assert checked[-1]['outcome'] == 'In the CWA library.'
+        assert [r['numbers'] for r in checked] == [[1, 2], [3, 4], [5, 6, 7]]
+        assert checked[-1]['outcome'] == 'In the CWA library. Matching Z-Library editions.'
         return [{'text': 'Due scoperte [1] [3]. Hai già 1984 [5].'}]
 
     monkeypatch.setattr(zlibrary_catalog, 'search', search)
     monkeypatch.setattr(reader_bedrock, '_chat', model)
     result = turn(client, 'a', dict(question='Mi consigli tre romanzi?'))
-    assert result['state'] == 'ready' and len(queries) == 2
-    assert [c.get('import_token') for c in result['catalog_results']] == ['edition-1', None, 'edition-2', None]
+    assert result['state'] == 'ready' and len(queries) == 3
+    assert [c.get('import_token') for c in result['catalog_results']] == [
+        'edition-1', None, 'edition-2', None, 'edition-3', None]
     assert result['sources'][-1]['kind'] == 'book' and result['catalog_results'][0]['description']
     assert 'suggested_books' not in result
 

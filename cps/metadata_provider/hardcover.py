@@ -148,13 +148,13 @@ class Hardcover(Metadata):
     )
 
     def search(
-        self, query: str, generic_cover: str = "", locale: str = "en"
+        self, query: str, generic_cover: str = "", locale: str = "en", *, token: Optional[str] = None
     ) -> Optional[List[MetaRecord]]:
         val: List[MetaRecord] = []
         if not self.active:
             return val
 
-        token = (
+        token = token if token is not None else (
             getattr(current_user, "hardcover_token", None)
             or getattr(config, "config_hardcover_token", None)
             or getenv("HARDCOVER_TOKEN")
@@ -165,14 +165,14 @@ class Hardcover(Metadata):
 
         try:
             edition_search = query.split(":")[0] == "hardcover-id"
-            Hardcover.HEADERS["Authorization"] = "Bearer %s" % token.replace("Bearer ", "")
+            headers = {**Hardcover.HEADERS, "Authorization": "Bearer %s" % token.replace("Bearer ", "")}
             resp = requests.post(
                 Hardcover.BASE_URL,
                 json={
                     "query": Hardcover.EDITION_QUERY if edition_search else Hardcover.SEARCH_QUERY,
                     "variables": {"query": int(query.split(":")[1]) if edition_search else query},
                 },
-                headers=Hardcover.HEADERS,
+                headers=headers,
                 timeout=15,
             )
             resp.raise_for_status()

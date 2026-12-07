@@ -33,11 +33,12 @@ TOOLS = {
     "notes": {"query", "limit", "mode", "title", "author", "chapter", "favorite", "start_date", "end_date"},
     "activity": {"period"},
     "search_zlibrary": {"query", "title", "author", "format", "language", "strict_format", "strict_language"},
+    "search_books": {"query", "provider", "format", "language", "strict_format", "strict_language"},
 }
 SOURCE_TOOLS = {
     "library": {"library", "book", "similar", "passages", "expand_passage", "activity"},
     "notes": {"notes"},
-    "external": {"search_zlibrary"},
+    "external": {"search_zlibrary", "search_books"},
 }
 
 
@@ -104,7 +105,7 @@ def valid_payload(p):
 def _bibliography(cards):
     return [
         {k: c[k] for k in ("title", "authors", "author") if c.get(k)}
-        for c in cards if c.get("kind") in ("book", "external") and c.get("title")
+        for c in cards if c.get("kind") in ("book", "external", "bibliography") and c.get("title")
     ]
 
 
@@ -216,7 +217,7 @@ def _invoke(tools, name, args, allowed, bibliography, lookups, local_first, anch
     ):
         raise ValueError("Unknown operation")
     for key, value in args.items():
-        if name == "search_zlibrary" and key in ("strict_format", "strict_language"):
+        if name in ("search_zlibrary", "search_books") and key in ("strict_format", "strict_language"):
             if type(value) is not bool:
                 raise ValueError("Invalid catalog filter")
             continue
@@ -232,7 +233,7 @@ def _invoke(tools, name, args, allowed, bibliography, lookups, local_first, anch
             continue
         if not (_positive(value) if key == "book_id" else _text(value, 200)):
             raise ValueError("Invalid argument")
-    if (name in ("similar", "book") and "book_id" not in args) or (name == "search_zlibrary" and "query" not in args):
+    if (name in ("similar", "book") and "book_id" not in args) or (name in ("search_zlibrary", "search_books") and "query" not in args):
         raise ValueError("Missing argument")
     if args.get("period", "month") not in ("month", "year", "all") or args.get("status", "unread") not in (
         "finished",
@@ -259,6 +260,27 @@ def _invoke(tools, name, args, allowed, bibliography, lookups, local_first, anch
         return hits, dict(tool=name, **outcome)
     if name == "search_zlibrary":
         return _search_zlibrary(tools, args, bibliography, lookups, local_first)
+    if name == "search_books":
+        from . import reader_catalogs
+
+        filters = _edition_filters(args)
+        term = _catalog_query(tools.payload, args["query"], bibliography)
+        if term is None:
+            raise ValueError("Book catalog query needs public bibliographic terms")
+        provider = args.get("provider", "openlibrary")
+        # Avoid repeating both the public lookup and its Z-Library checks.
+        if any(item.get("tool") == name and item.get("query") == term
+               and item.get("provider") == provider and item.get("filters") == filters for item in lookups):
+            return [], dict(tool=name, query=term, provider=provider, filters=filters, status="already_searched")
+        hits, status = reader_catalogs.search(tools.user, term, provider)
+        books = [dict(title=c["title"], author=c["author"]) for c in hits]
+        # Catalog metadata never proves that a downloadable edition exists.
+        # Resolve every returned work through the existing authenticated catalog;
+        # only its real results can carry import tokens and render Z-Library tiles.
+        checked = reader_recommendations.resolve(
+            tools, books, hits, check_library=False, trace_ref="book-discovery", extra_editions=[], filters=filters)
+        return hits, dict(tool=name, query=term, provider=provider, filters=filters, status=status,
+                          books=[dict(title=b["title"], author=b["author"], outcome=b["outcome"]) for b in checked])
     lookup = {"tool": name}
     if name == "library" and args.get("query"):
         lookup["query"] = args["query"]
@@ -351,6 +373,7 @@ def converse(tools, history, trace, renew, include_transcript=False):
         focus["resolve_suggestions"] = True
     # A recommendation made on the final step still gets one synthesis with the verified editions.
     extra_editions = []
+    discovery_editions = []
     for step in range(7):
         trace.update(stage="model", step=step + 1, tool="-")
         allowed = permitted.copy()
@@ -411,8 +434,9 @@ def converse(tools, history, trace, renew, include_transcript=False):
             )
             edition_numbers = (i for i, c in enumerate(cards, 1) if c["kind"] == "external")
             if "recommendation_results" in focus:
-                edition_numbers = dict.fromkeys(i for item in focus["recommendation_results"]
-                                                for i in item["numbers"] if cards[i - 1]["kind"] == "external")
+                edition_numbers = dict.fromkeys(
+                    [i for item in focus["recommendation_results"] for i in item["numbers"]
+                     if cards[i - 1]["kind"] == "external"] + discovery_editions)
             catalog = [dict(number=i, **cards[i - 1]) for i in edition_numbers]
             included = {card["number"] for card in catalog}
             for extra in extra_editions:
@@ -453,6 +477,8 @@ def converse(tools, history, trace, renew, include_transcript=False):
                 else:
                     result["more"] = True
             result.setdefault("numbers", indexes)
+            if name == "search_books":
+                discovery_editions.extend(i for i in indexes if cards[i - 1]["kind"] == "external")
             packet["lookups"].append(result)
             log.info("Reading assistant ref=%s step=%d tool=%s status=%s sources=%d elapsed_ms=%d",
                      trace["ref"], step + 1, trace["tool"], result.get("status", "completed"),

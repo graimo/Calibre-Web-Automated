@@ -112,6 +112,12 @@ def discover_models(timeout, saved=""):
 
 # Argument names come from CWA's tool dispatcher. Only authorized lookups are offered on each turn.
 _DESCRIPTIONS = {
+    "search_books": "Discover real books using CWA's public metadata providers. Supply public bibliographic words "
+                    "from the reader's question, or a title/author from evidence. provider is openlibrary (default), "
+                    "google or hardcover. Uses the provider's existing keyword search; specialized filters are not "
+                    "supported. Returns up to three works with metadata AND automatically checks each on Z-Library. "
+                    "format/language and strict_format/strict_language apply to the Z-Library edition check, "
+                    "not to the metadata search. Try another provider if needed. Never send private notes or excerpts.",
     "query_data": "Answer analytical questions with one SQLite SELECT over focus.query_tables. Use joins, CTEs, "
                   "boolean filters, counts, date calculations, grouping and ranking. books.id joins metadata.book_id. "
                   "metadata.field is author, tag, series, language, format, publisher, rating, shelf, isbn or doi. "
@@ -147,8 +153,10 @@ _REQUIRED = {
     "similar": ["book_id"],
     "book": ["book_id"],
     "search_zlibrary": ["query"],
+    "search_books": ["query"],
 }
 _FIELDS = {
+    "provider": {"type": "string", "enum": ["openlibrary", "google", "hardcover"]},
     "strict_format": {"type": "boolean"},
     "strict_language": {"type": "boolean"},
     "recommendations": {
@@ -176,7 +184,13 @@ _READER_PROMPT = (
     "For plot questions use only the supplied passages, or ask the reader to select a section. For recommendations "
     "use relevant reading history and suggest up to three titles with reasons. Books already owned or discussed "
     "can explain the reader's taste. When asked for new books, choose different works. "
-    "Use search_zlibrary for catalog lookups. "
+    "Use search_books to discover books by topic, author or title before suggesting new reading. "
+    "For exploratory requests, compare the returned authors, subjects and synopses with the reader's interests. "
+    "You can call search_books again with another provider or a returned title or author to explore further. "
+    "If the first catalog is disabled, unavailable or unhelpful, try another configured provider within the lookup budget. "
+    "If a candidate has no Z-Library edition, look for other relevant candidates before concluding. "
+    "Its results include automatic Z-Library edition checks; use the returned edition tiles. "
+    "Use search_zlibrary for direct Z-Library catalog lookups. "
     "This tool searches the live catalog. Report a connection or configuration problem only when a lookup returned one. "
     "An empty result means no matching editions. The reader selects an edition and confirms import into CWA. "
     "Only send bibliographic terms to external search. "
@@ -248,6 +262,7 @@ def _step(client, model, packet, max_tokens):
         )
     if not packet["external"]:
         allowed.discard("search_zlibrary")
+        allowed.discard("search_books")
     if packet["finish"]:
         allowed.clear()
     specs = [_tool_spec(name, TOOLS[name]) for name in sorted(allowed)]

@@ -64,8 +64,8 @@ def needs_shortlist(question, answer, cards):
     proposes_title = re.search(r"\b(?:ti consiglio|ti suggerisco|i recommend|i suggest)\b[^\n]{0,80}\*\*", answer, re.I)
     if not (asks_for_books(question) or proposes_title):
         return False
-    known = {_key(c['title']) for c in cards if c.get('kind') in ('book', 'external') and c.get('title')}
-    has_reference = any(0 < int(i) <= len(cards) and cards[int(i) - 1].get('kind') in ('book', 'external')
+    known = {_key(c['title']) for c in cards if c.get('kind') in ('book', 'external', 'bibliography') and c.get('title')}
+    has_reference = any(0 < int(i) <= len(cards) and cards[int(i) - 1].get('kind') in ('book', 'external', 'bibliography')
                         for i in re.findall(r'\[(\d{1,3})\]', answer))
     return not has_reference or any(_key(t) not in known for t in re.findall(r'\*\*([^*\n]{1,150})\*\*', answer))
 
@@ -139,7 +139,7 @@ def group_editions(user, catalog, works):
 
 
 def resolve(tools, books, cards, check_library, trace_ref, extra_editions, new_only=False, filters=None):
-    """Keep one or two verified editions per work and distinguish misses from service failures."""
+    """Check Z-Library for each suggestion, retaining any local copy and verified editions."""
     results = []
     filters = filters or {}
     service_problem = None
@@ -149,23 +149,25 @@ def resolve(tools, books, cards, check_library, trace_ref, extra_editions, new_o
         if hits and new_only:
             continue
         hits = [c for c in hits if allowed_local_edition(c, filters)]
-        outcome = 'In the CWA library.'
-        if not hits:
-            hits = [c for c in cards if c['kind'] == 'external' and matches(book, c) and not filters]
-            problem = service_problem
-            if not hits and not problem:
-                try:
-                    hits = tools.external(book['title'] + ' ' + book['author'], work=book, **filters)
-                except zlibrary_catalog.CatalogError as error:
-                    problem = catalog_problem(error)
-                    zlibrary_catalog.log_search_failure(error, trace_ref)
-                    if error.code in CATALOG_PROBLEMS:
-                        service_problem = problem
-            outcome = 'Matching Z-Library editions.' if hits else problem or 'No matching edition found.'
-            hits.sort(key=lambda c: _edition_rank(tools.user, c))
-            extra_editions.extend(hits[2:])
+        owned = hits[:1]
+        external = [c for c in cards if c['kind'] == 'external' and matches(book, c) and not filters]
+        problem = service_problem
+        if not external and not problem:
+            try:
+                external = tools.external(book['title'] + ' ' + book['author'], work=book, **filters)
+            except zlibrary_catalog.CatalogError as error:
+                problem = catalog_problem(error)
+                zlibrary_catalog.log_search_failure(error, trace_ref)
+                if error.code in CATALOG_PROBLEMS:
+                    service_problem = problem
+        outcome = 'Matching Z-Library editions.' if external else problem or 'No matching edition found.'
+        if owned:
+            outcome = 'In the CWA library. ' + outcome
+        external.sort(key=lambda c: _edition_rank(tools.user, c))
+        extra_editions.extend(external[2:])
+        hits = owned + external[:2]
         numbers = []
-        for card in hits[:2]:
+        for card in hits:
             if card not in cards:
                 cards.append(card)
             numbers.append(cards.index(card) + 1)
