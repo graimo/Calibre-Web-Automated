@@ -31,13 +31,14 @@ ARG KEPUBIFY_RELEASE
 # Set the default shell for the following RUN instructions to bash instead of sh
 SHELL ["/bin/bash", "-c"]
 
+# Use the signed package archive directly; Launchpad's metadata API is not needed.
+COPY docker/apt/deadsnakes.asc /usr/share/keyrings/cwa-deadsnakes.asc
+RUN echo "deb [signed-by=/usr/share/keyrings/cwa-deadsnakes.asc] https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" > /etc/apt/sources.list.d/cwa-deadsnakes.list
+
 # STEP 1 - Install Required Packages
 RUN \
   # STEP 1.1 - Add deadsnakes PPA for Python 3.13 and install required apt packages
   echo "**** add deadsnakes PPA for Python 3.13 ****" && \
-  apt-get update && \
-  apt-get install -y --no-install-recommends software-properties-common && \
-  add-apt-repository ppa:deadsnakes/ppa && \
   apt-get update && \
   echo "**** install build packages ****" && \
   apt-get install -y --no-install-recommends \
@@ -188,12 +189,13 @@ COPY --from=dependencies /usr/bin/lsof /usr/bin/lsof
 COPY --from=dependencies /usr/bin/python3.13 /usr/bin/python3.13
 COPY --from=dependencies /usr/lib/python3.13 /usr/lib/python3.13
 
+# Use the signed package archive directly; Launchpad's metadata API is not needed.
+COPY docker/apt/deadsnakes.asc /usr/share/keyrings/cwa-deadsnakes.asc
+RUN echo "deb [signed-by=/usr/share/keyrings/cwa-deadsnakes.asc] https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" > /etc/apt/sources.list.d/cwa-deadsnakes.list
+
 # Install only runtime packages (no build tools)
 RUN \
   echo "**** add deadsnakes PPA for Python 3.13 runtime ****" && \
-  apt-get update && \
-  apt-get install -y --no-install-recommends software-properties-common && \
-  add-apt-repository ppa:deadsnakes/ppa && \
   apt-get update && \
   echo "**** install runtime packages ****" && \
   apt-get install -y --no-install-recommends \
@@ -231,7 +233,6 @@ RUN \
   # Create python3 symlink to point to python3.13
   ln -sf /usr/bin/python3.13 /usr/bin/python3 && \
   # Cleanup
-  apt-get -y purge software-properties-common && \
   apt-get -y autoremove && \
   rm -rf \
   /tmp/* \
