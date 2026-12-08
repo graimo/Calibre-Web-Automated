@@ -2008,6 +2008,12 @@ def edit_user(user_id):
     translations = get_available_locale()
     kobo_support = feature_support['kobo'] and config.config_kobo_sync
     
+    if request.method == "POST":
+        to_save = request.form.to_dict()
+        resp = _handle_edit_user(to_save, content, languages, translations, kobo_support)
+        if resp:
+            return resp
+
     # Get system shelf templates and hidden templates for this user
     from . import magic_shelf
     system_shelf_templates = magic_shelf.SYSTEM_SHELF_TEMPLATES
@@ -2031,11 +2037,6 @@ def edit_user(user_id):
     hidden_custom_shelves = [s for s in all_public_shelves if s.id in hidden_custom_shelf_ids]
     visible_public_shelves = [s for s in all_public_shelves if s.id not in hidden_custom_shelf_ids]
     
-    if request.method == "POST":
-        to_save = request.form.to_dict()
-        resp = _handle_edit_user(to_save, content, languages, translations, kobo_support)
-        if resp:
-            return resp
     opds_context = _build_opds_context(content)
     magic_shelf_context = _build_magic_shelf_order_context(content)
     return render_title_template("user_edit.html",
@@ -3078,25 +3079,9 @@ def _handle_edit_user(to_save, content, languages, translations, kobo_support):
     except Exception as ex:
         log.error(ex)
         flash(str(ex), category="error")
-        opds_context = _build_opds_context(content)
-        magic_shelf_context = _build_magic_shelf_order_context(content)
-        return render_title_template("user_edit.html",
-                                     translations=translations,
-                                     languages=languages,
-                                     mail_configured=config.get_mail_server_configured(),
-                                     kobo_support=kobo_support,
-                                     new_user=0,
-                                     content=content,
-                                     config=config,
-                                     registered_oauth=oauth_bb.oauth_check,
-                                     opds_root_order_string=opds_context["opds_root_order_string"],
-                                     opds_hidden_entries_string=opds_context["opds_hidden_entries_string"],
-                                     opds_root_labels=opds_context["opds_root_labels"],
-                                     magic_shelf_order_string=magic_shelf_context["magic_shelf_order_string"],
-                                     magic_shelf_order_labels=magic_shelf_context["magic_shelf_order_labels"],
-                                     magic_shelf_order_mode=magic_shelf_context["magic_shelf_order_mode"],
-                                     title=_("Edit User %(nick)s", nick=content.name),
-                                     page="edituser")
+        # Discard staged user/shelf changes and use edit_user's complete render context.
+        ub.session.rollback()
+        return ""
     try:
         ub.session_commit()
         flash(_("User '%(nick)s' updated", nick=content.name), category="success")
